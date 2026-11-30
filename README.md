@@ -3,9 +3,6 @@
 Fetch is a mod for Half Sword that records how you fight and lets you, or anyone you send the file to, fight that style offline as
 a clone. It is a mod of its own (`dsound.dll`) and needs no other mod.
 
-**Fetch and HSMMod don't mix.** HSMMod treats `dsound.dll` as another mod and won't let you play multiplayer while it is there.
-Take `dsound.dll` out of the game folder (or rename it, say to `dsound.dll.off`) before you play HSMMod, and put it back to use
-Fetch.
 
 **The main, most tested way to use it is without training:** record, then fight the recording. Training a model is optional (see
 [below](#optional-train-a-model)).
