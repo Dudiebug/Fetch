@@ -103,11 +103,9 @@ constexpr char kDefaultIni[] =
     "pilot_clone=\r\n"
     "; pilot_view=orbit: the view as it starts. first: your fighter's own view.\r\n"
     "pilot_view=orbit\r\n"
-    "; hire_fetch=1: offline, one of the Fencer's mercenaries for hire (Hire muscle) is named Fetch; hired, it fights at your\r\n"
-    "; side played by a recording. 0: the game's offers as they are.\r\n"
+    "; hire_fetch=1: offline, the Fencer's mercenaries for hire (Hire muscle) list one for each recording in Clones/, under\r\n"
+    "; its name; hired, it fights at your side played by that recording. 0: the game's offers as they are.\r\n"
     "hire_fetch=1\r\n"
-    "; hire_clone= the recording the hired Fetch plays, a name in Clones/. Empty: your own.\r\n"
-    "hire_clone=\r\n"
     "; life_card=1: for a few seconds after a life of the clone (or of Fetch fighting for you, or the hired Fetch) ends, a card\r\n"
     "; with its figures. 0: no card.\r\n"
     "life_card=1\r\n"
@@ -371,8 +369,6 @@ Config LoadConfig() {
     if (c.pilotClone == "0") c.pilotClone.clear();
     c.pilotView = clone::Lower(ReadIni(ini, L"pilot_view", L"orbit")) == "first" ? 1 : 0;
     c.hireFetch = ReadIni(ini, L"hire_fetch", L"1") != "0";
-    c.hireClone = ReadIni(ini, L"hire_clone", L"");
-    if (c.hireClone == "0") c.hireClone.clear();
     c.lifeCard = ReadIni(ini, L"life_card", L"1") != "0";
     c.menuPause = ReadIni(ini, L"menu_pause", L"1") != "0";
     return c;
@@ -551,7 +547,6 @@ private:
         settings_.pilotClone = cfg_.pilotClone;
         settings_.pilotView = cfg_.pilotView;
         settings_.hireFetch = cfg_.hireFetch;
-        settings_.hireClone = cfg_.hireClone;
         settings_.hireStatus = hire_.Status();
         settings_.lifeCard = cfg_.lifeCard;
         settings_.menuPause = cfg_.menuPause;
@@ -768,10 +763,6 @@ private:
             case clone::MenuChange::HireFetch:
                 cfg_.hireFetch = settings_.hireFetch;
                 WriteIni(L"hire_fetch", cfg_.hireFetch ? "1" : "0");
-                break;
-            case clone::MenuChange::HireClone:
-                cfg_.hireClone = settings_.hireClone;
-                WriteIni(L"hire_clone", cfg_.hireClone);
                 break;
             case clone::MenuChange::LifeCard:
                 cfg_.lifeCard = settings_.lifeCard;

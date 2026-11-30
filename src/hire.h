@@ -1,6 +1,7 @@
-// Hire your Fetch (hire_fetch=1, 0.6.0): one of the Fencer's mercenaries for hire is renamed "Fetch", in place, as the hire list
-// opens; once it is hired and fights at your side, a recording plays it in place of the game's AI. shared/clone/hsm_hire.h has
-// the rules; docs/CLONE.md, "Hire your Fetch". Game thread, but for the recording read on a worker thread of its own.
+// Hire your Fetches (hire_fetch=1, 0.6.3): the Fencer's mercenaries for hire list one for each recording in Clones/, renamed in
+// place to the recording's name as the hire list opens; once one is hired and fights at your side, its recording plays it in
+// place of the game's AI. shared/clone/hsm_hire.h has the rules; docs/CLONE.md, "Hire your Fetches". Game thread, but for each
+// recording's read on a worker thread of its own.
 #pragma once
 #include "clone_player.h"
 #include "fight_watch.h"
@@ -9,51 +10,66 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace fetch {
 
 class Hire {
 public:
     ~Hire();
-    // Once: the hire list's own construction renames an offer (the hook runs inside the game's call), and the give-up screen
-    // is kept off the hired Fetch (it is driven as a player, so the game would show it as yours).
+    // Once: the hire list's own construction renames the offers (the hook runs inside the game's call), and the give-up screen
+    // is kept off a hired Fetch (it is driven as a player, so the game would show it as yours).
     void Hook(hsm::game::Adapter& a);
-    // Per tick. own: your recording's name (hire_clone= empty plays it).
+    // Per tick. own: your recording's name (it is offered first).
     void Tick(hsm::game::Adapter& a, const Config& cfg, const std::string& own, bool offline, bool fightLevel, float dt);
-    // The level changed: the hired fighter's brain lets go (its body is gone with the level).
+    // The level changed: the hired fighters' brains let go (their bodies are gone with the level).
     void LevelChanged(hsm::game::Adapter& a);
-    // The menu's line under the HIRE rows.
+    // The menu's line under the HIRE row.
     std::string Status() const;
-    const LifeResult* lastLife() const { return player_ ? &player_->lastLife() : nullptr; }
+    // The last life any hired Fetch ended (its seq goes up with each), once a recording has played one.
+    const LifeResult* lastLife() const { return brains_.empty() ? nullptr : &life_; }
 private:
+    // A recording that plays a hired fighter: read once, kept for the next fight.
+    struct Brain {
+        std::string name;
+        std::unique_ptr<ClonePlayer> player, loaded;
+        std::thread loader;
+        std::atomic<bool> done{false};
+        bool loading = false, seqKnown = false;
+        uint32_t seq = 0;            // its last life already passed on
+    };
+    // A hired fighter in this fight.
+    struct Ally {
+        hsm::ue::UObject* body = nullptr;
+        int32_t index = -1;
+        Brain* brain = nullptr;
+        bool gameDrives = false;     // its brain could not be swapped: the game plays it, Fetch only watches
+        hsm::ue::UObject* foe = nullptr;
+        int32_t foeIndex = -1;
+        uint64_t foeAt = 0;
+        std::unique_ptr<hsm::game::FightWatch> watch;
+    };
     void Offer();
-    void Find(hsm::game::Adapter& a);
-    void Let(hsm::game::Adapter& a, const char* how);
-    hsm::ue::UObject* PickFoe(hsm::game::Adapter& a);
-    void StartLoad(const Config& cfg);
+    void Find(hsm::game::Adapter& a, const Config& cfg);
+    void Let(hsm::game::Adapter& a, Ally& ally, const char* how);
+    void LetAll(hsm::game::Adapter& a, const char* how);
+    hsm::ue::UObject* PickFoe(hsm::game::Adapter& a, Ally& ally);
+    Brain& BrainFor(const std::string& name);
+    void StartLoad(Brain& b, const Config& cfg);
+    std::vector<std::string> Recordings() const;
 
     hsm::game::Adapter* a_ = nullptr;
     bool hooked_ = false;
     // What the hook reads (set each tick).
-    bool setting_ = true, offline_ = false, recording_ = false;
-    int32_t id_ = -1;            // the passport ID of the Fetch offered (Fetch/hired.ini), -1: none known
-    bool idRead_ = false;
+    bool setting_ = true, offline_ = false;
+    std::string own_;
     bool mapsSaid_ = false;      // the hire maps could not be read: said once
     std::string offered_;        // what the last look at the hire list came to, for the menu
     uint64_t lookAt_ = 0;
-    hsm::ue::UObject* ally_ = nullptr;
-    int32_t allyIndex_ = -1;
-    hsm::ue::UObject* skipped_ = nullptr;   // the last fighter named Fetch not taken (said once)
-    bool gameDrives_ = false;    // its brain could not be swapped: the game plays it, Fetch only watches
-    std::string name_;           // the recording it plays
-    std::unique_ptr<ClonePlayer> player_, loaded_;
-    std::thread loader_;
-    std::atomic<bool> loadDone_{false};
-    bool loading_ = false;
-    hsm::ue::UObject* foe_ = nullptr;
-    int32_t foeIndex_ = -1;
-    uint64_t foeAt_ = 0;
-    hsm::game::FightWatch watch_{[](const hsm::clone::FightEvent&) {}, [] { return false; }};
+    hsm::ue::UObject* skipped_ = nullptr;   // the last fighter with a recording's name not taken (said once)
+    std::vector<std::unique_ptr<Brain>> brains_;
+    std::vector<Ally> allies_;
+    LifeResult life_;
 };
 
 }  // namespace fetch

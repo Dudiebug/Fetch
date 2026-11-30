@@ -975,3 +975,16 @@ Offline, Free Mode, a clone of your own recording, `duel=1`.
      `clone: rework: lock, loose, weapon_gate, leave_out, foe_cut, hold_swing, split, event_looks, keep_weapon, clone_intent`.
      With `rework=0`, `event_looks=0` and `clone_intent=0` it says `clone: rework: keep_weapon`, and the clone fights as in 0.6.1's
      defaults.
+
+### Hire your Fetches (0.6.3) — PENDING — HUMAN TESTING
+
+271. Offline, Progression, a default `Fetch.ini` (no `hire_clone=`, any `name=`), one or more recordings in `Clones/`. Open the
+     Fencer's Hire muscle. Expected: one mercenary in the list for each recording, under the recording's file name, your own
+     first, and `Fetch.log` says `hire: offered "<name>" (was <name>, id <N>)` for each, then `hire: the hire list opened (N for
+     hire, M hired): for hire: <names>`. Opened again, nothing more is renamed.
+272. Hire one and start a fight with it assigned. Expected: it comes in on your side and fights with its recording, never you;
+     the log says `hire: reading <name> to play the mercenary of that name`, `hire: <name> is in the fight (..., id <N>); its
+     recording plays it` and `hire: <name>'s foe now ...`. When it gives up there is no lose screen. With two hired, each fights
+     with its own recording.
+273. With `Clones/` empty: the game's own offers, and the log says `hire: the hire list opened (...): no recording in Clones/
+     yet (record a fight first)`. With `hire_fetch=0`: the game's own offers, and the log says `off`.

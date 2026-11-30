@@ -45,8 +45,7 @@ The first start writes `Fetch.ini` next to the exe and logs to `Fetch.log`. This
 | `pilot_key=F8` | Offline, in a fight: Fetch fights for you, and the same key gives your fighter back ([Fetch fights for you](#fetch-fights-for-you-f8), 0.6.0). A letter, a digit, F1 to F12 or `;`; not P, the menu's key, `mind_key` or `notme_key`. A key it cannot use is named in `Fetch.log` with the key it clashes with, and on the menu's Fight for me row. `0`: no key (the menu's Fight for me still works). |
 | `pilot_clone=` | The recording that fights in your body, a name in `Clones/`. Empty: your own. |
 | `pilot_view=orbit` | The view as Fetch takes over: `orbit` watches from outside, `first` stays in your fighter's head. |
-| `hire_fetch=1` | Offline, the Fencer's Hire muscle lists one mercenary named Fetch, and once hired it fights at your side with a recording ([Hire your Fetch](#hire-your-fetch), 0.6.0). `0`: the game's own offers, untouched. |
-| `hire_clone=` | The recording the hired Fetch fights with, a name in `Clones/`. Empty: your own. |
+| `hire_fetch=1` | Offline, the Fencer's Hire muscle lists a mercenary for each recording in `Clones/`, under its name, and once hired it fights at your side with that recording ([Hire your Fetches](#hire-your-fetches), 0.6.3). `0`: the game's own offers, untouched. |
 | `life_card=1` | For 8 s after a life of the clone (or of Fetch fighting for you, or of the hired Fetch) ends, a card with its figures ([The life card](#the-life-card)). `0`: none. |
 | `menu_pause=1` | Offline, the game pauses while the Fetch menu is open (0.6.0). `0`: it plays on, as before. |
 
@@ -62,7 +61,7 @@ The rows are in six tabs:
 |---|---|
 | FIGHT | **Clone to fight**: the clones in `Clones/` (and none); the new one is read in the background, then replaces the one in the fight. **Clone brain**: `auto`, `model` or `replay`, as `brain=` (`auto` and `replay` play the recording, `model` a trained model, being phased out). **Clone's weapon**: as `clone_weapon=`, taken by the next clone that comes in. **One on one**: as `duel=`. **Bring the clone back**: the clone leaves the fight, and a new one comes about 3 s later. |
 | FETCH VS FETCH | **Fight for me**: on hands your fighter to a recording, against the clone, as `pilot_key` does (below). **Plays you**: as `pilot_clone=`. **View at hand-over**: as `pilot_view=`. |
-| HIRE | **Offer Fetch at the Fencer**: as `hire_fetch=`. **Fetch plays**: as `hire_clone=`. Under them, whether a Fetch is offered or hired now, and what plays it ([Hire your Fetch](#hire-your-fetch)). |
+| HIRE | **Offer your recordings at the Fencer**: as `hire_fetch=`. Under it, which recordings are for hire or hired now ([Hire your Fetches](#hire-your-fetches)). |
 | RECORD | **Record my fighting**: on or off (off writes what was kept first). **Record to**: your own recording (your Steam name), each recording in `Clones/`, or New..., which types a name. The next fight goes into the one chosen. **Rename this recording**: types a new name for the one chosen in Record to. |
 | RECORDINGS | **Merge recordings**: a page that merges recordings into one new clone (below). **Pack old recordings**: packs each recording in `Clones/` made before 0.4.0 (or with `compress=0`) to about a third of its size, the originals kept in `Clones/unpacked/` ([Packed recordings](#packed-recordings)). |
 | SHOW | **Show the clone thinking**: as `show_mind=` (`=` does the same outside the menu). **Life results**: as `life_card=`. **Pause the game while this is open**: as `menu_pause=`. |
@@ -220,32 +219,37 @@ recording is your own; `pilot_clone=` (the menu's Plays you) picks any one in `C
   pilot_key=F8 is notme_key's key too; Fight for me has no key (the menu's row still starts it)`. The reason is also shown under
   the menu's Fight for me row. Change one of the two keys in `Fetch.ini`.
 
-## Hire your Fetch
+## Hire your Fetches
 
-In Progression, the Fencer's **Hire muscle** lists mercenaries for hire. With `hire_fetch=1` (the default, 0.6.0), offline, one of
-them is named **Fetch**. Hire and assign it as any other: its price, days, body and gear are the game's own. In a fight it comes in
-on your side, and a recording fights with it in place of the game's AI: your own by default, or `hire_clone=` (the menu's Fetch
-plays), a name in `Clones/`.
+In Progression, the Fencer's **Hire muscle** lists mercenaries for hire. With `hire_fetch=1` (the default), offline, it lists one
+for **each recording in `Clones/`**, under the recording's name: yours, and any a friend sent you. Hire and assign one as any
+other: its price, days, body and gear are the game's own. In a fight it comes in on your side, and the recording it is named after
+fights with it in place of the game's AI. Nothing in `Fetch.ini` has to be set (0.6.3; before that one mercenary was to be named
+Fetch and played `hire_clone=`, which is no longer read, and it was never offered).
 
-- **Only one Fetch is offered**, as the hire list opens. None is offered while one is for hire or hired. When it dies, or its days
-  run out, a new one is offered later. With no recording to play (you have not recorded yet), none is offered.
-- **The save stays an ordinary save.** Fetch only renames one of the game's own offers: no new mercenary is made. Without Fetch
-  installed, it is just a mercenary called Fetch, and the game plays it. Which one it is, is kept in `Fetch/hired.ini` next to the
-  exe, so it is still known after a restart.
+- **One for each recording**, as the hire list opens: your own first, then by name. Each takes one of the game's own offers, so
+  with more recordings than offers the rest wait for a later list. A recording already for hire or hired is not offered twice.
+  With no recording in `Clones/`, the offers are the game's.
+- **The save stays an ordinary save.** Fetch only renames the game's own offers: no new mercenary is made. Without Fetch
+  installed, it is just a mercenary of that name, and the game plays it.
+- **Whom a recording plays**: a fighter on your side, not you, whose name is a recording's (`Clones/<name>.hsmclone`, `.hsmpack`
+  or `.hsmmodel`; capitals do not matter). A mercenary the game happened to give that name is played too. A recording whose name
+  has letters outside plain ones is not offered.
 - **In the fight** its foe is the nearest standing fighter on another team, never you or your side. It changes when that one falls,
-  and with no foe standing it waits. Its health, wounds, death and days are the game's.
+  and with no foe standing it waits. Its health, wounds, death and days are the game's. Several can be hired and fight at once,
+  each with its own recording.
 - **No lose screen for it.** The recording plays it as a player plays, so the game would show "You lost" with its slow motion when it
-  gave up; Fetch keeps that screen off the hired Fetch alone (`hire: Fetch gave up; the game's lose screen is kept off (it is not
-  you)`).
-- If its AI cannot be swapped, or its recording cannot be read, the game plays it as any mercenary, and `Fetch.log` says so.
-- `Fetch.log`: `hire: watching the Fencer's hire list`, `hire: offered "Fetch" (was ..., id ...)`, `hire: reading ... to play
-  Fetch`, `hire: Fetch is in the fight (..., id ...); ... plays it`, `hire: foe now ...`, `hire: Fetch let go (...)`. A fighter named
-  Fetch that is not the one hired (another ID, or not on your side) is left to the game: `hire: a fighter named Fetch (...) is not
-  the one hired: ...`.
-- In a Steam lobby nothing is offered, and a Fetch hired before is played by the game.
-- `hire_fetch=0`: the game's offers, untouched. A Fetch already hired stays named Fetch (the name is the save's), and the game plays
-  it. Turned off in the middle of a fight, the Fetch in that fight stands idle until the next fight: the game's AI for it is gone
-  for that fight.
+  gave up; Fetch keeps that screen off the hired ones alone (`hire: a hired Fetch gave up; the game's lose screen is kept off (it is
+  not you)`).
+- If its AI cannot be swapped, the game plays it as any mercenary, and `Fetch.log` says so.
+- `Fetch.log`: `hire: watching the Fencer's hire list`, `hire: offered "<name>" (was ..., id ...)`, `hire: the hire list opened (N
+  for hire, M hired): for hire: ...; hired: ...` (or why nothing is offered: `off`, `offline only`, `no recording in Clones/ yet`),
+  `hire: reading <name> to play the mercenary of that name`, `hire: <name> is in the fight (..., id ...); its recording plays it`,
+  `hire: <name>'s foe now ...`, `hire: <name> let go (...)`. A fighter with a recording's name on another side is left to the game:
+  `hire: a fighter named <name> (...) is left to the game: it is not on your side`.
+- In a Steam lobby nothing is offered, and one hired before is played by the game.
+- `hire_fetch=0`: the game's offers, untouched. One already hired keeps its name (the name is the save's), and the game plays it. Turned off in the
+  middle of a fight, the ones in that fight stand idle until the next fight: the game's AI for them is gone for that fight.
 
 ## Record, share, fight
 

@@ -1,6 +1,7 @@
-// Hire your Fetch (hire_fetch=, 0.6.0): one of the Fencer's mercenaries for hire is named Fetch, and once hired it fights at
-// your side played by a recording. The rules: whether to offer one, which offer becomes Fetch, and whom it fights. The game
-// side is client/Fetch/src/hire.cpp. docs/CLONE.md, "Hire your Fetch".
+// Hire your Fetches (hire_fetch=, 0.6.3): the Fencer's mercenaries for hire list one for each recording you have, under the
+// recording's name, and once hired it fights at your side played by that recording. The rules: which offers are renamed to which
+// recordings, which fighter a recording plays, and whom it fights. The game side is client/Fetch/src/hire.cpp. docs/CLONE.md,
+// "Hire your Fetches".
 #pragma once
 #include <cstdint>
 #include <string>
@@ -8,23 +9,54 @@
 
 namespace hsm::clone {
 
-constexpr const char* kHireName = "Fetch";
-constexpr int kHireNameChars = 6;   // "Fetch" and its terminating zero: the room an offer's name must have to be renamed in place
+// The game's names do not tell case apart (a mercenary's name is an FName), so neither does this.
+inline bool HireSameName(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        auto low = [](char c) { return c >= 'A' && c <= 'Z' ? char(c + 32) : c; };
+        if (low(a[i]) != low(b[i])) return false;
+    }
+    return true;
+}
 
-inline bool IsFetchName(const std::string& name) { return name == kHireName; }
+// A recording's name that a mercenary can carry: not empty, not the engine's "None", and short enough for a name.
+inline bool HireNameFits(const std::string& name) { return !name.empty() && name.size() < 64 && !HireSameName(name, "None"); }
 
-// Whether one of the offers is to become Fetch now: the setting on, offline, a recording to play it, and no Fetch already
-// offered or hired (only one at a time; another after it dies or its days run out).
-inline bool HireMayOffer(bool setting, bool offline, bool recording, bool fetchThere) { return setting && offline && recording && !fetchThere; }
-
-// An offer as the game holds it: its passport's name, and how many characters its name's memory has room for.
-struct HireOffer { std::string name; int room = 0; };
-
-// The offer to rename: the first whose name has room for "Fetch" (the game's memory is reused, never replaced). -1: none.
-inline int HirePick(const std::vector<HireOffer>& offers) {
-    for (size_t i = 0; i < offers.size(); ++i)
-        if (offers[i].room >= kHireNameChars) return int(i);
+// The recording that plays a fighter of this name: its place in the list, -1 for none.
+inline int HireRecordingFor(const std::string& name, const std::vector<std::string>& recordings) {
+    for (size_t i = 0; i < recordings.size(); ++i)
+        if (HireNameFits(recordings[i]) && HireSameName(recordings[i], name)) return int(i);
     return -1;
+}
+
+// An offer as the game holds it: its passport's name, and whether the list holds it under its own passport ID.
+struct HireOffer { std::string name; bool keyed = false; };
+
+// One offer to rename, and the recording it is named after.
+struct HireRename { int offer = -1; std::string name; };
+
+// Which offers become which recordings as the hire list opens. A recording that an offer or a hired mercenary is already named
+// after is left alone (one each). The others take the game's offers in order, the list's first recording first: only an offer
+// held under its own ID, and never one already named after a recording. Recordings beyond the offers wait for a later list.
+inline std::vector<HireRename> HireAssign(const std::vector<HireOffer>& offers, const std::vector<std::string>& hired,
+                                          const std::vector<std::string>& recordings) {
+    std::vector<HireRename> out;
+    std::vector<bool> used(offers.size(), false);
+    for (size_t i = 0; i < offers.size(); ++i) used[i] = !offers[i].keyed || HireRecordingFor(offers[i].name, recordings) >= 0;
+    size_t next = 0;
+    for (size_t r = 0; r < recordings.size(); ++r) {
+        const std::string& name = recordings[r];
+        if (!HireNameFits(name) || HireRecordingFor(name, recordings) != int(r)) continue;   // unfit, or the same name twice
+        bool there = false;
+        for (const HireOffer& o : offers) there = there || HireSameName(o.name, name);
+        for (const std::string& h : hired) there = there || HireSameName(h, name);
+        if (there) continue;
+        while (next < offers.size() && used[next]) ++next;
+        if (next >= offers.size()) break;
+        used[next] = true;
+        out.push_back({int(next), name});
+    }
+    return out;
 }
 
 // A fighter Fetch may fight: its team, whether it stands, how far it is.

@@ -60,7 +60,6 @@ struct Config {
     std::string pilotClone;   // pilot_clone=: the recording that plays your body; empty: your own
     uint8_t pilotView = 0;    // pilot_view=: the view at hand-over (hsm_fetch_menu.h kPilotViews: orbit, first)
     bool hireFetch = true;    // hire_fetch=: one of the Fencer's mercenaries for hire is Fetch
-    std::string hireClone;    // hire_clone=: the recording the hired Fetch plays; empty: your own
 };
 
 // A life of a brain, as the life card shows it once it ends (life_card=). seq: one more for each life said.

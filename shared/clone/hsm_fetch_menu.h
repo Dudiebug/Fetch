@@ -18,12 +18,12 @@ constexpr int kMenuTabs = 6;
 enum class MenuRow : uint8_t {
     Clone, Brain, CloneWeapon, Duel, Respawn,   // FIGHT
     Pilot, PilotClone, PilotView,               // FETCH VS FETCH
-    HireFetch, HireClone,                       // HIRE
+    HireFetch,                                  // HIRE
     Record, RecordTo, Rename,                   // RECORD
     Merge, PackOld,                             // RECORDINGS
     ShowMind, LifeCard, MenuPause,              // SHOW
 };
-constexpr int kMenuRows = 18;
+constexpr int kMenuRows = 17;
 constexpr int kTabRowsMax = 5;    // the most rows a tab has
 constexpr int kMenuLines = 10;    // the Merge page's lines at most (its list of recordings scrolls)
 constexpr int kDropShown = 8;     // a dropdown's items shown at once (it scrolls round its cursor)
@@ -31,8 +31,8 @@ enum class LineKind : uint8_t { Choice, Toggle, Button };
 constexpr const char* kBrainNames[3] = {"auto", "model", "replay"};   // BrainSetting order (hsm_model.h)
 constexpr const char* kPilotViews[2] = {"orbit", "first"};            // pilot_view=
 
-// What Fetch.ini holds, as the menu changes it. clone: a name in Clones/, "1" the first there, empty none. pilotClone and
-// hireClone: a name in Clones/, empty for the player's own recording.
+// What Fetch.ini holds, as the menu changes it. clone: a name in Clones/, "1" the first there, empty none. pilotClone:
+// a name in Clones/, empty for the player's own recording.
 struct MenuSettings {
     bool record = false;
     std::string clone;
@@ -43,7 +43,6 @@ struct MenuSettings {
     std::string pilotClone;            // pilot_clone=
     uint8_t pilotView = 0;             // pilot_view=: kPilotViews
     bool hireFetch = true;             // hire_fetch=
-    std::string hireClone;             // hire_clone=
     std::string hireStatus;            // shown under the HIRE rows: whether a Fetch is offered or hired now
     // The recording play goes into (Fetch.ini name=): empty for the player's Steam name, which is `mine` (empty: not known yet).
     std::string recordTo, mine;
@@ -85,7 +84,7 @@ inline std::vector<MenuRow> TabRows(MenuTab t) {
     switch (t) {
         case MenuTab::Fight: return {R::Clone, R::Brain, R::CloneWeapon, R::Duel, R::Respawn};
         case MenuTab::Vs: return {R::Pilot, R::PilotClone, R::PilotView};
-        case MenuTab::Hire: return {R::HireFetch, R::HireClone};
+        case MenuTab::Hire: return {R::HireFetch};
         case MenuTab::Record: return {R::Record, R::RecordTo, R::Rename};
         case MenuTab::Files: return {R::Merge, R::PackOld};
         case MenuTab::Show: return {R::ShowMind, R::LifeCard, R::MenuPause};
@@ -96,7 +95,7 @@ inline std::vector<MenuRow> TabRows(MenuTab t) {
 inline LineKind KindOf(MenuRow r) {
     switch (r) {
         case MenuRow::Clone: case MenuRow::Brain: case MenuRow::CloneWeapon: case MenuRow::PilotClone: case MenuRow::PilotView:
-        case MenuRow::HireClone: case MenuRow::RecordTo: return LineKind::Choice;
+        case MenuRow::RecordTo: return LineKind::Choice;
         case MenuRow::Respawn: case MenuRow::Rename: case MenuRow::Merge: case MenuRow::PackOld: return LineKind::Button;
         default: return LineKind::Toggle;
     }
@@ -116,7 +115,7 @@ constexpr const char* kOfflineOnly = "offline only";
 
 enum class MenuChange : uint8_t {
     None, Record, Clone, Brain, CloneWeapon, Duel, Respawn, Closed, RecordTo, Rename, MergeMake, ShowMind, PackOld,
-    Pilot, PilotClone, PilotView, HireFetch, HireClone, LifeCard, MenuPause,
+    Pilot, PilotClone, PilotView, HireFetch, LifeCard, MenuPause,
 };
 
 inline bool SameName(const std::string& a, const std::string& b) {
@@ -263,8 +262,7 @@ inline const char* MenuLabel(MenuRow r) {
         case MenuRow::Pilot: return "Fight for me";
         case MenuRow::PilotClone: return "Plays you";
         case MenuRow::PilotView: return "View at hand-over";
-        case MenuRow::HireFetch: return "Offer Fetch at the Fencer";
-        case MenuRow::HireClone: return "Fetch plays";
+        case MenuRow::HireFetch: return "Offer your recordings at the Fencer";
         case MenuRow::Record: return "Record my fighting";
         case MenuRow::RecordTo: return "Record to";
         case MenuRow::Rename: return "Rename this recording";
@@ -292,8 +290,7 @@ inline std::string MenuHelp(MenuRow r, const MenuSettings& s, const std::string&
                                     : "A Fetch brain fights in your body against the clone. " + pilotKey + " does the same in the fight.";
         case MenuRow::PilotClone: return "The recording that fights in your body";
         case MenuRow::PilotView: return "Orbit watches from outside; first person stays in your head";
-        case MenuRow::HireFetch: return "Hire muscle lists one mercenary named Fetch. Off: the game's own offers, untouched.";
-        case MenuRow::HireClone: return "The recording your hired Fetch fights with";
+        case MenuRow::HireFetch: return "Hire muscle lists a mercenary for each recording, under its name. Off: the game's own offers.";
         case MenuRow::Record: return "Every fight you play adds to the recording below";
         case MenuRow::RecordTo: return "The recording in Clones/ that grows";
         case MenuRow::Rename: return "Opens a text box in this row";
@@ -333,7 +330,6 @@ inline std::string MenuValue(MenuRow r, const MenuSettings& s) {
         case MenuRow::Respawn: return "Bring back";
         case MenuRow::PilotClone: return s.pilotClone.empty() ? OwnRecording(s) : s.pilotClone;
         case MenuRow::PilotView: return s.pilotView == 1 ? "first person" : "orbit";
-        case MenuRow::HireClone: return s.hireClone.empty() ? OwnRecording(s) : s.hireClone;
         case MenuRow::RecordTo: return s.recordTo.empty() ? OwnRecording(s) : s.recordTo;
         case MenuRow::Rename: return s.targetThere ? "Rename" : "nothing yet";
         case MenuRow::Merge: return s.merging ? "merging..." : "Merge...";
@@ -349,7 +345,7 @@ inline std::string MenuValue(MenuRow r, const MenuSettings& s) {
 // is New... (Record to), which types a name rather than choosing one, and Left and Right pass over it.
 struct ChoiceList {
     std::vector<DropItem> items;
-    std::vector<std::string> names;   // the setting each item gives (Clone, PilotClone, HireClone, RecordTo)
+    std::vector<std::string> names;   // the setting each item gives (Clone, PilotClone, RecordTo)
     int current = -1;
     bool newItem = false;
 };
@@ -388,7 +384,6 @@ inline ChoiceList Choices(MenuRow r, const MenuSettings& s, const MenuLists& lis
             c.current = s.cloneWeapon < kCloneWeaponChoices ? s.cloneWeapon : -1;
             break;
         case MenuRow::PilotClone: recordingsOf(lists.clones, s.pilotClone); break;
-        case MenuRow::HireClone: recordingsOf(lists.clones, s.hireClone); break;
         case MenuRow::PilotView:
             c.items = {{"orbit", "watch from outside"}, {"first person", "stay in your head"}};
             c.current = s.pilotView == 1 ? 1 : 0;
@@ -646,7 +641,6 @@ private:
             case MenuRow::CloneWeapon: s.cloneWeapon = uint8_t(at); return MenuChange::CloneWeapon;
             case MenuRow::PilotClone: s.pilotClone = name; return MenuChange::PilotClone;
             case MenuRow::PilotView: s.pilotView = uint8_t(at); return MenuChange::PilotView;
-            case MenuRow::HireClone: s.hireClone = name; return MenuChange::HireClone;
             case MenuRow::RecordTo: s.recordTo = name; return MenuChange::RecordTo;
             default: return MenuChange::None;
         }
