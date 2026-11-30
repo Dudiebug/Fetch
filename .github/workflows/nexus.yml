@@ -63,6 +63,8 @@ jobs:
             sleep 10
           done
           sha256sum "$RUNNER_TEMP/dl/dsound.dll"
+          # The owner's recording, a clone to fight straight away: it goes in the zip when the release has it.
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -p Dudiebug.hsmclone -D "$RUNNER_TEMP/dl" --clobber 2>/dev/null             || echo "::warning::$TAG has no Dudiebug.hsmclone asset; the zip goes without it"
 
       # The zip mirrors the game folder so mod managers put the DLL next to the exe.
       - name: Package
@@ -73,6 +75,10 @@ jobs:
           stage="$RUNNER_TEMP/nexus"
           mkdir -p "$stage/HalfswordUE5/Binaries/Win64"
           cp "$RUNNER_TEMP/dl/dsound.dll" "$stage/HalfswordUE5/Binaries/Win64/"
+          if [ -f "$RUNNER_TEMP/dl/Dudiebug.hsmclone" ]; then
+            mkdir -p "$stage/HalfswordUE5/Binaries/Win64/Clones"
+            cp "$RUNNER_TEMP/dl/Dudiebug.hsmclone" "$stage/HalfswordUE5/Binaries/Win64/Clones/"
+          fi
           cat > "$stage/INSTALL.txt" <<'EOF'
           Fetch
 
@@ -82,6 +88,9 @@ jobs:
           2. Linux / Steam Deck (Proton): set the game's launch options to
              WINEDLLOVERRIDES="dsound=n,b" %command%
           3. Start the game and press ; to open the Fetch menu.
+
+          Clones/Dudiebug.hsmclone is the author's own recording: choose Dudiebug under "Clone to fight" to fight it
+          before you have recorded anything.
 
           To uninstall, delete dsound.dll. No game files are changed.
           GitHub: https://github.com/Dudiebug/Fetch
