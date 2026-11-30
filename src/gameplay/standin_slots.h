@@ -8,7 +8,7 @@
 //
 // This class logs what each slot looks like (at the first neutralise pass of a stand-in and again about 1 s and 3 s
 // later) so the failing step is on record, and anchors the slots combat::SlotAnchorPlan names (a weapon in the slot with
-// a live sheath constraint and in neither hand, the stand-in's own: "Parent Actor"): the waist slots' constraint is
+// a live sheath constraint and in neither hand, the stand-in's own: one of its holders): the waist slots' constraint is
 // pointed at the Mesh's pelvis body instead of BoneCore (which has no collision), the weapon's BaseMesh gets the held
 // weapons' body policy (gravity off, world geometry ignored), and Shift moves it with the body. A waist weapon more than
 // 15 cm from its socket (it fell while BoneCore had no collision, before the game made its constraint) is teleported

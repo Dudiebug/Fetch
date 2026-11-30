@@ -41,13 +41,14 @@ enum class Ev : uint8_t {
                   // fighter guarding who wins the weapon-skill roll and is not falling or out on their feet. part: the hand of the
                   // blade caught, or kNoPart. a: how fast it came (cm/s). b: how full the parry on it is, 0 to 1 (its Just
                   // Parried Rate: each catch adds to it, and a full one stops the blade's cut; it fades in a fraction of a second)
+    GiveUp,       // who gave up the fight (the game's surrender): once, when they do (Fetch 0.2.0 on)
 };
 constexpr uint8_t kEvLast = uint8_t(Ev::Death);                                        // the Events block's kinds
 constexpr uint8_t kEvFirstMore = uint8_t(Ev::Strike), kEvLastMore = uint8_t(Ev::Stage);  // the More block's
 inline bool MoreKind(uint8_t kind) { return kind >= kEvFirstMore && kind <= kEvLastMore; }
 // The Later block's kinds, and every kind added after them: a reader passes over a later kind it does not know (ReadEventsPayload),
 // so a new kind joins this block and an older Fetch keeps the rest of it.
-constexpr uint8_t kEvFirstLater = uint8_t(Ev::Parried), kEvLastLater = uint8_t(Ev::Parried);
+constexpr uint8_t kEvFirstLater = uint8_t(Ev::Parried), kEvLastLater = uint8_t(Ev::GiveUp);
 inline bool LaterKind(uint8_t kind) { return kind >= kEvFirstLater; }
 enum : uint8_t { kInEvents = 0, kInMore = 1, kInLater = 2 };   // the block an event is read from
 constexpr uint8_t kMe = 0, kFoe = 1;
@@ -59,7 +60,7 @@ constexpr uint32_t kMaxEvents = 4000000;     // a whole file's worth, far past w
 inline const char* EvName(Ev e) {
     static const char* const names[] = {"?", "Hit", "Clash", "Damage", "Sever", "ParryOn", "ParryOff", "Thrust", "Kick", "GrabOn", "GrabOff",
                                         "GrabbedOn", "GrabbedOff", "PickUp", "Drop", "StuckOn", "StuckOff", "Fall", "GetUp", "Death",
-                                        "Strike", "Armour", "Stage", "Parried"};
+                                        "Strike", "Armour", "Stage", "Parried", "GiveUp"};
     static_assert(sizeof(names) / sizeof(names[0]) == kEvLastLater + 1, "one name per event kind");
     return uint8_t(e) <= kEvLastLater ? names[uint8_t(e)] : "?";
 }

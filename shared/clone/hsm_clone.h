@@ -7,10 +7,12 @@
 #pragma once
 #include "hsm_clone_events.h"
 #include "hsm_clone_input.h"
+#include "hsm_clone_seen.h"
 #include "hsm_input.h"
 #include "hsm_owner.h"
 #include "hsm_protocol.h"
 #include "hsm_weapon_types.h"
+#include "sync/hsm_lockon.h"
 #include "sync/hsm_pose.h"
 #include "util/hsm_gzip.h"
 #include <algorithm>
@@ -42,6 +44,8 @@ constexpr int kPelvis = 0, kHead = 8, kHandL = 12, kHandR = 16, kFootL = 19, kFo
 constexpr int kKeyBit = 12;          // Action::KeyForward; Back, Left, Right follow
 constexpr int kRunBit = int(Action::Run);
 constexpr uint32_t kRowEvery = 3;    // one row every third sample (~18 a second); the stream keeps every sample
+constexpr float kRowMinMs = 45.f;    // and no sooner than this after the last one: above 66 frames a second a sample is a frame, and
+                                     // every third was 42 rows a second at 125, twice the file for the same play
 constexpr float kMaxRange = 1500.f;  // uu: further than this nobody is fighting
 constexpr float kMaxDtMs = 100.f, kFirstDtMs = 16.f, kMaxTurnDeg = 45.f;
 constexpr uint32_t kMaxRows = 3000000, kMaxSamples = 9000000, kMaxBlock = 64u << 20, kMaxStepSamples = 32;
@@ -64,11 +68,25 @@ constexpr uint32_t kSameRows = 9, kRecallMoves = 64;
 // from there or the move picked had it in front (kMisfitDeg off this one); one behind (kBehindDeg) within kFaceNearM, always.
 // After kFaceGiveUpMs the clone fights as it stands, and does not turn so again for kFaceRestMs.
 constexpr float kFaceDeg = 75.f, kBehindDeg = 120.f, kFaceNearM = 3.f, kMisfitDeg = 60.f, kFacedDeg = 20.f, kFaceTurnDegS = 360.f, kFaceGiveUpMs = 1500.f, kFaceRestMs = 1000.f;
+// The rework (docs/CLONE.md, "The rework"): each part has its own setting, and with all of them off the clone plays as it did.
+// Going nowhere: moving with the foe past kFarM, and neither within kWalkOffM of it nor newly armed kReachMs later. Waiting:
+// kWaitOutMs or more with no keys, a still mouse and both arms down while the foe stands out of reach.
+constexpr float kFarM = 4.f, kReachMs = 4000.f, kWaitOutMs = 1000.f, kStillMouse = .02f;
+constexpr float kGateCost = kDownMismatch / 2;   // the weapon gate: a row of another weapon type, taken only when none agrees
+constexpr float kOffLabel = kDownMismatch / 4;   // a row whose label the clone does not allow now (its purpose), likewise
+constexpr uint32_t kGateMinRows = 1000;          // about a minute of play: a weapon type with less is not gated
+constexpr float kGrabMostMs = 2000.f;             // keep_weapon: a recorded grab press longer than this plays this long
+// keep_weapon: a recorded grab press the brain came to the start of (Brain::TakeGrabRises).
+struct GrabRise { float ms = 0; bool held = false; };   // ms 0: none; held: the player's hand held something as it began
+constexpr float kSwingMs = 100.f;                // hold a swing: the clip playing is mid-swing when its next kSwingMs moves the mouse fast
 // Events (hsm_clone_events.h) belong to the Play block just before them. An older Fetch skips a kind it does not know.
 // More holds the event kinds added since (hsm_clone_events.h): it follows the Events block. Input (hsm_clone_input.h): the
 // sensitivity and the keys of things other than the fighter, after More. Later (pre12 on): the event kinds added since pre11, and
 // every kind added after (hsm_clone_events.h LaterKind), after Input. A new kind of event goes in Later, never in a new block.
-enum class Block : uint8_t { Play = 1, Name = 2, Kit = 3, Events = 4, More = 5, Input = 6, Later = 7 };
+// Seen (0.2.0 on, hsm_clone_seen.h): what else the recorder saw at each row of the play, after Later. Packed (0.4.0 on,
+// hsm_clone_pack.h): a run of the blocks above, deflated; a reader expands it first (ExpandRecording), and Load reads only the
+// expanded file. An older Fetch skips it, and so plays only what is not packed.
+enum class Block : uint8_t { Play = 1, Name = 2, Kit = 3, Events = 4, More = 5, Input = 6, Later = 7, Seen = 8, Packed = 9 };
 // Never played: the camera lock flips the player's own setting, the middle button is a debug trace, Talk opens nothing here.
 constexpr uint32_t kPlayable = ((1u << kActionCount) - 1) & ~(1u << uint32_t(Action::ToggleCameraLock) | 1u << uint32_t(Action::Talk) | 1u << uint32_t(Action::MiddleMouse));
 // How much each feature counts, tuned on held-out recordings (the cost squares the difference, so these are squared).
@@ -226,12 +244,24 @@ inline void Features(const Seen& me, const Seen& foe, const sync::V3* loose, flo
 // Who is on the ground in a row of Features: fallen, knocked out or downed.
 inline bool FoeDown(const float* row) { return row[kFoeFallen] > .5f || row[kFoeOut] > .5f || row[kFoeDowned] > .5f; }
 inline bool MeDown(const float* row) { return row[kMyFallen] > .5f || row[kMyDowned] > .5f; }
+// Whether a hand holds something, as a row of Features says: a weapon in it, or for the left hand the shaft of a two handed grip
+// (keep_weapon, hsm_clone_grab.h). hand 0 the right, 1 the left.
+inline bool HandHolds(const float* row, int hand) {
+    return hand == 0 ? row[kMyReach] > 0 : row[kMyReach + 1] > 0 || row[kMyOffhand] > .5f;
+}
 // How far the foe is, in metres: Features squeezes it past 3 m (features 17 and 18).
 inline float FoeMetres(const float* row) { const float r = std::hypot(row[17], row[18]); return r <= 3.f ? r : 3.f + (r - 3.f) / .25f; }
 // Which way the foe is, in degrees off straight ahead: + to the right.
 inline float FoeBearingDeg(const float* row) { return std::atan2(row[18], row[17]) * 57.29578f; }
 // Why a row is not played. Played: it is.
-enum class Out : uint8_t { Played, WalkOff, Idle };
+// Nowhere and Waiting are left out only by a brain that is told to (Steer::leaveOut, leave_out=): kFarM, kWaitOutMs.
+enum class Out : uint8_t { Played, WalkOff, Idle, Nowhere, Waiting };
+constexpr size_t kOutKinds = 5;
+// The recorder's foe is the nearest fighter, picked again twice a second: when another one takes its place, the foe a row sees
+// is suddenly somewhere else (further than a fighter moves in the time, kFoeJumpMs and at least kFoeJumpM) or suddenly healthier
+// (kFoeJumpHealth of a body part or more). What the player did next was for the new foe. From this version the recorder ends
+// the stretch of play there; in older recordings it is read off these two signs (Db::FoeChangedAfter).
+constexpr float kFoeJumpM = 1.f, kFoeJumpMs = 15.f, kFoeJumpHealth = .5f;
 
 // What hurt the fighter lately (kPainMs), from the rows it saw: [0] with the foe in front, [1] behind or beside it. Db works it
 // out for each recorded row and Brain for what the clone sees, the same way, so the two can be matched.
@@ -320,7 +350,25 @@ struct NearTrace {
     }
 };
 // What the clone minds when it picks a row (Db::Nearest): none of it, by default. trace: what it weighed goes there.
-struct Mind { const std::array<float, 2>* pain = nullptr; const Recall* recall = nullptr; float ms = 0; NearTrace* trace = nullptr; };
+// weights: what each feature counts (null: kWeights). stay: what the row ahead of the one playing costs, as a share. group: the
+// weapon type the clone holds, for the weapon gate (-1: no gate). mult: what each row's cost is multiplied by (null: 1), none
+// under 1 / widen. label and allow: a row whose label's bit is not in allow costs kOffLabel more. kind and kindMult: a row's
+// kind, and what a row of each kind costs, times, in this search (1 or more). veto: a byte a row, 1 for a row that is not picked.
+// sorts: more ways of putting rows in kinds, each with what a row of each kind costs, times, in this search (1 or more); a sort
+// with no `of` is not used. Each part of the rework that needs one has its slot (kSortPhase and on).
+struct RowSort { const uint8_t* of = nullptr; const float* mult = nullptr; };
+constexpr int kRowSorts = 4;
+constexpr int kSortPhase = 0;   // fight phases (hsm_clone_habits.h); 1 is the feet net's (hsm_clone_feetnet.h kSortFeet)
+struct Mind {
+    const std::array<float, 2>* pain = nullptr; const Recall* recall = nullptr; float ms = 0; NearTrace* trace = nullptr;
+    const float* weights = nullptr; float stay = kStay; int group = -1;
+    bool leaveOut = false;   // rows of going nowhere and of waiting are not picked either (Db::LeftOutMore)
+    const float* mult = nullptr; float widen = 1;
+    const uint8_t* label = nullptr; uint32_t allow = ~0u;
+    const uint8_t* kind = nullptr; const float* kindMult = nullptr;
+    const uint8_t* veto = nullptr;
+    std::array<RowSort, kRowSorts> sorts{};
+};
 
 // A file name from a player's name or a clone= value: letters, digits, - and _ only, so it cannot leave Clones/.
 inline std::string FileStem(const std::string& name) {
@@ -408,8 +456,8 @@ public:
     // false: not a clone file of this version, or no play in it. A bad or cut block ends the reading; what came before stands.
     // Everything played is forced within what a player's input can be.
     bool Load(const uint8_t* data, size_t size) {
-        rows_ = 0; feats_.clear(); starts_.clear(); samples_.clear(); name_.clear(); kit_.clear(); events_.clear(); blockStart_.clear(); blockKnown_.clear(); out_.clear(); leftOut_.fill(0); pain_.clear();
-        blockLook_.clear(); keys_.clear(); presses_.clear(); sources_.clear(); blockSource_.clear();
+        rows_ = 0; armourUnread_ = 0; feats_.clear(); starts_.clear(); samples_.clear(); name_.clear(); kit_.clear(); events_.clear(); blockStart_.clear(); blockKnown_.clear(); out_.clear(); leftOut_.fill(0); pain_.clear();
+        blockLook_.clear(); keys_.clear(); presses_.clear(); sources_.clear(); blockSource_.clear(); seen_.clear(); seenRows_ = 0;
         // Whose play each Play block is: the Name in effect when it loads. A merged file has each source's Name before its play
         // (hsm_clone_merge.h); a Name with no play after it (the merged name, a rename) starts no source.
         std::string nameNow;
@@ -419,6 +467,7 @@ public:
         bool inputOpen = false;  // no block but its Events and More since that Play block: its Input block may follow
         bool moreOpen = false;   // the last block was its Events block: a More block may follow
         bool laterOpen = false;  // no block but its Events, More and Input since that Play block: its Later block may follow
+        bool seenOpen = false;   // no block but those since that Play block: its Seen block may follow
         size_t blockEvents = 0;  // where that play's events start in events_
         // A play no More block followed is from before pre11, whose armour columns came from a slot table that was wrong (it read
         // greaves as a helmet): its rows say the armour is not known.
@@ -443,7 +492,7 @@ public:
                 playBase = uint32_t(samples_.size());
                 playRow = starts_.size(); playMore = false;
                 if (!AddPlay(d, len)) break;
-                playSamples = uint32_t(samples_.size()) - playBase; playOpen = true; inputOpen = true; laterOpen = true;
+                playSamples = uint32_t(samples_.size()) - playBase; playOpen = true; inputOpen = true; laterOpen = true; seenOpen = true;
                 blockStart_.push_back(playBase); blockKnown_.push_back(0); blockLook_.push_back({});
                 if (sources_.empty() || named) sources_.push_back(nameNow);
                 named = false;
@@ -489,8 +538,18 @@ public:
                 playOpen = moreOpen = inputOpen = laterOpen = false;
                 p += size_t(len) + 9;
                 continue;
+            } else if (kind == uint8_t(Block::Seen)) {
+                std::vector<RowSeen> got;   // a bad one, or one that is not this play's, is left out alone
+                if (seenOpen && ReadSeenPayload(d, len, uint32_t(starts_.size() - playRow), got)) {
+                    seen_.resize(starts_.size());
+                    std::copy(got.begin(), got.end(), seen_.begin() + std::ptrdiff_t(playRow));
+                    seenRows_ += uint32_t(got.size());
+                }
+                playOpen = moreOpen = inputOpen = laterOpen = seenOpen = false;
+                p += size_t(len) + 9;
+                continue;
             }
-            if (kind != uint8_t(Block::Play)) playOpen = inputOpen = laterOpen = false;
+            if (kind != uint8_t(Block::Play)) playOpen = inputOpen = laterOpen = seenOpen = false;
             moreOpen = false;
             if (kind == uint8_t(Block::Name) && len <= kMaxName * 4) { name_.assign(reinterpret_cast<const char*>(d), len); nameNow = name_; named = true; }
             if (kind == uint8_t(Block::Kit)) kit_.assign(d, d + len);
@@ -498,16 +557,47 @@ public:
         }
         closePlay();
         rows_ = uint32_t(starts_.size());
+        seen_.resize(rows_);
+        ForgetUnreadArmour();
+        MarkGroups();
         if (sources_.size() == 1) sources_[0] = name_;   // one player's: the name it has now (a rename goes on the end)
         PairKeys();
         GuessLooks();
         MarkLeftOut();
+        MarkFoeChanges();
         MarkPain();
         return rows_ > 0;
     }
     // Why the clone does not play this row (Out::Played: it does), and how many rows each reason left out.
     Out LeftOut(uint32_t row) const { return Out(out_[row]); }
     uint32_t LeftOutCount(Out why) const { return leftOut_[size_t(why)]; }
+    // What more a brain may leave out of the rows that play: Out::Nowhere, Out::Waiting, or Out::Played for neither. Their
+    // counts are in LeftOutCount; LeftOutCount(Out::Played) still counts them, as they play unless a brain says otherwise.
+    Out LeftOutMore(uint32_t row) const { return Out(more_[row]); }
+    // What else the recorder saw at a row (hsm_clone_seen.h): known is false where the recording is from before 0.2.0.
+    const RowSeen& Seen(uint32_t row) const { return seen_[row]; }
+    uint32_t SeenRows() const { return seenRows_; }
+    // Whether the recorder's foe became another fighter right after this sample, read off the rows (kFoeJumpM): a brain told to
+    // (Steer::foeCut) ends the clip there, as it does where the recording says the stretch ended.
+    bool FoeChangedAfter(uint32_t sample) const { return (change_[sample >> 3] >> (sample & 7u) & 1u) != 0; }
+    uint32_t FoeChanges() const { return changes_; }
+    // The weapon type a row was played with (WeaponGroupOf), and how many rows the clone plays of each.
+    uint8_t Group(uint32_t row) const { return group_[row]; }
+    uint32_t GroupRows(uint8_t g) const { return g < kWeaponGroups ? groupRows_[g] : 0; }
+    // Mouse counts a millisecond that make a swing for this player: the top quarter of their own moving samples.
+    float SwingMouse() const { return swingMouse_; }
+    // Whether the clip playing at this sample is mid-swing: its next kSwingMs moves the mouse that fast.
+    bool MidSwing(uint32_t at) const {
+        float m = 0, held = 0;
+        for (uint32_t i = at; i < samples_.size() && held < kSwingMs; ++i) {
+            const Sample& x = samples_[i];
+            m += std::fabs(x.axes[kTurn]) + std::fabs(x.axes[kLook]); held += x.dtMs;
+            if (x.end) break;
+        }
+        return held > 0 && swingMouse_ > 0 && m / held >= swingMouse_;
+    }
+    // Rows whose armour the file says was read but which ForgetUnreadArmour took for not read.
+    uint32_t ArmourUnreadRows() const { return armourUnread_; }
     const std::string& name() const { return name_; }
     const std::vector<uint8_t>& kit() const { return kit_; }   // the player's passport save: not checked here (CheckPassportSave)
     // Whose play the file holds: one name for a recording of one player, each one merged for a merged file (hsm_clone_merge.h),
@@ -576,16 +666,23 @@ public:
         return size_t(std::lower_bound(presses_.begin(), presses_.end(), sample, [](const KeyAt& k, uint32_t v) { return k.sample < v; }) - presses_.begin());
     }
     uint32_t start(uint32_t row) const { return starts_[row]; }
+    // The last row starting at or before a sample (0 when none does).
+    uint32_t RowAt(uint32_t sample) const {
+        const auto b = starts_.begin(), e = starts_.begin() + rows_;
+        const uint32_t i = uint32_t(std::upper_bound(b, e, sample) - b);
+        return i > 0 ? i - 1 : 0;
+    }
     const float* row(uint32_t i) const { return &feats_[size_t(i) * kFeatures]; }
     // What hurt the player at this row (Pain::Now), as the clone's own pain is matched with it.
     std::array<float, 2> pain(uint32_t i) const { return pain_[i]; }
     // A row where a different one of the two is on the ground costs kDownMismatch more: a standing foe is never struck as if
     // it lay there, nor does a clone on its feet play a player getting up. With pain, the row's is matched with it.
-    float Cost(uint32_t i, const float* q, float limit = 3.4e38f, const std::array<float, 2>* pain = nullptr) const {
+    float Cost(uint32_t i, const float* q, float limit = 3.4e38f, const std::array<float, 2>* pain = nullptr, const float* weights = nullptr) const {
         const float* f = row(i);
+        const float* w = weights ? weights : kWeights;
         float c = FoeDown(f) != FoeDown(q) || MeDown(f) != MeDown(q) ? kDownMismatch : 0.f;
         if (pain) for (int k = 0; k < 2; ++k) { const float e = pain_[i][k] - (*pain)[k]; c += kPainWeight * e * e; }
-        for (int k = 0; k < kFeatures && c < limit; ++k) { const float e = f[k] - q[k]; c += kWeights[k] * e * e; }
+        for (int k = 0; k < kFeatures && c < limit; ++k) { const float e = f[k] - q[k]; c += w[k] * e * e; }
         // What the foe wears, when both know it: a recording from before armour was read, or a moment it was not, says nothing.
         if (kArmourWeight > 0 && f[kArmorKnown] > .5f && q[kArmorKnown] > .5f)
             for (int k = kFoeArmor; k < kFoeArmor + kParts && c < limit; ++k) { const float e = f[k] - q[k]; c += kArmourWeight * e * e; }
@@ -604,24 +701,38 @@ public:
     // With a trace, a row's cost is worked out on past the best so far, up to the trace's limit, so the cheapest kTraceTop are
     // known; the row picked is the same, as a cost cut short is never under the best so far and the rest only adds to it.
     uint32_t Nearest(const float* q, uint32_t stay, uint32_t from = 0, uint32_t count = kScanRows, const Mind& mind = {}) const {
-        if (stay < rows_ && !Plays(stay)) stay = rows_;
+        const bool less = mind.leaveOut && playedLess_ > 0;   // none left without them: they play
+        if (stay < rows_ && (!Plays(stay) || (less && more_[stay]) || (mind.veto && mind.veto[stay]))) stay = rows_;
         uint32_t best = stay;
-        float cost = stay < rows_ ? Cost(stay, q, 3.4e38f, mind.pain) * kStay * (mind.recall ? mind.recall->Cost(stay, mind.ms, true) : 1.f) : 3.4e38f;
+        // What a row costs past its distance: the gate and the label add, then its multiplier.
+        auto added = [&](uint32_t i) {
+            float a = 0;
+            if (mind.group >= 0 && group_[i] != uint8_t(mind.group)) a += kGateCost;
+            if (mind.label && !(mind.allow >> (mind.label[i] & 31u) & 1u)) a += kOffLabel;
+            return a;
+        };
+        auto whole = [&](uint32_t i, float limit) {
+            const float a = added(i);
+            float m = (mind.mult ? mind.mult[i] : 1.f) * (mind.kindMult ? mind.kindMult[mind.kind[i]] : 1.f);
+            for (const RowSort& s : mind.sorts) if (s.of) m *= s.mult[s.of[i]];
+            return (Cost(i, q, limit * mind.widen - a, mind.pain, mind.weights) + a) * m;
+        };
+        float cost = stay < rows_ ? whole(stay, 3.4e38f) * mind.stay * (mind.recall ? mind.recall->Cost(stay, mind.ms, true) : 1.f) : 3.4e38f;
         NearTrace* const t = mind.trace;
         if (t) {
             t->Clear(rows_);
             if (stay < rows_) {
                 t->stay = stay;
-                t->stayRaw = Cost(stay, q, 3.4e38f, mind.pain);
+                t->stayRaw = whole(stay, 3.4e38f);
                 t->stayRecall = mind.recall ? mind.recall->Cost(stay, mind.ms, true) : 1.f;
                 t->stayCost = cost;
             }
         }
         count = std::min(count, rows_);
         for (uint32_t n = 0, i = from % std::max(rows_, 1u); n < count; ++n, i = i + 1 == rows_ ? 0 : i + 1) {
-            if (!Plays(i)) continue;
+            if (!Plays(i) || (less && more_[i]) || (mind.veto && mind.veto[i])) continue;
             const float limit = t ? std::max(cost, t->limit()) : cost;
-            float c = Cost(i, q, limit, mind.pain);
+            float c = whole(i, limit);
             if (t && c < limit) {
                 const float r = mind.recall ? mind.recall->Cost(i, mind.ms, false) : 1.f;
                 t->Keep({i, c, r, c * r});
@@ -705,8 +816,88 @@ private:
             }
             i = j;
         }
+        // The time from one row to the next, and whether the stretch of play ends between them.
+        auto between = [&](uint32_t a, bool& cut) {
+            float ms = 0;
+            for (uint32_t x = starts_[a]; x < starts_[a + 1]; ++x) { ms += samples_[x].dtMs; cut = cut || samples_[x].end != 0; }
+            return ms;
+        };
+        auto keys = [&](const float* f) { return f[35] + f[36] + f[37] + f[38] > .5f; };
+        more_.assign(rows_, uint8_t(Out::Played));
+        {
+            for (uint32_t r = 0; r < rows_; ++r) {
+                const float* f = row(r);
+                if (out_[r] != uint8_t(Out::Played) || FoeDown(f) || MeDown(f) || FoeMetres(f) <= kFarM || !keys(f)) continue;   // more_: of the rows that play
+                const bool armed = f[13] > .5f || f[14] > .5f;
+                bool got = false, cut = false;
+                float ms = 0;
+                for (uint32_t q = r; q + 1 < rows_ && !got && !cut && ms <= kReachMs; ++q) {
+                    ms += between(q, cut);
+                    const float* g = row(q + 1);
+                    if (!cut) got = FoeMetres(g) < kWalkOffM || FoeDown(g) || (!armed && (g[13] > .5f || g[14] > .5f));
+                }
+                if (!got && !cut && ms > kReachMs) more_[r] = uint8_t(Out::Nowhere);   // a stretch that ends first says nothing
+            }
+        }
+        {
+            auto waits = [&](uint32_t r) {
+                const float* f = row(r);
+                return !FoeDown(f) && !MeDown(f) && FoeMetres(f) > kWalkOffM && !keys(f) && f[39] < .5f && f[40] < .5f &&
+                       std::fabs(f[33]) < kStillMouse && std::fabs(f[34]) < kStillMouse;
+            };
+            for (uint32_t r = 0; r < rows_;) {
+                if (!waits(r)) { ++r; continue; }
+                uint32_t q = r;
+                float ms = 0;
+                for (bool cut = false; q + 1 < rows_ && waits(q + 1); ++q) {
+                    const float step = between(q, cut);
+                    if (cut) break;
+                    ms += step;
+                }
+                if (ms >= kWaitOutMs)
+                    for (uint32_t k = r; k <= q; ++k) if (out_[k] == uint8_t(Out::Played)) more_[k] = uint8_t(Out::Waiting);
+                r = q + 1;
+            }
+        }
         leftOut_.fill(0);
         for (uint8_t o : out_) ++leftOut_[o];
+        for (uint8_t o : more_) if (o != uint8_t(Out::Played)) ++leftOut_[o];
+        playedLess_ = leftOut_[size_t(Out::Played)] - leftOut_[size_t(Out::Nowhere)] - leftOut_[size_t(Out::Waiting)];
+    }
+    // Each row's weapon type, and the mouse speed that is a swing for this player.
+    void MarkFoeChanges() {
+        change_.assign(samples_.size() / 8 + 1, 0);
+        changes_ = 0;
+        for (uint32_t r = 1; r < rows_; ++r) {
+            const uint32_t from = starts_[r - 1], to = starts_[r];
+            if (to <= from || to > samples_.size()) continue;
+            float ms = 0; bool ended = false;
+            for (uint32_t s = from; s < to; ++s) { ms += samples_[s].dtMs; ended = ended || samples_[s].end; }
+            if (ended) continue;
+            const float* a = row(r - 1);
+            const float* b = row(r);
+            float ha = 0, hb = 0;
+            for (int k = 1; k <= kParts; ++k) { ha += a[kFoeHealth + k]; hb += b[kFoeHealth + k]; }
+            const float d = std::fabs(FoeMetres(b) - FoeMetres(a));
+            if (!(d > kFoeJumpM && d > kFoeJumpMs * ms / 1000) && hb - ha < kFoeJumpHealth) continue;
+            change_[(to - 1) >> 3] |= uint8_t(1u << ((to - 1) & 7u));
+            ++changes_;
+        }
+    }
+    void MarkGroups() {
+        group_.resize(rows_);
+        groupRows_.fill(0);
+        for (uint32_t r = 0; r < rows_; ++r) { group_[r] = WeaponGroupOf(row(r)); ++groupRows_[group_[r]]; }
+        std::vector<float> speed;
+        for (const Sample& x : samples_) {
+            const float m = std::fabs(x.axes[kTurn]) + std::fabs(x.axes[kLook]);
+            if (m > .01f) speed.push_back(m / std::max(1.f, x.dtMs));
+        }
+        swingMouse_ = 0;
+        if (speed.empty()) return;
+        const size_t at = size_t(.75 * double(speed.size() - 1));
+        std::nth_element(speed.begin(), speed.begin() + std::ptrdiff_t(at), speed.end());
+        swingMouse_ = speed[at];
     }
     // Each row's pain, over its stretch of play only: what came before a stretch is not known.
     void MarkPain() {
@@ -764,7 +955,31 @@ private:
     std::vector<KeyAt> presses_;
     std::vector<uint8_t> out_;           // each row's Out
     std::vector<std::array<float, 2>> pain_;   // each row's Pain::Now
-    std::array<uint32_t, 3> leftOut_{};  // rows by Out: [Played] is the rows that play
+    std::array<uint32_t, kOutKinds> leftOut_{};  // rows by Out: [Played] is the rows that play
+    std::vector<uint8_t> more_;          // each row's Out::Nowhere or Out::Waiting, of the rows that play
+    std::vector<RowSeen> seen_;          // a row each
+    uint32_t seenRows_ = 0;
+    std::vector<uint8_t> change_;        // a bit a sample: the recorder's foe changed after it (MarkFoeChanges)
+    uint32_t changes_ = 0;
+    uint32_t playedLess_ = 0;            // rows that play and are neither
+    std::vector<uint8_t> group_;         // each row's weapon type
+    std::array<uint32_t, kWeaponGroups> groupRows_{};
+    float swingMouse_ = 0;
+    uint32_t armourUnread_ = 0;
+
+    // Fetch up to this fix looked for armour among the actors attached to a fighter, where the game keeps none (it copies each
+    // piece's meshes onto the fighter and destroys the piece), so every row it wrote says the armour was read and both fighters
+    // were bare. A fighter the game dresses is never bare: one with nothing on the legs gets underwear (BP_Armor_Legs_Panties,
+    // Willie_BP Set Up Armor), which reads as cloth. Both bare is that reader, then, and the row says the armour is not known.
+    void ForgetUnreadArmour() {
+        armourUnread_ = 0;
+        for (uint32_t r = 0; r < rows_; ++r) {
+            float* f = &feats_[size_t(r) * kFeatures];
+            if (f[kArmorKnown] < .5f || std::any_of(f + kFoeArmor, f + kArmorKnown, [](float x) { return x != 0.f; })) continue;
+            f[kArmorKnown] = 0.f;
+            ++armourUnread_;
+        }
+    }
 };
 
 // Why the clone plays what it does (Brain::lastLook). BestMatch: the row that fit best. KeptPlaying: the move playing fit best,
@@ -777,22 +992,101 @@ struct LookTrace {
     LookWhy why = LookWhy::None;
     std::array<float, 2> pain{};
     float foeMetres = 0, foeDeg = 0;
+    bool byEvent = false;                  // the look came early, on something that happened (event_looks)
 };
 
 // look: the sensitivity the mouse axes were recorded at (not known: play them at the sensitivity the game is set to).
 struct Output { std::array<float, kAxisCount> axes{}; uint32_t buttons = 0; float yaw = 0, pitch = 0; LookScale look; };
 
+// Smooth mouse (smooth_mouse): a clip plays a recorded sample whole once the game's frames have spent its time, so a frame shorter
+// than the sample plays none of it, and its mouse is 0 there and doubled on the next. Spread instead, each frame gets the share of
+// the mouse (and of the camera turn) of the time it covers. Of a sample dtMs long with givenMs of it played already: what is left
+// when it plays whole, and what a frame owing budgetMs of the clip (short of the whole sample) plays of it ahead. They add to 1.
+inline float MouseRest(float givenMs, float dtMs) { return dtMs > 0 ? std::clamp(1.f - givenMs / dtMs, 0.f, 1.f) : 1.f; }
+inline float MouseAhead(float budgetMs, float givenMs, float dtMs) { return dtMs > 0 ? std::clamp((std::min(budgetMs, dtMs) - givenMs) / dtMs, 0.f, 1.f) : 0.f; }
+
+// How the replay brain plays, past what it picks: each off here, and each its own [fetch] setting (docs/CLONE.md).
+// smoothMouse: MouseRest and MouseAhead (smooth_mouse=, which Fetch has on by default). The rest is the rework's, and as it
+// stands here the brain plays as it did before it.
+struct Steer {
+    bool smoothMouse = false;
+    float stay = kStay, queryMs = kQueryMs;   // what the row ahead of the one playing costs; how often the brain looks
+    float holdSwing = 1;       // hold_swing: stay is multiplied by this while the clip playing is mid-swing (under 1 holds it)
+    bool weaponGate = false;   // weapon_gate: a row of another weapon type than the one in hand costs kGateCost more
+    bool leaveOut = false;     // leave_out: going nowhere and waiting are not picked (Out::Nowhere, Out::Waiting)
+    bool foeCut = false;       // foe_cut: a clip ends where the recorder's foe became another fighter (Db::FoeChangedAfter)
+    float vote = 0, voteSpan = .5f;   // vote: among the rows within (1 + voteSpan) of the cheapest, the one most of them agree with
+    float eventMs = 0;         // event_looks: between two looks the brain peeks this often and looks at once if something happened
+    bool lock = false;         // lock: with a guard up the camera follows the game's lock-on rule (Step's LockAim)
+    float lockStrength = 0;    //   the game's Lock on Strength: how fast it turns
+    bool face = true;          // turns to a foe well off to the side or behind before it plays (a split's feet leave it to the hands)
+    bool keepCost = false;     // lastCost() is worked out at each look (the look log, the lab)
+};
+
+// What the camera lock needs each frame, in the game's units: the clone's spine, head and eye, and the foe's spine. foeUp: the foe
+// stands (the game's lock lets go of a fallen fighter).
+struct LockAim { lockon::V3 body, head, eye, foe; bool foeUp = false; };
+
 class Brain {
 public:
     explicit Brain(const Db& db) : db_(db) {}
+    void SetSteer(const Steer& s) { steer_ = s; }
+    const Steer& steer() const { return steer_; }
     void Reset(float yawDeg, float pitchDeg) {
         out_ = Output{}; out_.yaw = yawDeg; out_.pitch = pitchDeg;
-        playing_ = false; cursor_ = 0; budgetMs_ = 0; sinceQueryMs_ = 0; fixDeg_ = 0; recent_.clear();
+        playing_ = false; cursor_ = 0; budgetMs_ = 0; givenMs_ = 0; sinceQueryMs_ = 0; fixDeg_ = 0; recent_.clear();
         pain_.Forget(); recall_.Forget(); facing_ = false; faceSinceMs_ = 0; noFaceUntilMs_ = 0;   // a new fight: nothing minded
         turns_ = hurtMoves_ = 0;
         held_.clear(); keys_.clear(); keyAt_ = 0;   // a new fighter: nothing of it is held
         moveFrom_ = 0;
+        peekMs_ = 0; haveSeen_ = false; lock_ = lockon::Tracker{}; looks_ = eventLooks_ = moves_ = 0; lastCost_ = 0;
+        rises_.fill(GrabRise{}); commit_ = false;
     }
+    // Past a row's distance (Mind): what each feature counts, each row's multiplier (none under 1 / widen), each row's label and
+    // the labels allowed now. The arrays are the caller's and outlive the brain's use of them; null: none.
+    void SetWeights(const float* w) { weights_ = w; }
+    void SetMult(const float* m, float widen) { mult_ = m; widen_ = m ? std::max(1.f, widen) : 1.f; }
+    void SetLabels(const uint8_t* l) { labels_ = l; }
+    // Each row's kind (under `kinds` of them), and a table of kinds * kinds: what a row of kind b costs, times, when the move
+    // playing is of kind a, at [a * kinds + b]. Never under 1.
+    void SetKinds(const uint8_t* kind, const float* table, int kinds) { kinds_ = kind; kindTable_ = table; kindCount_ = kinds; }
+    // Rows that are never picked, a byte a row (hsm_clone_veto.h); the caller may change it between looks.
+    void SetVeto(const uint8_t* v) { veto_ = v; }
+    // A sort of rows (Mind::sorts) in its slot: each row's kind, and what each kind costs, times, in the looks from now (never
+    // under 1). The caller may change the table, or point it elsewhere, between looks. of null: the slot is not used.
+    void SetSort(int slot, const uint8_t* of, const float* mult) { if (slot >= 0 && slot < kRowSorts) sorts_[size_t(slot)] = {of, of ? mult : nullptr}; }
+    // Stops the move playing, so the next look starts another (its row may have just been left out).
+    void Stop() { if (playing_) { playing_ = false; ReleaseKeys(); } commit_ = false; }
+    // Holds the move playing (clone_intent, hsm_clone_intent.h): while set, a look goes on with it and weighs nothing else.
+    void SetCommit(bool on) { commit_ = on; }
+    bool committed() const { return commit_; }
+    // Where the clip playing began: the sample of the row its move was picked at (a move that goes on counts on).
+    uint32_t clipFrom() const { return moveFrom_; }
+    // keep_weapon (hsm_clone_grab.h): for each hand (0 right, 1 left), how long the recorded grab press whose first sample the
+    // brain played since the last call was held in the recording (ms, 0: none), and whether the player's hand held something
+    // as it began (the row at or before its first sample). A press is begun where its key goes down in the recording, or where
+    // its stretch of play begins; a clip that starts with the key down begins none.
+    std::array<GrabRise, 2> TakeGrabRises() { const std::array<GrabRise, 2> r = rises_; rises_.fill(GrabRise{}); return r; }
+    uint32_t moves() const { return moves_; }   // this fight: moves begun (a look that goes on with the move playing begins none)
+    void SetAllow(uint32_t a) { allow_ = a; }
+    // The row a look would pick now with no label asked of it, changing nothing: what the recording itself says fits best.
+    // rows(): none.
+    uint32_t Peek(const float* seen) const {
+        const std::array<float, 2> pain = pain_.Now();
+        Mind mind{&pain, &recall_, clockMs_, nullptr};
+        mind.weights = weights_; mind.mult = mult_; mind.widen = widen_; mind.leaveOut = steer_.leaveOut; mind.stay = steer_.stay; mind.veto = veto_;
+        mind.sorts = sorts_;
+        if (steer_.weaponGate) { const uint8_t g = WeaponGroupOf(seen); if (db_.GroupRows(g) >= kGateMinRows) mind.group = g; }
+        return db_.Nearest(seen, playing_ ? db_.RowAhead(cursor_) : db_.rows(), scan_, kScanRows, mind);
+    }
+    // What the camera is eased to and turned to face: the foe (kFoeX), or the weapon lying nearest (kLoose) when the clone is
+    // going for it. The feature is the thing's place ahead of the camera, x then y.
+    void SetAim(int featureX) { aimX_ = featureX; }
+    int aim() const { return aimX_; }
+    uint32_t looks() const { return looks_; }             // this fight: looks that picked
+    uint32_t eventLooks() const { return eventLooks_; }   // and those of them that came early
+    float lastCost() const { return lastCost_; }          // what the last pick cost (Steer::keepCost, or a trace)
+    bool locked() const { return lock_.target() != 0; }
     // Keeps what each Look weighed (lastLook): only the overlay wants it, and it costs a little time a Look.
     void SetTrace(bool on) { trace_ = on; }
     bool tracing() const { return trace_; }
@@ -811,7 +1105,11 @@ public:
         for (uint16_t k : held_) keys_.push_back(uint16_t(db_.keys()[k].partner));
         held_.clear();
     }
-    bool NeedsLook() const { return !playing_ || sinceQueryMs_ >= kQueryMs; }
+    // Puts the next look of the clock this much later, once: a split's two brains then look in turn, not in one frame.
+    void Delay(float ms) { sinceQueryMs_ -= ms; }
+    bool NeedsLook() const {
+        return !playing_ || sinceQueryMs_ >= steer_.queryMs || (steer_.eventMs > 0 && sinceQueryMs_ - peekMs_ >= steer_.eventMs);
+    }
     // The mouse movement of the last kPrevMs, for Features.
     float PrevTurn() const { float v = 0; for (const Moved& m : recent_) v += m.turn; return v; }
     float PrevLook() const { float v = 0; for (const Moved& m : recent_) v += m.look; return v; }
@@ -831,12 +1129,23 @@ public:
     // the row's bearing to the foe: the row's input then lands where it did for the player. A foe well off to the side or
     // behind, where the recording has nothing that fits or it hurts from, is turned to first (Step), the move picked after.
     void Look(const float* seen) {
+        bool byEvent = false;
+        if (steer_.eventMs > 0 && playing_ && sinceQueryMs_ < steer_.queryMs) {   // a peek between two looks
+            peekMs_ = sinceQueryMs_;
+            if (!haveSeen_ || !Happened(seen)) return;
+            byEvent = true;
+        }
+        peekMs_ = 0;
+        std::copy(seen, seen + kFeatures, lastSeen_.begin());
+        haveSeen_ = true;
         pain_.Add(clockMs_, seen);
         if (pain_.lost() >= kHurtMin && playing_) { recall_.Hurt(clockMs_); ++hurtMoves_; }
         const std::array<float, 2> pain = pain_.Now();
-        const bool apart = std::hypot(seen[kFoeX], seen[kFoeX + 1]) > 0.5;
-        const float now = FoeBearingDeg(seen);
+        const bool apart = std::hypot(seen[aimX_], seen[aimX_ + 1]) > 0.5;
+        const float now = BearingDeg(seen);
         sinceQueryMs_ = 0;
+        look_.byEvent = byEvent;
+        if (!steer_.face) facing_ = false;
         if (facing_) {
             if (apart && std::fabs(now) > kFacedDeg && clockMs_ - faceSinceMs_ < kFaceGiveUpMs) {
                 fixDeg_ = now;
@@ -848,11 +1157,32 @@ public:
         }
         const uint32_t stay = playing_ ? db_.RowAhead(cursor_) : db_.rows();
         if (stay < db_.rows()) recall_.Picked(stay, clockMs_, true);   // how far the move playing got: going back is a repeat
-        const uint32_t row = db_.Nearest(seen, stay, scan_, kScanRows, Mind{&pain, &recall_, clockMs_, trace_ ? &look_.weighed : nullptr});
+        if (commit_ && playing_) {   // the move playing is held (SetCommit): it goes on, and nothing else is weighed
+            ++looks_;
+            if (stay < db_.rows()) row_ = stay;
+            if (trace_ || steer_.keepCost) lastCost_ = stay < db_.rows() ? db_.Cost(stay, seen, 3.4e38f, &pain, weights_) : 0.f;
+            if (trace_) { look_.weighed.Clear(db_.rows()); Noted(LookWhy::KeptPlaying, stay < db_.rows() ? stay : row_, stay, pain, seen); }
+            fixDeg_ = apart && stay < db_.rows() ? std::clamp(detail::Wrap(now - BearingDeg(db_.row(stay))), -kMaxTurnFixDeg, kMaxTurnFixDeg) : 0.f;
+            return;
+        }
+        NearTrace voted;
+        Mind mind{&pain, &recall_, clockMs_, trace_ ? &look_.weighed : steer_.vote > 0 ? &voted : nullptr};
+        mind.weights = weights_; mind.mult = mult_; mind.widen = widen_; mind.label = labels_; mind.allow = allow_;
+        mind.leaveOut = steer_.leaveOut; mind.veto = veto_; mind.sorts = sorts_;
+        if (kinds_ && looks_ > 0 && row_ < db_.rows()) { mind.kind = kinds_; mind.kindMult = kindTable_ + size_t(kinds_[row_]) * size_t(kindCount_); }
+        // Something happened: the swing playing is not held on to. Otherwise a swing under way is harder to cut.
+        mind.stay = steer_.stay * (!byEvent && steer_.holdSwing != 1.f && playing_ && db_.MidSwing(cursor_) ? steer_.holdSwing : 1.f);
+        if (steer_.weaponGate) { const uint8_t g = WeaponGroupOf(seen); if (db_.GroupRows(g) >= kGateMinRows) mind.group = g; }
+        uint32_t row = db_.Nearest(seen, stay, scan_, kScanRows, mind);
+        if (steer_.vote > 0) row = Voted(*mind.trace, row, stay);
+        row_ = row;
         scan_ = uint32_t((uint64_t(scan_) + kScanRows) % std::max(db_.rows(), 1u));
-        const float then = FoeBearingDeg(db_.row(row));
+        ++looks_;
+        if (byEvent) ++eventLooks_;
+        if (trace_ || steer_.keepCost) lastCost_ = row < db_.rows() ? db_.Cost(row, seen, 3.4e38f, &pain, weights_) : 0.f;
+        const float then = BearingDeg(db_.row(row));
         const bool misfit = std::fabs(detail::Wrap(now - then)) > kMisfitDeg, hurtThere = pain[1] > 0.f;
-        if (apart && std::fabs(now) > kFaceDeg && (misfit || hurtThere || (std::fabs(now) > kBehindDeg && FoeMetres(seen) <= kFaceNearM)) && clockMs_ >= noFaceUntilMs_) {
+        if (steer_.face && apart && std::fabs(now) > kFaceDeg && (misfit || hurtThere || (std::fabs(now) > kBehindDeg && FoeMetres(seen) <= kFaceNearM)) && clockMs_ >= noFaceUntilMs_) {
             facing_ = true; faceSinceMs_ = clockMs_; playing_ = false; fixDeg_ = now; ++turns_;
             ReleaseKeys();
             if (trace_) Noted(LookWhy::Facing, row, stay, pain, seen);
@@ -862,16 +1192,31 @@ public:
         if (trace_) Noted(on ? LookWhy::KeptPlaying : LookWhy::BestMatch, row, stay, pain, seen);
         recall_.Picked(row, clockMs_, on);
         fixDeg_ = apart ? std::clamp(detail::Wrap(now - then), -kMaxTurnFixDeg, kMaxTurnFixDeg) : 0.f;
-        cursor_ = db_.start(row); playing_ = true; budgetMs_ = 0;
+        // Smooth mouse: a sample begun goes on only where it was, from the time of it already played (off, givenMs_ is 0).
+        const bool goesOn = playing_ && db_.start(row) == cursor_;
+        if (!goesOn) givenMs_ = 0;
+        cursor_ = db_.start(row); playing_ = true; budgetMs_ = givenMs_;
         // The move playing goes on: the presses of the few samples stepped over still play, in the next Step.
-        if (!on) { ReleaseKeys(); keyAt_ = db_.PressFrom(cursor_); moveFrom_ = cursor_; }
+        if (!on) { ReleaseKeys(); keyAt_ = db_.PressFrom(cursor_); moveFrom_ = cursor_; ++moves_; }
     }
-    // One game frame: the samples its time covers, mouse summed, the rest as of the last one.
-    Output Step(float dtMs) {
+    // One game frame: the samples its time covers, mouse summed, the rest as of the last one. aim (Steer::lock): with a guard up
+    // and the foe where the game's lock-on would find it, the camera turns to the foe by the game's rule, and what the camera did
+    // in the recording (which followed the foe of that fight) is not played, nor is it eased to the row's bearing.
+    Output Step(float dtMs, const LockAim* aim = nullptr) {
         Output o = out_;
         o.axes[kTurn] = o.axes[kLook] = 0;
         sinceQueryMs_ += dtMs;
         clockMs_ += dtMs;
+        // The lock as the player had it where this move was recorded, when the recording says (0.2.0 on): off there, the camera
+        // turns were all the player's, and they are played. Not said: on, at the strength given.
+        const RowSeen* said = playing_ && row_ < db_.rows() && db_.Seen(row_).known ? &db_.Seen(row_) : nullptr;
+        const float strength = said ? (said->LockOn() ? said->lockStrength : 0.f) : steer_.lockStrength;
+        const bool lockOn = steer_.lock && aim && !facing_ &&
+                            lockon::Active(true, out_.axes[kGuardR] > .5f || out_.axes[kGuardL] > .5f, false, strength);
+        if (lock_.Due(lockOn, dtMs))
+            lock_.Found(aim->foeUp ? lockon::Pick(aim->body, aim->eye, lockon::Forward({o.yaw, o.pitch}), {{1, aim->foe}}) : uint8_t(0));
+        const bool locked = lockOn && lock_.target() != 0;
+        if (locked) fixDeg_ = 0;
         if (facing_) {   // turning to the foe: the guard as it was, everything else let go
             for (size_t a = 0; a < kAxisCount; ++a) if (a != kGuardR && a != kGuardL) o.axes[a] = 0;
             o.buttons = 0;
@@ -879,7 +1224,7 @@ public:
             o.yaw += turn;
             fixDeg_ -= turn;
         }
-        const float share = facing_ ? 0.f : std::min(1.f, dtMs / kQueryMs);
+        const float share = facing_ ? 0.f : std::min(1.f, dtMs / kQueryMs);   // eased over a look's time as it was, however often it looks now
         o.yaw += fixDeg_ * share;
         fixDeg_ -= fixDeg_ * share;
         budgetMs_ += dtMs;
@@ -887,14 +1232,36 @@ public:
         for (uint32_t n = 0; playing_ && n < kMaxStepSamples && budgetMs_ >= db_.sample(cursor_).dtMs; ++n) {
             const Sample& s = db_.sample(cursor_);
             budgetMs_ -= s.dtMs;
+            const float rest = steer_.smoothMouse ? MouseRest(givenMs_, s.dtMs) : 1.f;
+            givenMs_ = 0;
             for (const auto& p = db_.presses(); keyAt_ < p.size() && p[keyAt_].sample <= cursor_; ++keyAt_) Press(p[keyAt_].key);
-            for (size_t a = 0; a < kAxisCount; ++a) o.axes[a] = IsDeltaAxis(Axis(a)) ? o.axes[a] + s.axes[a] : s.axes[a];
-            o.yaw += s.dyaw; o.pitch += s.dpitch; o.buttons = s.buttons;
+            for (size_t a = 0; a < kAxisCount; ++a) o.axes[a] = IsDeltaAxis(Axis(a)) ? o.axes[a] + s.axes[a] * rest : s.axes[a];
+            if (!locked) { o.yaw += s.dyaw * rest; o.pitch += s.dpitch * rest; }
+            o.buttons = s.buttons;
+            for (int h = 0; h < 2; ++h) {   // a grab press begins here in the recording (TakeGrabRises)
+                const uint32_t bit = 1u << uint32_t(h == 0 ? Action::GrabRight : Action::GrabLeft);
+                if ((s.buttons & bit) && (cursor_ == 0 || !(db_.sample(cursor_ - 1).buttons & bit) || db_.sample(cursor_ - 1).end))
+                {
+                    const float ms = PressMs(cursor_, bit);
+                    if (ms > rises_[size_t(h)].ms) rises_[size_t(h)] = GrabRise{ms, HandHolds(db_.row(db_.RowAt(cursor_)), h)};
+                }
+            }
             last = cursor_;
-            if (s.end || ++cursor_ >= db_.samples()) { playing_ = false; ReleaseKeys(); }
+            if (s.end || (steer_.foeCut && db_.FoeChangedAfter(cursor_)) || ++cursor_ >= db_.samples()) { playing_ = false; ReleaseKeys(); }
         }
+        if (steer_.smoothMouse && playing_) {   // the share of the next sample this frame's time covers
+            const Sample& s = db_.sample(cursor_);
+            const float ahead = MouseAhead(budgetMs_, givenMs_, s.dtMs);
+            for (size_t a = 0; a < kAxisCount; ++a) if (IsDeltaAxis(Axis(a))) o.axes[a] += s.axes[a] * ahead;
+            if (!locked) { o.yaw += s.dyaw * ahead; o.pitch += s.dpitch * ahead; }
+            givenMs_ = std::max(givenMs_, std::min(budgetMs_, s.dtMs));
+        } else givenMs_ = 0;
         if (last < db_.samples()) o.look = db_.Look(last);
         budgetMs_ = std::min(budgetMs_, kMaxDtMs);
+        if (locked) {
+            const lockon::Rot r = lockon::Slew({o.yaw, o.pitch}, aim->head, aim->foe, dtMs / 1000.0, strength);
+            o.yaw = float(r.yaw); o.pitch = float(r.pitch);
+        }
         o.yaw = detail::Wrap(o.yaw);
         o.pitch = std::clamp(o.pitch, -80.f, 80.f);
         recent_.push_back({dtMs, o.axes[kTurn], o.axes[kLook]});
@@ -905,7 +1272,73 @@ public:
         return o;
     }
 private:
+public:
     static constexpr int kFoeX = 17;   // Features: the foe's pelvis, x then y
+private:
+    float PressMs(uint32_t at, uint32_t bit) const {   // how long the press beginning at `at` was held (hsm_clone_grab.h)
+        float ms = 0;
+        for (uint32_t i = at; i < db_.samples() && ms < kGrabMostMs; ++i) {
+            const Sample& x = db_.sample(i);
+            if (!(x.buttons & bit)) break;
+            ms += x.dtMs;
+            if (x.end) break;
+        }
+        return std::max(std::min(ms, kGrabMostMs), 1.f);
+    }
+    float BearingDeg(const float* row) const { return std::atan2(row[aimX_ + 1], row[aimX_]) * 57.29578f; }
+    // Something happened since the last look: the foe's weapon went from slow to fast in reach, the range or the bearing jumped,
+    // someone went down or got up, or the clone was hurt.
+    bool Happened(const float* q) const {
+        const float* l = lastSeen_.data();
+        auto tip = [](const float* f) { return 4 * std::sqrt(f[27] * f[27] + f[28] * f[28] + f[29] * f[29]); };
+        if (FoeMetres(q) < 3 && tip(q) > 3.5f && tip(l) < 1.5f) return true;
+        if (std::fabs(FoeMetres(q) - FoeMetres(l)) > .5f) return true;
+        if (FoeDown(q) != FoeDown(l) || MeDown(q) != MeDown(l)) return true;
+        float a = 0, b = 0;
+        for (int k = 0; k < kParts; ++k) { a += q[kMyHealth + 1 + k]; b += l[kMyHealth + 1 + k]; }
+        if (b - a >= kHurtMin) return true;
+        return std::fabs(detail::Wrap(FoeBearingDeg(q) - FoeBearingDeg(l))) > 30.f;
+    }
+    // What a row plays next: the share of 300 ms each of W, S, A, D and both guards is on, and its mouse (as Features squeezes it).
+    std::array<float, 8> Next(uint32_t row) const {
+        std::array<float, 8> a{};
+        float held = 0, turn = 0, look = 0;
+        for (uint32_t i = db_.start(row); held < 300 && i < db_.samples(); ++i) {
+            const Sample& x = db_.sample(i);
+            held += x.dtMs; turn += x.axes[kTurn]; look += x.axes[kLook];
+            for (int b = 0; b < 4; ++b) a[size_t(b)] += float(x.buttons >> (kKeyBit + b) & 1u) * x.dtMs;
+            a[4] += float(x.axes[kGuardR] > .5f) * x.dtMs; a[5] += float(x.axes[kGuardL] > .5f) * x.dtMs;
+            if (x.end) break;
+        }
+        for (size_t b = 0; b < 6; ++b) a[b] /= std::max(held, 1.f);
+        a[6] = std::tanh(turn / 60.f); a[7] = std::tanh(look / 30.f);
+        return a;
+    }
+    // Vote: of the cheapest rows (those within 1 + voteSpan of the cheapest, the row ahead among them), the one whose cost,
+    // as a share of the cheapest, plus vote times how far what it plays next is from what they play on average, is least.
+    uint32_t Voted(const NearTrace& t, uint32_t picked, uint32_t stay) const {
+        struct Cand { uint32_t row; float cost; std::array<float, 8> next; };
+        std::vector<Cand> c;
+        float best = 3.4e38f;
+        for (int i = 0; i < t.n; ++i) best = std::min(best, t.top[size_t(i)].cost);
+        if (stay < db_.rows()) best = std::min(best, t.stayCost);
+        if (!(best < 3.4e38f)) return picked;
+        const float limit = best * (1 + steer_.voteSpan) + 1e-6f;
+        for (int i = 0; i < t.n; ++i) if (t.top[size_t(i)].cost <= limit) c.push_back({t.top[size_t(i)].row, t.top[size_t(i)].cost, Next(t.top[size_t(i)].row)});
+        if (stay < db_.rows() && t.stayCost <= limit) c.push_back({stay, t.stayCost, Next(stay)});
+        if (c.size() < 2) return picked;
+        std::array<float, 8> mean{};
+        for (const Cand& x : c) for (size_t k = 0; k < 8; ++k) mean[k] += x.next[k] / float(c.size());
+        uint32_t pick = picked;
+        float least = 3.4e38f;
+        for (const Cand& x : c) {
+            float off = 0;
+            for (size_t k = 0; k < 8; ++k) off += (x.next[k] - mean[k]) * (x.next[k] - mean[k]);
+            const float score = x.cost / std::max(best, 1e-6f) + steer_.vote * off;
+            if (score < least) { least = score; pick = x.row; }
+        }
+        return pick;
+    }
     static constexpr uint32_t kClipMsSamples = 1u << 14;   // ClipMs adds up no more than this (about 4 minutes)
     void Noted(LookWhy why, uint32_t row, uint32_t stay, const std::array<float, 2>& pain, const float* seen) {
         look_.why = why; look_.row = row; look_.stay = stay; look_.pain = pain;
@@ -930,14 +1363,36 @@ private:
     Output out_;
     bool playing_ = false, facing_ = false;
     uint32_t cursor_ = 0, scan_ = 0, moveFrom_ = 0;   // moveFrom_: the sample the move playing started at
+    uint32_t row_ = 0;                                // the row the last look picked
+    std::array<GrabRise, 2> rises_{};                 // TakeGrabRises
+    bool commit_ = false;                             // SetCommit
     float budgetMs_ = 0, sinceQueryMs_ = 0, fixDeg_ = 0;
+    float givenMs_ = 0;   // smooth mouse: of the sample at cursor_, the time already played
     float clockMs_ = 0, faceSinceMs_ = 0, noFaceUntilMs_ = 0;   // the fight's time, by Step
     bool trace_ = false;
+    Steer steer_;
     LookTrace look_;
     uint32_t turns_ = 0, hurtMoves_ = 0;
     std::deque<Moved> recent_;
     Pain pain_;
     Recall recall_;
+    const float* weights_ = nullptr;
+    const float* mult_ = nullptr;
+    float widen_ = 1;
+    const uint8_t* labels_ = nullptr;
+    const uint8_t* kinds_ = nullptr;
+    const float* kindTable_ = nullptr;
+    int kindCount_ = 0;
+    uint32_t allow_ = ~0u;
+    int aimX_ = kFoeX;
+    std::array<float, kFeatures> lastSeen_{};   // what the last look saw (event looks)
+    bool haveSeen_ = false;
+    float peekMs_ = 0;                          // when it last peeked, in the time since the last look
+    lockon::Tracker lock_;
+    uint32_t looks_ = 0, eventLooks_ = 0, moves_ = 0;
+    const uint8_t* veto_ = nullptr;
+    std::array<RowSort, kRowSorts> sorts_{};
+    float lastCost_ = 0;
     std::vector<uint16_t> held_, keys_;   // presses held; keys to play
     size_t keyAt_ = 0;                    // the clip's next press (Db::presses)
 };
@@ -959,7 +1414,10 @@ public:
         float held = 0;
         for (const Moved& m : recent_) held += m.ms;
         while (held > kPrevMs && recent_.size() > 1) { held -= recent_.front().ms; recent_.pop_front(); }
-        return ++step_ % kRowEvery == 0;
+        rowMs_ += dt;
+        if (++step_ < kRowEvery || rowMs_ < kRowMinMs) return false;
+        step_ = 0; rowMs_ = 0;
+        return true;
     }
     // An event of the fight now, before the next sample: Take writes it after the play it belongs to.
     void Note(FightEvent e) {
@@ -980,7 +1438,17 @@ public:
         const size_t at = rows_.size();
         rows_.resize(at + kFeatures);
         Features(me, foe, loose, last_.yaw, last_.pitch, turn, look, last_.buttons, last_.axes[kGuardR], last_.axes[kGuardL], &rows_[at]);
-        if (foeId != foeId_) { foeId_ = foeId; foeHurt_.Forget(); health_[kFoe].known = false; }
+        if (foeId != foeId_ || !foeSet_) {
+            // Another foe than the row before saw: what is played from here on is for that one, so the stretch ends here.
+            if (foeSet_ && have_ && !samples_.empty()) samples_.back().end = 1;
+            if (foeId != foeId_) gave_[kFoe] = false;
+            foeId_ = foeId; foeSet_ = true; foeHurt_.Forget(); health_[kFoe].known = false;
+        }
+        for (uint8_t who : {kMe, kFoe}) {   // a fighter gives up: said once
+            const bool gives = ((who == kMe ? me.vitals : foe.vitals)->state & kVitalsStateGiveUp) != 0;
+            if (gives && !gave_[who]) Note(MakeEvent(Ev::GiveUp, who));
+            gave_[who] = gives;
+        }
         foeHurt_.Row(*foe.vitals, &rows_[at + kFoeHit]); myHurt_.Row(*me.vitals, &rows_[at + kMyHit]);
         for (uint8_t who : {kMe, kFoe}) {
             const VitalsMsg& v = *(who == kMe ? me.vitals : foe.vitals);
@@ -993,10 +1461,15 @@ public:
         }
         starts_.push_back(uint32_t(samples_.size()));   // its clip starts with the next sample
     }
+    // What else was seen at the row just added (hsm_clone_seen.h): right after Row, for every row or for none.
+    void Seen(const RowSeen& s) { if (seen_.size() + 1 == starts_.size()) seen_.push_back(s); }
+    // The player gave up (the recorder stops there, so no row says it): said once.
+    void GaveUp() { if (!gave_[kMe]) { gave_[kMe] = true; Note(MakeEvent(Ev::GiveUp, kMe)); } }
     // Not fighting: the stretch of play ends here.
     void Break() {
         if (have_ && !samples_.empty()) samples_.back().end = 1;
         have_ = false; recent_.clear(); foeHurt_.Forget(); myHurt_.Forget(); health_[kMe].known = health_[kFoe].known = false;
+        foeSet_ = false;
     }
     uint32_t samples() const { return uint32_t(samples_.size()); }
     // The play so far as one block (empty: none), then its events in a block of their own; the collector starts over. A row with
@@ -1029,8 +1502,13 @@ public:
             const std::vector<uint8_t> e = EventsPayload(later);   // last: a reader before pre12 passes over it
             const std::vector<uint8_t> l = EncodeBlock(Block::Later, e.data(), e.size());
             out.insert(out.end(), l.begin(), l.end());
+            if (seen_.size() == starts_.size()) {   // every row has one. Last of all: a reader before 0.2.0 passes over it
+                const std::vector<uint8_t> sp = SeenPayload(seen_.data(), rows);
+                const std::vector<uint8_t> sb = EncodeBlock(Block::Seen, sp.data(), sp.size());
+                out.insert(out.end(), sb.begin(), sb.end());
+            }
         }
-        rows_.clear(); starts_.clear(); samples_.clear(); events_.clear(); input_.Clear();
+        rows_.clear(); starts_.clear(); samples_.clear(); events_.clear(); input_.Clear(); seen_.clear();
         return out;
     }
 private:
@@ -1045,9 +1523,13 @@ private:
     std::vector<FightEvent> events_;
     InputLog input_;
     uint64_t foeId_ = 0;
+    bool foeSet_ = false;
+    bool gave_[2] = {false, false};      // who has given up
+    std::vector<RowSeen> seen_;          // a row each, or none
     Played last_{};
     bool have_ = false;
-    uint32_t step_ = 0;
+    uint32_t step_ = 0;   // samples since the last row,
+    float rowMs_ = 0;     // and their time
 };
 
 }  // namespace hsm::clone

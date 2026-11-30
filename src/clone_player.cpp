@@ -1,6 +1,10 @@
 #include "clone_player.h"
+#include "clone/hsm_clone_cover.h"
+#include "clone/hsm_fetch_menu.h"
+#include "clone/hsm_pilot.h"
 #include "clone_style.h"
 #include "log.h"
+#include "paths.h"
 #include "session/hsm_gvas.h"
 #include "util/hsm_sanitize.h"
 #include <algorithm>
@@ -14,60 +18,177 @@ using namespace hsm;
 using namespace hsm::ue;
 using game::Adapter;
 
+hsm::clone::PauseClock& GameClock() { static hsm::clone::PauseClock c; return c; }
+uint64_t GameMs() { return GameClock().Game(GetTickCount64()); }
+
 namespace {
-uint32_t NowMs() { return uint32_t(GetTickCount64()); }
+uint32_t NowMs() { return uint32_t(GameMs()); }   // the clone's waits do not run while the menu has the game paused
 }
 
 void ClonePlayer::Load(const Config& cfg) {
     duel_ = cfg.duel;
+    picker_ = clone::TargetPicker(cfg.target);
+    targetLogged_ = false;
     cloneWeapon_ = cfg.cloneWeapon;
+    cutBuild_ = cfg.cutBuild;
     const std::wstring base = game::CloneFileBase(cfg.clone);
-    if (base.empty()) { HSM_LOG("clone: nothing in Clones/ to fight"); return; }
+    if (base.empty()) { HSM_LOG("%s: nothing in Clones/ to fight", Tag()); return; }
     std::vector<uint8_t> bytes;
     bool haveModel = false, haveReplay = false;
-    if (game::ReadCloneFile(base + L".hsmmodel", bytes, clone::kMaxModelFile)) {
-        haveModel = model_.Load(bytes.data(), bytes.size());
-        if (!haveModel) HSM_LOG("clone: the model file was refused: %s", model_.error());
-    }
-    if (!haveModel || cfg.brain == clone::BrainSetting::Replay) {   // a recording is big: read only if it will be used
-        if (game::ReadCloneFile(base + L".hsmclone", bytes, clone::kMaxFile)) {
-            haveReplay = db_.Load(bytes.data(), bytes.size());
-            if (!haveReplay) HSM_LOG("clone: the recording was refused: not a clone file of this version, or nothing played in it");
+    // Replay is the standard: the recording is read first, and a model only when brain=model asks for it or there is no
+    // recording to play. Neither file is read when it will not be used (a recording is big).
+    file_ = base + L".hsmclone";
+    const auto readReplay = [&] {
+        const long long size = game::FileBytes(file_);   // before the read: play written while it reads is read again next time
+        if (game::ReadRecordingFile(file_, bytes)) fileBytes_ = size;
+        else if (!game::ReadPackFile(base + L".hsmpack", bytes)) return;
+        haveReplay = db_.Load(bytes.data(), bytes.size());
+        if (!haveReplay) HSM_LOG("%s: the recording was refused: not a clone file of this version, or nothing played in it", Tag());
+    };
+    const bool askedModel = cfg.brain == clone::BrainSetting::Model;
+    if (!askedModel) readReplay();
+    if (askedModel || !haveReplay) {
+        if (game::ReadCloneFile(base + L".hsmmodel", bytes, clone::kMaxModelFile)) {
+            haveModel = model_.Load(bytes.data(), bytes.size());
+            if (!haveModel) HSM_LOG("%s: the model file was refused: %s", Tag(), model_.error());
         }
+        if (askedModel && !haveModel) readReplay();   // what there is
     }
     use_ = clone::ChooseBrain(cfg.brain, haveModel, haveReplay);
-    if (use_ == clone::BrainUse::None) { HSM_LOG("clone: no usable .hsmmodel or .hsmclone for %s; no clone", cfg.clone.c_str()); return; }
+    if (use_ != clone::BrainUse::Replay) fileBytes_ = -1;
+    if (use_ == clone::BrainUse::Model)
+        HSM_LOG("%s: this is a trained model (.hsmmodel)%s. Trained models are being phased out: a recording played as it was made (replay) is "
+                "Fetch's standard, and the rework's settings are for it alone. With the player's .hsmclone in Clones/, brain=auto plays that", Tag(),
+                askedModel ? ", as brain=model asks" : ", for there is no recording of that name");
+    if (use_ == clone::BrainUse::None) { HSM_LOG("%s: no usable .hsmmodel, .hsmclone or .hsmpack for %s; no clone", Tag(), cfg.clone.c_str()); return; }
     const bool isModel = use_ == clone::BrainUse::Model;
-    if (isModel) modelBrain_ = std::make_unique<clone::ModelBrain>(model_, GetTickCount());
-    else replay_ = std::make_unique<clone::Brain>(db_);
+    if (isModel) { modelBrain_ = std::make_unique<clone::ModelBrain>(model_, GetTickCount()); modelBrain_->SetSmoothMouse(cfg.smoothMouse); }
+    else {
+        // blind_ab: two of them, the part off and on; each life plays one (Spawn).
+        clone::Rework rw[2] = {cfg.rework, cfg.rework};
+        blindKey_ = cfg.blindAb;
+        if (!blindKey_.empty() && !(clone::SetPart(rw[0], blindKey_, false) && clone::SetPart(rw[1], blindKey_, true))) {
+            HSM_LOG("%s: blind_ab=%s is not a setting of the rework; no blind test", Tag(), blindKey_.c_str());
+            blindKey_.clear();
+        }
+        blindSeed_ = GetTickCount();
+        for (int i = 0; i < (blindKey_.empty() ? 1 : 2); ++i) {
+            notes_[i] = clone::Notes(db_, rw[i]);
+            sides_[i] = std::make_unique<clone::Driver>(db_, notes_[i], rw[i], cfg.smoothMouse, clone::kLockStrength);
+            wantLoose_ = wantLoose_ || rw[i].loose || rw[i].purpose;   // going for a weapon needs to know where one lies
+        }
+        replay_ = sides_[0].get();
+        // The moves the player has said are not theirs (notme_key), from the file beside the recording.
+        veto_ = std::make_unique<clone::Veto>(db_);
+        vetoPath_ = base + L".notme";
+        std::vector<uint8_t> list;
+        if (game::ReadCloneFile(vetoPath_, list, clone::kVetoMaxText)) {
+            const uint32_t took = veto_->Read(std::string(list.begin(), list.end()));
+            HSM_LOG("%s: not me: %u moves are left out (%.1f%% of what it would play), from the .notme file beside the recording%s", Tag(), took,
+                    100.0 * veto_->rows() / std::max(db_.LeftOutCount(clone::Out::Played), 1u), veto_->dropped() ? "; some lines were for another recording and are dropped" : "");
+        }
+        for (auto& d : sides_) if (d) d->SetVeto(veto_->data());
+        HSM_LOG("%s: rework: %s", Tag(), clone::Describe(cfg.rework).c_str());
+        if (!blindKey_.empty())
+            HSM_LOG("%s: blind_ab=%s: each life of the clone has it on or off, as often one as the other; this log says which when it goes down", Tag(), blindKey_.c_str());
+        for (int i = 0; i < 2; ++i) {
+            const clone::Purposes& p = notes_[i].purposes;
+            if (p.label.empty() || (i && !notes_[0].purposes.label.empty())) continue;
+            const double all = std::max(db_.rows(), 1u) / 100.0;
+            auto share = [&](clone::Purpose x) { return p.rows[size_t(x)] / all; };
+            HSM_LOG("%s: purpose: the recording is %.0f%% closing, %.0f%% fighting, %.0f%% fetching a weapon, %.0f%% getting up, %.0f%% holding off, %.0f%% finishing a downed foe, "
+                    "%.0f%% letting one be", Tag(), share(clone::Purpose::Closing), share(clone::Purpose::Fighting), share(clone::Purpose::Fetching), share(clone::Purpose::Recovering),
+                    share(clone::Purpose::Holding), share(clone::Purpose::Finishing), share(clone::Purpose::Sparing));
+            HSM_LOG("%s: purpose: with empty hands and a weapon lying near the player went for it %.0f%% of the time; far from the foe they were closing %.0f%% of the time; "
+                    "with a foe on the ground near they were finishing it %.0f%% of the time", Tag(), double(p.fetchShare) * 100, double(p.closeShare) * 100, double(p.finishShare) * 100);
+            for (int x = 1; x < clone::kPurposes; ++x)
+                if (!p.Has(clone::Purpose(x))) HSM_LOG("%s: purpose: too little %s in the recording to go by; there the clone plays as without a purpose", Tag(), clone::PurposeName(clone::Purpose(x)));
+        }
+        // phases and habits: what the recording says of them, once (either side of blind_ab has them the same).
+        for (int i = 0; i < 2; ++i) {
+            if (notes_[i].phases.on()) { HSM_LOG("%s: %s", Tag(), clone::PhaseLine(notes_[i].phases).c_str()); break; }
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (!(rw[i].habits > 0)) continue;
+            for (const std::string& line : clone::HabitLines(notes_[i].habits)) HSM_LOG("%s: %s", Tag(), line.c_str());
+            break;
+        }
+        for (int i = 0; i < 2; ++i) {   // arena_edge: said once
+            if (!(rw[i].edge > 0)) continue;
+            HSM_LOG("%s: arena_edge %.2f: it looks round twice a second; footwork towards a wall or a drop within %.1f m costs up to %.0f%% more", Tag(), double(rw[i].edge),
+                    double(clone::kEdgeNearM), double(rw[i].edge * clone::kEdgeMost * 100));
+            break;
+        }
+        for (int i = 0; i < 2; ++i) {   // tip_aim: said once
+            if (!(rw[i].tipAim > 0)) continue;
+            HSM_LOG("%s: tip_aim %.2f: during a swing in reach its camera turns up to %.0f degrees so the tip comes at your head as the player's came at their foe's (not while clone_lock holds the camera)", Tag(),
+                    double(rw[i].tipAim), double(rw[i].tipAim * clone::kTipMostDeg));
+            break;
+        }
+        for (int i = 0; i < 2; ++i) {   // clone_intent: the player's attacks as the recording has them, said once
+            const clone::Attacks& m = notes_[i].moves;
+            if (!m.on()) continue;
+            HSM_LOG("%s: moves: %s", Tag(), m.Line().c_str());
+            for (uint8_t g = 1; g < clone::kWeaponGroups; ++g)
+                if (db_.GroupRows(g) > 0 && m.AttacksOf(g) < clone::kMinMoves)
+                    HSM_LOG("%s: moves: %u attacks with %s, fewer than %u: with it in hand clone_intent leaves the clone as it was", Tag(), m.AttacksOf(g),
+                            clone::GroupName(g), clone::kMinMoves);
+            break;
+        }
+        if (cfg.rework.keepWeapon || blindKey_ == "keep_weapon")
+            HSM_LOG("%s: keep_weapon: a grab key plays only as the player pressed it whole, and with a weapon in hand only where theirs held one: it throws, drops and sheathes as they did, never by a cut of the recording", Tag());
+        for (int i = 0; i < 2; ++i) {   // feet_net: trained as it loaded, how long it took and how well it guesses
+            if (!(rw[i].feetNet > 0)) continue;
+            HSM_LOG("%s: %s", Tag(), notes_[i].feetNet.Line().c_str());
+            break;
+        }
+        if (cfg.lookLog) {
+            const std::wstring path = ModFilePath(L"Fetch.looks.csv");
+            lookLog_ = _wfopen(path.c_str(), L"ab");
+            if (lookLog_ && _ftelli64(lookLog_) == 0) std::fputs(clone::LookLogHeader(), lookLog_);
+            HSM_LOG("%s: look_log=1: %s", Tag(), lookLog_ ? "each look of the clone goes to Fetch.looks.csv" : "Fetch.looks.csv could not be opened; no look log");
+        }
+    }
+    HSM_LOG("%s: smooth_mouse=%d: %s", Tag(), cfg.smoothMouse ? 1 : 0, cfg.smoothMouse ? "each frame plays its share of the recorded mouse" : "the mouse plays a whole recorded sample at a time");
     SetMind(cfg.showMind);
     had_ = 0;
     if (isModel) { for (uint8_t g = 0; g < clone::kWeaponGroups; ++g) if (model_.plays(g) >> g & 1u) had_ |= 1u << g; }
     else {
         const auto secs = clone::GroupSeconds(db_);
         for (uint8_t g = 0; g < clone::kWeaponGroups; ++g) if (secs[g] >= clone::kCloneGroupSeconds) had_ |= 1u << g;
+        kitGroup_ = clone::KitFallbackGroup(secs);
     }
     std::string groups;
     for (uint8_t g = clone::kFirstDrillGroup; g <= clone::kLastDrillGroup; ++g)
         if (had_ >> g & 1u) groups += std::string(groups.empty() ? "" : ", ") + clone::GroupName(g);
-    HSM_LOG("clone: has moves for %s; clone_weapon=%s", groups.empty() ? "no weapon type of the game's" : groups.c_str(), clone::CloneWeaponToken(cloneWeapon_));
+    HSM_LOG("%s: has moves for %s; clone_weapon=%s", Tag(), groups.empty() ? "no weapon type of the game's" : groups.c_str(), clone::CloneWeaponToken(cloneWeapon_));
     const std::vector<uint8_t>& kit = isModel ? model_.kit() : db_.kit();
     std::string why;
     if (!kit.empty() && CheckPassportSave(kit.data(), kit.size(), &why)) kit_ = kit;
-    else if (!kit.empty()) HSM_LOG("clone: the kit in the file was refused (%s); it fights in yours", why.c_str());
+    else if (!kit.empty()) HSM_LOG("%s: the kit in the file was refused (%s); it fights in yours", Tag(), why.c_str());
     const std::string name = util::StripControlChars(isModel ? model_.name() : db_.name());
     name_ = name.empty() ? cfg.clone : name;
-    HSM_LOG("clone: %s: %s, %.1f h of play, %s", name.empty() ? "no name" : name.c_str(), isModel ? "model" : "replay",
+    HSM_LOG("%s: %s: %s, %.1f h of play, %s", Tag(), name.empty() ? "no name" : name.c_str(), isModel ? "model" : "replay",
             (isModel ? model_.playedSeconds() : db_.PlayedSeconds()) / 3600, kit_.empty() ? "in your kit" : "in their kit");
     if (!isModel) {
         const double all = std::max(db_.rows(), 1u) / 100.0;
-        HSM_LOG("clone: it copies %.0f%% of the recording; left out: %.0f%% walking off a beaten foe, %.0f%% 3 s or more with no input",
+        HSM_LOG("%s: it copies %.0f%% of the recording; left out: %.0f%% walking off a beaten foe, %.0f%% 3 s or more with no input", Tag(),
                 db_.LeftOutCount(clone::Out::Played) / all, db_.LeftOutCount(clone::Out::WalkOff) / all, db_.LeftOutCount(clone::Out::Idle) / all);
+        HSM_LOG("%s: of what it copies, %.1f%% is going nowhere (moving for %d s or more at %d m or more with no foe reached) and %.1f%% is waiting at a distance; "
+                "leave_out=1 leaves those out too (now: %s)", Tag(), db_.LeftOutCount(clone::Out::Nowhere) / all, int(clone::kReachMs / 1000), int(clone::kFarM),
+                db_.LeftOutCount(clone::Out::Waiting) / all, cfg.rework.leaveOut ? "left out" : "played");
+        HSM_LOG("%s: the recorder's foe became another fighter %u times inside a stretch of play; foe_cut=1 ends the clip there (now: %s)", Tag(),
+                db_.FoeChanges(), cfg.rework.foeCut ? "it ends" : "it plays on");
+        for (const std::string& line : clone::ReadoutLines(clone::ReadoutOf(db_))) HSM_LOG("%s: coverage: %s", Tag(), line.c_str());
+        for (const std::string& line : clone::ProfileLines(clone::Profile(db_))) HSM_LOG("%s: style: %s", Tag(), line.c_str());
+        if (db_.ArmourUnreadRows())
+            HSM_LOG("%s: %.0f%% of the recording says both fighters were bare, which is the armour reader before this version: "
+                    "armour not known there", Tag(), db_.ArmourUnreadRows() / all);
         const clone::LookScale look = db_.Look(db_.samples() - 1);
-        if (look.guessed) HSM_LOG("clone: the recording keeps no mouse sensitivity (it is from before pre12), but its turns show %.2f%s: its mouse plays at that", look.sens, look.invert ? ", inverted" : "");
-        else if (look.known()) HSM_LOG("clone: its latest play was recorded at mouse sensitivity %.2f%s", look.sens, look.invert ? ", inverted" : "");
-        else HSM_LOG("clone: the recording keeps no mouse sensitivity (it is from before pre12), and its turns do not show it: its mouse plays at yours");
-        HSM_LOG("clone: %zu presses of %zu keys of things the player carried (a mod's, say)", db_.presses().size(), db_.keys().size());
+        if (look.guessed) HSM_LOG("%s: the recording keeps no mouse sensitivity (it is from before pre12), but its turns show %.2f%s: its mouse plays at that", Tag(), look.sens, look.invert ? ", inverted" : "");
+        else if (look.known()) HSM_LOG("%s: its latest play was recorded at mouse sensitivity %.2f%s", Tag(), look.sens, look.invert ? ", inverted" : "");
+        else HSM_LOG("%s: the recording keeps no mouse sensitivity (it is from before pre12), and its turns do not show it: its mouse plays at yours", Tag());
+        HSM_LOG("%s: %zu presses of %zu keys of things the player carried (a mod's, say)", Tag(), db_.presses().size(), db_.keys().size());
         keyLogged_.assign(db_.keys().size(), 0);
     }
 }
@@ -75,7 +196,7 @@ void ClonePlayer::Load(const Config& cfg) {
 void ClonePlayer::SetMind(bool on) {
     mind_ = on;
     if (modelBrain_) modelBrain_->SetTrace(on);
-    if (replay_) replay_->SetTrace(on);
+    for (auto& d : sides_) if (d) d->SetTrace(on);
 }
 
 bool ClonePlayer::Mind(ui::MindView& v) const {
@@ -88,10 +209,15 @@ bool ClonePlayer::Mind(ui::MindView& v) const {
         v.seq = modelBrain_->seq();
         if (v.seq) v.playing = c >= 0 && uint32_t(c) < model_.clips() ? clone::ClipLabel(model_.clip(uint32_t(c))) : std::string("nothing it can play");
         v.detail = name_ + "'s trained model   " + clone::ClipText(modelBrain_->ClipMs());
+        v.plays = "Plays " + util::StripControlChars(name_) + "'s trained model";
+        if (v.seq) v.move = v.playing + ", " + clone::ClipText(modelBrain_->ClipMs()) + " into it";
+        float most = 0;
         for (const clone::MoveOdds& o : clone::MergedOdds(model_, modelBrain_->odds(), c)) {
             std::snprintf(b, sizeof b, "%.0f%%", double(o.p) * 100);
-            v.bars.push_back({o.label, b, o.p, -1, o.picked});
+            v.bars.push_back({o.label, b, o.p, -1, o.picked, std::string(), 0});
+            most = std::max(most, o.p);
         }
+        for (ui::MindBar& m : v.bars) m.fit = most > 0 ? std::max(clone::kFitMin, m.share / most) : clone::kFitMin;
         return true;
     }
     if (!replay_ || db_.sources().empty()) return false;
@@ -103,15 +229,44 @@ bool ClonePlayer::Mind(ui::MindView& v) const {
     if (t.row < none) { v.playing = clone::MoveLabel(db_.row(t.row)); from = util::StripControlChars(db_.source(t.row)); }
     else v.playing = "turning";
     v.detail = (from.empty() ? "" : "from " + from + "   ") + clone::ClipText(replay_->ClipMs()) + "   " + clone::ReasonText(t.why);
+    const clone::DriverLook& dl = replay_->look();
+    if (t.byEvent) v.detail += "   (something happened)";
+    if (dl.locked) v.detail += "   camera locked";
+    if (replay_->chooser().on()) v.detail += std::string("   purpose: ") + clone::PurposeName(dl.purpose);
+    if (replay_->rework().split && dl.feetRow < none) v.detail += "   feet: " + clone::MoveLabel(db_.row(dl.feetRow));
     v.foe = clone::MapOf(t.foeMetres, t.foeDeg);
     v.foeKnown = true;
-    for (const clone::CostBar& c : clone::CostBars(t, none)) {
+    // The new panel (0.6.1): where in the recording it plays, and the why on one line.
+    if (playClock_.empty() && db_.samples())
+        playClock_ = clone::PlayClockTable(db_.samples(), [&](uint32_t i) { return double(db_.sample(i).dtMs); });
+    auto at = [&](uint32_t row, double plusMs) {
+        const double ms = clone::PlayClockMs(playClock_, db_.samples(), db_.start(row), [&](uint32_t i) { return double(db_.sample(i).dtMs); });
+        return clone::Clock((ms + plusMs) / 1000);
+    };
+    if (t.row < none) {
+        v.plays = "Plays " + (from.empty() ? std::string("its recording") : from) + ", " + at(t.row, replay_->ClipMs()) + " in";
+        v.move = v.playing + ", " + clone::ClipText(replay_->ClipMs()) + " into it";
+    } else v.plays = "Turning to face its foe";
+    std::string why;
+    auto add = [&](const std::string& part) { if (!part.empty()) why += (why.empty() ? "" : " \xC2\xB7 ") + part; };
+    if (replay_->chooser().on()) add(std::string("Purpose: ") + clone::PurposeName(dl.purpose));
+    if (std::isfinite(t.foeMetres)) { std::snprintf(b, sizeof b, "foe %.1f m, ", double(t.foeMetres)); add(b + std::string(clone::BearingText(t.foeDeg))); }
+    add(clone::ReasonText(t.why));
+    if (t.byEvent) add("something happened");
+    if (dl.locked) add("camera locked");
+    if (replay_->rework().split && dl.feetRow < none) add("feet: " + clone::MoveLabel(db_.row(dl.feetRow)));
+    v.why = why;
+    v.radar = clone::RadarOf(t.foeMetres, t.foeDeg);
+    const std::vector<clone::CostBar> costs = clone::CostBars(t, none);
+    float cheapest = 0;
+    for (const clone::CostBar& c : costs) if (std::isfinite(c.cost) && (cheapest <= 0 || c.cost < cheapest)) cheapest = c.cost;
+    for (const clone::CostBar& c : costs) {
         const int colour = clone::SourceColour(db_.SourceOf(c.row));
         v.dots.push_back({clone::MapOfRow(db_.row(c.row)), colour, c.picked});
         if (c.cost < 1000) std::snprintf(b, sizeof b, "%.2f", double(c.cost)); else std::snprintf(b, sizeof b, "999+");
         std::string value = b;
         if (const char* mark = clone::MarkText(c.mark); *mark) value += std::string("  ") + mark;
-        v.bars.push_back({clone::MoveLabel(db_.row(c.row)), value, c.share, colour, c.picked});
+        v.bars.push_back({clone::MoveLabel(db_.row(c.row)), value, c.share, colour, c.picked, at(c.row, 0), clone::FitOf(c.cost, cheapest)});
     }
     if (db_.sources().size() > 1)
         for (size_t i = 0; i < db_.sources().size() && i < size_t(clone::kSourceColours); ++i) v.sources.push_back(util::StripControlChars(db_.sources()[i]));
@@ -120,7 +275,7 @@ bool ClonePlayer::Mind(ui::MindView& v) const {
 
 void ClonePlayer::ResetBrain(float yaw) {
     if (modelBrain_) modelBrain_->Reset(yaw, 0);
-    if (replay_) replay_->Reset(yaw, 0);
+    for (auto& d : sides_) if (d) d->Reset(yaw, 0, GetTickCount());
 }
 
 void ClonePlayer::LetGo(Adapter& a, UObject* w) {
@@ -142,19 +297,135 @@ void ClonePlayer::PlayKeys(Adapter& a, UObject* w, const std::vector<uint16_t>& 
         for (UObject* c : carried) if (c && !a.IsWillie(c) && ObjectName(reinterpret_cast<UObject*>(ClassOf(c))) == key.cls) { target = c; break; }
         UFunction* fn = target ? FindFunction(ClassOf(target), key.fn) : nullptr;
         if (!fn) {
-            if (first) HSM_LOG("clone: the key %s of %s is not played: the clone carries no %s", key.fn.c_str(), key.cls.c_str(), target ? "such function" : "such thing");
+            if (first) HSM_LOG("%s: the key %s of %s is not played: the clone carries no %s", Tag(), key.fn.c_str(), key.cls.c_str(), target ? "such function" : "such thing");
             continue;
         }
         Call(target, fn).invoke();
-        if (first) HSM_LOG("clone: plays the key %s of %s, as the recording did", key.fn.c_str(), key.cls.c_str());
+        if (first) HSM_LOG("%s: plays the key %s of %s, as the recording did", Tag(), key.fn.c_str(), key.cls.c_str());
     }
 }
 
+void ClonePlayer::SayLife(const char* how) {
+    if (!lifeOpen_) return;
+    lifeOpen_ = false;
+    LifeResult& r = lastLife_;
+    ++r.seq; r.life = life_; r.moves = replay_ ? uint32_t(replay_->hands().moves()) : 0;
+    r.seconds = float(score_.ms) / 1000.f; r.dealt = float(score_.dealt); r.taken = float(score_.taken);
+    r.armed = score_.ms ? float(score_.armedMs) / float(score_.ms) : 0.f;
+    r.reach = score_.ms ? float(score_.reachMs) / float(score_.ms) : 0.f;
+    r.who = name_; r.how = how;
+    if (!replay_) return;
+    HSM_LOG("%s: %s (%s)%s", Tag(), score_.Line(life_, replay_->hands().moves(), replay_->chooser().on()).c_str(), how, replay_->LifeNote().c_str());
+    if (side_ >= 0) HSM_LOG("%s: blind_ab: life %u had %s %s", Tag(), life_, blindKey_.c_str(), side_ ? "ON" : "OFF");
+    if (lookLog_) std::fflush(lookLog_);
+}
+
 void ClonePlayer::Forget() {
+    if (fighter_) SayLife(youDown_ ? "you went down, then the fight ended" : "the fight ended with it standing");
     fighter_ = nullptr; fighterIndex_ = -1;
     rig_.Unbind(); foeRig_.Unbind();
     input_.ReleaseAll();
     spawnAt_ = 0;
+    foe_ = nullptr; foeIndex_ = -1; pickAt_ = 0; pickedAt_ = 0;
+    picker_.Reset();
+}
+
+// arena_edge: how far it is open each of the eight ways from where the clone faces (hsm_clone_edge.h). A wall or fence is the
+// first thing a trace at its pelvis's height meets; a drop is where the floor 0.75 m or 1.5 m out is gone or a metre lower.
+// Fighters and what they carry are looked through.
+clone::Clearance ClonePlayer::LookRound(Adapter& a, const sync::V3& at, float yaw) {
+    clone::Clearance c;
+    const std::vector<UObject*> ignore = a.BodiesAndGear();
+    const FVector o{at.x, at.y, at.z};
+    double floor = 0;
+    const bool haveFloor = a.FloorZ(o, ignore, floor);
+    const double reach = clone::kEdgeLookM * 100.0;
+    for (int d = 0; d < clone::kEdgeDirs; ++d) {
+        const double r = clone::EdgeYawDeg(yaw, d) * 3.14159265358979323846 / 180.0, dx = std::cos(r), dy = std::sin(r);
+        FVector hit{};
+        float m = clone::kEdgeLookM;
+        if (a.TraceLine(o, FVector{o.x + dx * reach, o.y + dy * reach, o.z}, ignore, &hit, nullptr)) m = float(std::hypot(hit.x - o.x, hit.y - o.y) / 100.0);
+        c.Set(d, m, false);
+        if (!haveFloor) continue;
+        for (double k : {.75, 1.5}) {
+            if (k >= m) break;
+            double z = 0;
+            if (!a.FloorZ(FVector{o.x + dx * k * 100.0, o.y + dy * k * 100.0, o.z}, ignore, z) || z < floor - clone::kEdgeDropUu) { c.Set(d, float(k), true); break; }
+        }
+    }
+    return c;
+}
+
+// clone_path: with the foe far off and out of sight (no clear line at the clone's pelvis or knee height), the game's own path
+// to it, asked for twice a second; when it goes round something, the clone sees the foe as if it stood along it
+// (hsm_clone_path.h SeeAlong), so it plays its player's moves for closing on a foe that way and turns down the path.
+void ClonePlayer::FollowPath(Adapter& a, UObject* w, UObject* foe, const sync::V3& at, float yaw, uint32_t now, float* seen) {
+    const float foeM = clone::FoeMetres(seen);
+    if (now >= pathAt_) {
+        pathAt_ = now + clone::kPathEveryMs;
+        path_.clear();
+        if (foeM > clone::kPathFromM) {
+            const std::vector<UObject*> ignore = a.BodiesAndGear();
+            const FVector to = a.ActorLocation(foe), pelvis{at.x, at.y, at.z}, knee{at.x, at.y, at.z - 50};
+            if (!a.LineClear(pelvis, FVector{to.x, to.y, pelvis.z}, ignore) || !a.LineClear(knee, FVector{to.x, to.y, knee.z}, ignore)) {
+                std::vector<FVector> pts;
+                if (a.PathTo(a.ActorLocation(w), to, pts)) {
+                    for (const FVector& p : pts) path_.push_back({p.x, p.y});
+                    if (clone::PathDetours(path_)) pathTook_ = now;
+                    else path_.clear();   // straight on: the recording's own way does
+                }
+            }
+        }
+    }
+    clone::PathSteer s;
+    float bearing = 0;
+    if (!path_.empty() && now - pathTook_ <= clone::kPathKeepMs && foeM > clone::kPathFromM) {
+        s = clone::SteerOnPath(path_, {at.x, at.y});
+        if (s.ok) { bearing = clone::BearingTo({at.x, at.y}, s.aim, yaw); clone::SeeAlong(seen, bearing, s.leftM); }
+    }
+    const int on = s.ok ? 1 : 0;
+    if (on != pathSaid_ && (pathSaid_ == -1 ? on == 1 : now - pathSaidAt_ >= 2000)) {   // when it changes, at most every 2 s
+        pathSaid_ = on; pathSaidAt_ = now;
+        HSM_LOG("%s: %s", Tag(), clone::PathLine(on == 1, s, foeM, bearing).c_str());
+    }
+}
+
+// clone_target: whom the clone fights among the fighters in (hsm_clone_target.h). With player, or a duel (the others leave), you.
+UObject* ClonePlayer::PickFoe(Adapter& a, UObject* me, UObject* w, uint32_t now) {
+    if (picker_.rule() == clone::TargetRule::Player) return me;
+    if (duel_ && a.FreeModeActive()) {
+        if (!targetLogged_) { targetLogged_ = true; HSM_LOG("%s: clone_target=%s does nothing while duel=1 (the other fighters leave); it fights you", Tag(), clone::TargetRuleName(picker_.rule())); }
+        return me;
+    }
+    if (foe_ && (!a.StillValid(foe_, foeIndex_) || a.IsDead(foe_))) { foe_ = nullptr; pickAt_ = 0; }   // gone or dead: look again now
+    if (foe_ && now < pickAt_) return foe_;
+    const float ms = pickedAt_ ? float(now - pickedAt_) : 0.f;
+    pickAt_ = now + uint32_t(clone::kTargetEveryMs); pickedAt_ = now;
+    const FVector at = a.ActorLocation(w);
+    std::vector<UObject*> who;
+    std::vector<clone::Candidate> c;
+    for (UObject* o : a.AllWillies()) {
+        if (o == w || a.IsDead(o)) continue;
+        const FVector p = a.ActorLocation(o);
+        const double dx = at.x - p.x, dy = at.y - p.y, d = std::sqrt(dx * dx + dy * dy);
+        const double yaw = a.ActorYaw(o) * 3.14159265358979323846 / 180.0;
+        clone::Candidate k;
+        k.id = uint32_t(ObjectIndex(o));
+        k.metres = float(d / 100.0);
+        k.facing = d > 1 ? float((std::cos(yaw) * dx + std::sin(yaw) * dy) / d) : 1.f;
+        k.armed = a.HeldWeaponType(o) != 0;
+        VitalsMsg v{};
+        if (a.ReadVitals(o, 0, v)) k.health = std::clamp(v.health / 100.f, 0.f, 1.f);
+        bool down = false;
+        k.down = GetBool(o, "Fallen", down) && down;
+        k.player = o == me;
+        who.push_back(o); c.push_back(k);
+    }
+    const int i = picker_.Pick(c, ms);
+    if (i < 0) { foe_ = nullptr; return me; }
+    if (picker_.switched()) HSM_LOG("%s: %s", Tag(), clone::TargetLine(picker_.rule(), c[size_t(i)]).c_str());
+    foe_ = who[size_t(i)]; foeIndex_ = ObjectIndex(foe_);
+    return foe_;
 }
 
 void ClonePlayer::Spawn(Adapter& a, UObject* me, uint32_t now) {
@@ -169,14 +440,40 @@ void ClonePlayer::Spawn(Adapter& a, UObject* me, uint32_t now) {
     if (!kit_.empty()) o.blob = &kit_;
     else if (a.ExportPassport(own)) o.blob = &own;
     o.at = {p.x + 500 * std::cos(r), p.y + 500 * std::sin(r), p.z}; o.yawDeg = yaw + 180; o.teamInt = 2;   // SpawnBot's side
+    o.playerBuild = !cutBuild_;   // its player's body: the Weight its passport holds, up to 2.0
     UObject* w = a.SpawnFighter(o);
     spawnAt_ = 0;
-    if (!w) { spawnAt_ = now + 10000; HSM_LOG("clone: the fighter did not spawn; trying again"); return; }
+    if (!w) { spawnAt_ = now + 10000; HSM_LOG("%s: the fighter did not spawn; trying again", Tag()); return; }
     fighter_ = w; fighterIndex_ = ObjectIndex(w);
-    armAt_ = cloneWeapon_ != clone::kCloneKit ? now + 500 : 0;   // once its own spawn has set up its kit
+    // Once its own spawn has set up its kit: the game puts the kit's weapons in its hands 0.2 to 0.6 s after it comes in, and in
+    // Free Mode on a slow machine as late as 2.4 s (hsm_clone_kitarm.h). Its hands are looked at until then.
+    arming_ = cloneWeapon_ != clone::kCloneKit || kitGroup_ != 0;
+    armFrom_ = armLookAt_ = now; armourAt_ = -1;
+    BeginLife(me, now);
     ResetBrain(yaw + 180);
     lookLogged_ = false; mouseLogged_ = false;
-    HSM_LOG("clone: in the fight, 5 m ahead of the player");
+    HSM_LOG("%s: in the fight, 5 m ahead of the player", Tag());
+}
+
+// A new life of its brain: blind_ab's side, the life's score and its clocks. lockFrom: whose Lock On Strength its camera lock
+// turns at (the player's; nullptr: the game's default).
+void ClonePlayer::BeginLife(UObject* lockFrom, uint32_t now) {
+    if (!sides_[0]) return;
+    side_ = blindKey_.empty() ? -1 : clone::BlindSide(blindSeed_, life_) ? 1 : 0;
+    replay_ = sides_[side_ > 0 ? 1 : 0].get();
+    ++life_; cameAt_ = lookedAt_ = now; loggedLook_ = 0; looseThere_ = false; looseAt_ = 0; edgeAt_ = 0; edgeSaid_ = -2;
+    path_.clear(); pathAt_ = 0; pathSaid_ = -1;
+    score_ = clone::LifeScore{};
+    lifeOpen_ = true; youDown_ = false;
+    // The camera lock turns at the player's own Lock On Strength: the clone's fighter has none (KeepRemoteFighter).
+    const double* strength = lockFrom ? Field<double>(lockFrom, "Lock on Strength") : nullptr;
+    const float lock = strength && *strength > 0 ? float(*strength) : clone::kLockStrength;
+    for (auto& d : sides_) if (d) d->SetLockStrength(lock);
+    if (replay_->rework().lock && !lockLogged_) {
+        lockLogged_ = true;
+        HSM_LOG("%s: clone_lock=1: with a guard up its camera follows you by the game's lock-on rule, at Lock On Strength %.2f (%s)", Tag(), double(lock),
+                strength && *strength > 0 ? "yours" : "the game's default");
+    }
 }
 
 // Free Mode's own fighters go while the clone is in, once a second: it is a duel. A career's are the career's.
@@ -193,7 +490,7 @@ void ClonePlayer::Drive(Adapter& a, UObject* w, float dt) {
     input_.Target(w);
     InputApplier::Step s = input_.Tick(dt * 1000.f);
     // The camera lock flips this machine's own setting, the middle mouse button runs a debug damage trace
-    // (build 24185754) or spawns a fighter where the camera looks (26615445).
+    // (build 24185754) or spawns a fighter where the camera looks (26615445 alone).
     auto played = [](Action act) { return act != Action::ToggleCameraLock && act != Action::MiddleMouse; };
     for (Action act : s.released) if (played(act)) a.FireAction(w, act, false);
     for (Action act : s.pressed) if (played(act)) a.FireAction(w, act, true);
@@ -207,12 +504,14 @@ void ClonePlayer::Drive(Adapter& a, UObject* w, float dt) {
     const bool own = a.SetFighterMouseLook(w, divided ? sens : 1.f, divided && invert);
     if (!mouseLogged_) {
         mouseLogged_ = true;
-        if (own) HSM_LOG("clone: its fighter's mouse sensitivity is set to %.2f%s, so its arms follow its mouse", divided ? sens : 1.f, divided && invert ? ", inverted" : "");
+        if (own) HSM_LOG("%s: its fighter's mouse sensitivity is set to %.2f%s, so its arms follow its mouse", Tag(), divided ? sens : 1.f, divided && invert ? ", inverted" : "");
     }
     lean_.Target(w);
     lean_.Trim(s.axes, s.skip);
     for (size_t i = 0; i < kAxisCount; ++i) if (!s.skip[i]) a.ApplyAxis(w, Axis(i), s.axes[i]);
-    a.KeepRemoteFighter(w, input_.latest().controlYaw, input_.latest().controlPitch);
+    // Your own fighter (pilot) is aimed through its controller as your mouse would; another's as a remote fighter.
+    if (role_ == Role::Pilot) a.SetControlRotation(0, input_.latest().controlYaw, input_.latest().controlPitch);
+    else a.KeepRemoteFighter(w, input_.latest().controlYaw, input_.latest().controlPitch);
 }
 
 template <class B>
@@ -228,30 +527,74 @@ void ClonePlayer::Play(Adapter& a, B& brain, game::FightWatch& watch, UObject* m
         uint8_t forged[2], foeForged[2];
         a.ReadForgedTypes(w, forged); a.ReadForgedTypes(me, foeForged);
         float seen[clone::kFeatures];
-        clone::Features({&mine, &mv, watch.cover(clone::kMe), forged}, {&theirs, &tv, watch.cover(clone::kFoe), foeForged}, nullptr, brain.yaw(), brain.pitch(),
+        const sync::V3* loose = nullptr;
+        if constexpr (std::is_same_v<B, clone::Driver>) {
+            if (wantLoose_) {   // clone_loose: where the nearest weapon lies, as the recorder saw it for the player
+                if (now >= looseAt_) {
+                    looseAt_ = now + 500;
+                    const sync::V3 at = mine.bones[0].pos;
+                    FVector v{};
+                    looseThere_ = a.NearestLooseWeapon({at.x, at.y, at.z}, v);
+                    loose_ = {float(v.x), float(v.y), float(v.z)};
+                }
+                if ((brain.rework().loose || brain.rework().purpose) && looseThere_) loose = &loose_;
+            }
+            if (brain.rework().edge > 0 && now >= edgeAt_) {   // arena_edge: how open it is round the clone, from where it faces
+                edgeAt_ = now + clone::kEdgeEveryMs;
+                brain.SetClearance(LookRound(a, mine.bones[0].pos, brain.yaw()));
+                const clone::Clearance& c = brain.clearance();
+                const int d = c.Nearest(), said = c.m[size_t(d)] < clone::kEdgeNearM ? d * 2 + (c.drop[size_t(d)] ? 1 : 0) : -1;
+                if (said != edgeSaid_ && (edgeSaid_ == -2 || now - edgeSaidAt_ >= 2000)) {   // what changed, at most every 2 s
+                    edgeSaid_ = said; edgeSaidAt_ = now;
+                    HSM_LOG("%s: %s", Tag(), clone::EdgeLine(c, brain.rework().edge).c_str());
+                }
+            }
+        }
+        clone::Features({&mine, &mv, watch.cover(clone::kMe), forged}, {&theirs, &tv, watch.cover(clone::kFoe), foeForged}, loose, brain.yaw(), brain.pitch(),
                         brain.PrevTurn(), brain.PrevLook(), brain.buttons(), brain.guardR(), brain.guardL(), seen);
         const auto t0 = std::chrono::steady_clock::now();
+        if constexpr (std::is_same_v<B, clone::Driver>) if (brain.rework().path) FollowPath(a, w, me, mine.bones[0].pos, brain.yaw(), now, seen);
         brain.Look(seen);
+        if constexpr (std::is_same_v<B, clone::Driver>) {
+            Looked(now, seen);
+            const std::string lost = brain.TakeLoss();
+            if (!lost.empty()) HSM_LOG("%s: weapon: %s", Tag(), lost.c_str());
+        }
         // What a look costs, said each half minute: the overlay's trace makes it dearer (docs/HUMAN_TESTING.md).
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         lookMs_ += ms; lookMaxMs_ = std::max(lookMaxMs_, ms); ++looks_;
         if (!lookLogAt_) lookLogAt_ = now;
         else if (now - lookLogAt_ >= 30000) {
-            HSM_LOG("clone: %u looks in %.0f s, %.2f ms each on average, %.2f ms at most (the clone-thinking overlay %s)", looks_,
+            HSM_LOG("%s: %u looks in %.0f s, %.2f ms each on average, %.2f ms at most (the clone-thinking overlay %s)", Tag(), looks_,
                     (now - lookLogAt_) / 1000.0, lookMs_ / looks_, lookMaxMs_, mind_ ? "on" : "off");
+            if constexpr (std::is_same_v<B, clone::Driver>) if (brain.rework().tipAim > 0) HSM_LOG("%s: %s", Tag(), brain.tipAim().Take().c_str());
             lookMs_ = lookMaxMs_ = 0; looks_ = 0; lookLogAt_ = now;
         }
     }
-    const clone::Output o = brain.Step(dt * 1000.f);
-    if constexpr (std::is_same_v<B, clone::Brain>) PlayKeys(a, w, brain.TakeKeys());
+    clone::Output o;
+    if constexpr (std::is_same_v<B, clone::Driver>) {
+        // clone_lock: the clone's spine and head and the player's spine, for the lock-on rule (hsm_lockon.h). A fallen fighter is
+        // not locked on to, as in the game.
+        clone::LockAim aim;
+        bool have = false;
+        if (brain.rework().lock) {
+            FVector body{}, head{}, foe{};
+            bool down = false;
+            have = a.BoneLocation(w, "spine_05", body) && a.BoneLocation(w, "head", head) && a.BoneLocation(me, "spine_05", foe);
+            aim.body = {body.x, body.y, body.z}; aim.head = aim.eye = {head.x, head.y, head.z}; aim.foe = {foe.x, foe.y, foe.z};
+            aim.foeUp = !(GetBool(me, "Fallen", down) && down);
+        }
+        o = brain.Step(dt * 1000.f, have ? &aim : nullptr);
+        PlayKeys(a, w, brain.TakeKeys());
+    } else o = brain.Step(dt * 1000.f);
     // The mouse axes are as the player's hand moved: the game scales them by its sensitivity. Played at the recorder's, the
     // clone's arm moves as theirs did whatever yours is set to (Drive takes yours back out); not known, at yours.
     float sens = 1.f; bool invert = false;
     a.MouseLook(sens, invert);
     if (!lookLogged_ && (o.look.known() || o.axes[clone::kTurn] != 0 || o.axes[clone::kLook] != 0)) {
         lookLogged_ = true;
-        if (o.look.known()) HSM_LOG("clone: its mouse plays at the recorder's sensitivity %.2f%s (yours: %.2f)", o.look.sens, o.look.guessed ? ", read off its turns" : "", sens);
-        else HSM_LOG("clone: its mouse plays at your sensitivity %.2f: the %s keeps none", sens, modelBrain_ ? "model" : "recording");
+        if (o.look.known()) HSM_LOG("%s: its mouse plays at the recorder's sensitivity %.2f%s (yours: %.2f)", Tag(), o.look.sens, o.look.guessed ? ", read off its turns" : "", sens);
+        else HSM_LOG("%s: its mouse plays at your sensitivity %.2f: the %s keeps none", Tag(), sens, modelBrain_ ? "model" : "recording");
     }
     if (o.look.known()) { sens = o.look.sens; invert = o.look.invert; }
     InputFrame f;
@@ -262,11 +605,51 @@ void ClonePlayer::Play(Adapter& a, B& brain, game::FightWatch& watch, UObject* m
     Drive(a, w, dt);
 }
 
+// The clone has looked: the life's score, and with look_log=1 a line.
+void ClonePlayer::Looked(uint32_t now, const float* seen) {
+    if (!replay_ || replay_->look().seq == loggedLook_) return;
+    loggedLook_ = replay_->look().seq;
+    score_.Look(seen, replay_->look(), float(now - lookedAt_));
+    lookedAt_ = now;
+    if (lookLog_) std::fputs(clone::LookLogLine(now - cameAt_, life_, side_, replay_->look(), db_.rows(), seen, replay_->buttons()).c_str(), lookLog_);
+}
+
+void ClonePlayer::NotMe() {
+    if (!replay_ || !veto_ || !fighter_ || spawnAt_) return;   // a replay clone, alive and in the fight
+    if (!replay_->playing()) { HSM_LOG("%s: not me: it is playing no move now (turning to face you, or nothing fits)", Tag()); return; }
+    const clone::DriverLook& l = replay_->look();
+    const std::string move = l.row < db_.rows() ? clone::MoveLabel(db_.row(l.row)) : std::string("?");
+    uint32_t rows = l.row < db_.rows() ? veto_->Add(l.row) : 0;
+    const bool full = veto_->full();
+    if (replay_->rework().split && l.feetRow < db_.rows()) rows += veto_->Add(l.feetRow);   // its feet's move too
+    replay_->Stop();
+    if (!rows) {
+        HSM_LOG("%s: not me: %s", Tag(), full || veto_->full() ? "half of what it plays is left out already, and no more can be; delete the .notme file beside the recording to start over"
+                                                            : "that move was left out already");
+        return;
+    }
+    bool wrote = false;
+    if (FILE* f = _wfopen(vetoPath_.c_str(), L"wb")) {
+        const std::string text = veto_->Text();
+        wrote = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+        wrote = std::fclose(f) == 0 && wrote;
+    }
+    HSM_LOG("%s: not me: the move it was playing (%s) is left out from now on; %zu moves are, %.1f%% of what it would play%s", Tag(), move.c_str(), veto_->moves(),
+            100.0 * veto_->rows() / std::max(db_.LeftOutCount(clone::Out::Played), 1u), wrote ? "" : " (the .notme file could not be written: this lasts until the game closes)");
+}
+
+void ClonePlayer::Continue(const ClonePlayer& old) {
+    life_ = old.life_;
+    beaten_ = old.beaten_;
+    blindSeed_ = old.blindSeed_;
+    lockLogged_ = old.lockLogged_;
+}
+
 void ClonePlayer::Despawn(Adapter& a) {
     if (!fighter_) return;
     if (a.StillValid(fighter_, fighterIndex_)) { LetGo(a, fighter_); a.DestroyFighter(fighter_, fighterIndex_); }
     Forget();
-    HSM_LOG("clone: out of the fight (menu)");
+    HSM_LOG("%s: out of the fight (menu)", Tag());
 }
 
 std::string ClonePlayer::Describe() const {
@@ -294,30 +677,129 @@ void ClonePlayer::Tick(Adapter& a, bool mayFight, float dt, game::FightWatch& wa
     if (!fighter_) { if (!a.IsDead(me)) Spawn(a, me, now); return; }
     UObject* w = fighter_;
     Duel(a, me, now);
-    if (armAt_ && int32_t(now - armAt_) >= 0 && !a.IsDead(w)) {
-        armAt_ = 0;
-        const uint8_t g = clone::PickCloneGroup(cloneWeapon_, a.HeldWeaponType(me), had_, now);
-        if (!g) HSM_LOG("clone: weapon: %s gives nothing it has moves for; it keeps its kit", clone::CloneWeaponToken(cloneWeapon_));
-        else if (a.GiveWeapon(w, g, 4)) HSM_LOG("clone: weapon: %s (%s)", clone::GroupName(g), clone::CloneWeaponToken(cloneWeapon_));
+    if (arming_ && int32_t(now - armLookAt_) >= 0 && !a.IsDead(w)) {
+        armLookAt_ = now + 100;
+        const uint32_t since = now - armFrom_;
+        if (armourAt_ < 0) {
+            std::vector<clone::ArmourPiece> pieces;
+            if (a.ReadArmour(w, pieces) && !pieces.empty()) armourAt_ = since;
+        }
+        const clone::KitArmNow kit = clone::KitArm(since, Adapter::HandsEmpty(w), armourAt_);
+        if (kit != clone::KitArmNow::Wait) arming_ = false;
+        if (kit != clone::KitArmNow::Wait && since > clone::kArmLateMs) {   // the tester's evidence: a slow setup waited for
+            if (armourAt_ >= 0)
+                HSM_LOG("%s: weapon: waited %.1f s for its kit (its armour came on at %.1f s); its hands %s", Tag(), double(since) / 1000.0,
+                        double(armourAt_) / 1000.0, kit == clone::KitArmNow::Armed ? "hold its kit's weapon" : "are empty");
+            else
+                HSM_LOG("%s: weapon: waited %.1f s for its kit (no armour came on); its hands %s", Tag(), double(since) / 1000.0,
+                        kit == clone::KitArmNow::Armed ? "hold its kit's weapon" : "are empty");
+        }
+        if (kit == clone::KitArmNow::Wait) {
+            // the game may still arm it
+        } else if (cloneWeapon_ == clone::kCloneKit) {   // a kit that armed nobody: the weapon type its player fought with most
+            if (kit == clone::KitArmNow::Empty && a.GiveWeapon(w, kitGroup_, 4))
+                HSM_LOG("%s: weapon: its kit put nothing in its hands, so it is given a %s, the type its recording has the most play with "
+                        "(clone_weapon= chooses another)", Tag(), clone::GroupName(kitGroup_));
+        } else {
+            const uint8_t g = clone::PickCloneGroup(cloneWeapon_, a.HeldWeaponType(me), had_, now);
+            if (!g) HSM_LOG("%s: weapon: %s gives nothing it has moves for; it keeps its kit", Tag(), clone::CloneWeaponToken(cloneWeapon_));
+            else if (a.GiveWeapon(w, g, 4)) HSM_LOG("%s: weapon: %s (%s)", Tag(), clone::GroupName(g), clone::CloneWeaponToken(cloneWeapon_));
+        }
     }
     if (a.IsDead(w)) {   // the body stays a while, then the next one comes
         if (!spawnAt_) {
             LetGo(a, w); spawnAt_ = now + 8000;
-            if (replay_) HSM_LOG("clone: down; this fight it turned to face you first %u times, and was hurt playing %u moves it then left alone",
+            if (!a.IsDead(me)) ++beaten_;
+            if (replay_) HSM_LOG("%s: down; this fight it turned to face you first %u times, and was hurt playing %u moves it then left alone", Tag(),
                                  replay_->turns(), replay_->hurtMoves());
-            else HSM_LOG("clone: down");
+            else HSM_LOG("%s: down", Tag());
+            if (replay_ && replay_->chooser().on())
+                HSM_LOG("%s: purpose: it gave up closing or fetching %u times this life (it got no nearer in %d s)", Tag(), replay_->chooser().gaveUp(), int(clone::kProgressMs / 1000));
+            SayLife(youDown_ ? "it went down, after you did" : "it went down");
         }
         else if (now >= spawnAt_) { a.DestroyFighter(w, fighterIndex_); Forget(); }
         return;
     }
-    if (a.IsDead(me)) { LetGo(a, w); return; }
-    if (modelBrain_ && model_.hearsEvents()) {   // its fight from its side: the player is its foe
+    UObject* foe = PickFoe(a, me, w, now);
+    if (a.IsDead(foe)) {   // you down: said once, and the life goes on (its line comes when it ends)
+        if (foe == me && lifeOpen_ && !youDown_) { youDown_ = true; HSM_LOG("%s: you went down; life %u of the clone goes on", Tag(), life_); }
+        LetGo(a, w);
+        return;
+    }
+    if (modelBrain_ && model_.hearsEvents()) {   // its fight from its side: the one it fights is its foe
         watch.Hook();
-        watch.Read(w, me);
+        watch.Read(w, foe);
         watching_ = true;
     }
-    if (modelBrain_) Play(a, *modelBrain_, watch, me, w, now, dt);
-    else Play(a, *replay_, watch, me, w, now, dt);
+    if (modelBrain_) Play(a, *modelBrain_, watch, foe, w, now, dt);
+    else Play(a, *replay_, watch, foe, w, now, dt);
+}
+
+void ClonePlayer::TickBody(Adapter& a, UObject* body, UObject* foe, float dt, game::FightWatch& watch) {
+    watching_ = false;
+    if (!ready()) return;
+    const uint32_t now = NowMs();
+    if (fighter_ && (fighter_ != body || !a.StillValid(fighter_, fighterIndex_))) Release(a, body ? "a new body" : "its body is gone");
+    if (!body) return;
+    if (!fighter_) {
+        fighter_ = body; fighterIndex_ = ObjectIndex(body); downSaid_ = false; foe_ = nullptr;
+        float yaw = float(a.ActorYaw(body)), pitch = 0;
+        if (role_ == Role::Pilot) {
+            // Your fighter's own mouse look and lock-on, put back by Release: Drive sets the first, and the game's lock-on would
+            // turn the camera against the brain's (a remote fighter has it at 0, KeepRemoteFighter).
+            kept_ = true;
+            const double* sens = Field<double>(body, "Mouse Sesitivity");
+            double* lock = Field<double>(body, "Lock on Strength");
+            keptSensThere_ = sens != nullptr; keptSens_ = sens ? *sens : 1;
+            keptInvert_ = false; GetBool(body, "Inverted?", keptInvert_);
+            keptLockThere_ = lock != nullptr; keptLock_ = lock ? *lock : 0;
+            BeginLife(body, now);
+            if (lock) *lock = 0;
+            a.ControlRotation(0, yaw, pitch);
+        } else BeginLife(nullptr, now);
+        ResetBrain(yaw);
+        lookLogged_ = false; mouseLogged_ = false;
+        HSM_LOG("%s: plays %s in %s, life %u", Tag(), name_.c_str(), role_ == Role::Pilot ? "your fighter" : "the hired fighter", life_);
+    }
+    if (a.IsDead(body)) {   // its body down: its life ends; the game decides what comes next
+        if (!downSaid_) { downSaid_ = true; LetGo(a, body); HSM_LOG("%s: down", Tag()); SayLife(youDown_ ? "it went down, after its foe did" : "it went down"); }
+        return;
+    }
+    if (foe != foe_) { foe_ = foe; foeIndex_ = foe ? ObjectIndex(foe) : -1; youDown_ = false; }
+    if (!foe || a.IsDead(foe)) {   // no foe standing: it lets go and waits
+        if (foe && lifeOpen_ && !youDown_) { youDown_ = true; HSM_LOG("%s: its foe went down; life %u goes on", Tag(), life_); }
+        LetGo(a, body);
+        return;
+    }
+    if (modelBrain_) Play(a, *modelBrain_, watch, foe, body, now, dt);
+    else Play(a, *replay_, watch, foe, body, now, dt);
+}
+
+void ClonePlayer::Release(Adapter& a, const char* how) {
+    if (!fighter_) return;
+    const bool there = a.StillValid(fighter_, fighterIndex_);
+    if (there) LetGo(a, fighter_);
+    if (kept_ && there) {
+        // The game's own settings first: a body the game has just spawned holds 0 until its Apply Settings runs (0.6.0 put
+        // that 0 back, and the mouse no longer aimed). hsm_pilot.h MouseBack, LockBack.
+        float gameSens = 0; bool gameInvert = false;
+        const bool gameThere = a.MouseLook(gameSens, gameInvert);
+        const clone::SettingBack sens = clone::MouseBack(gameThere, gameSens, keptSensThere_, keptSens_);
+        const bool invert = sens.from == clone::SettingFrom::Game ? gameInvert : sens.from == clone::SettingFrom::Kept && keptInvert_;
+        double gameLock = 0;
+        const clone::SettingBack lock = clone::LockBack(a.LockOnStrength(gameLock), gameLock, keptLockThere_, keptLock_);
+        const bool sensSet = a.SetFighterMouseLook(fighter_, float(sens.value), invert);
+        double* lockField = Field<double>(fighter_, "Lock on Strength");
+        if (lockField) *lockField = lock.value;
+        HSM_LOG("%s: your fighter's mouse sensitivity %.2f%s (%s) and lock-on strength %.2f (%s) are back%s", Tag(), sens.value,
+                invert ? " inverted" : "", clone::SettingFromText(sens.from), lock.value, clone::SettingFromText(lock.from),
+                sensSet && lockField ? "" : sensSet ? "; this build has no lock-on field" : "; this build has no mouse field on a fighter");
+    }
+    kept_ = false;
+    SayLife(how);
+    Forget();
+    downSaid_ = false; youDown_ = false;
+    HSM_LOG("%s: let go of its body (%s)", Tag(), how);
 }
 
 }  // namespace fetch

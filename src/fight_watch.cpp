@@ -27,8 +27,14 @@ double SteadyMs() { return std::chrono::duration<double, std::milli>(std::chrono
 constexpr const char* kStrikeClass = "Willie_BP_C";
 constexpr const char* kStrikeFunction = "Deal Complex Damage";
 constexpr const char* kStrikeOwner = "fetch-strike";
-// RT-Damage is set at the end of Deal Complex Damage's body only (Willie_BP.cpp:3229), so a call that left early leaves it as
-// it was, and its outputs stale. Before each call it is set to this; still this after means the body left early.
+// Deal Complex Damage sets its outputs at the end of its body only (Willie_BP.cpp: Material Density Out = Material Density), so a
+// call that left early leaves them as its caller had them: stale. Before each call Material Density Out is set to kNotRun. After,
+// still kNotRun: the body left early, and the caller's value is put back before the caller reads it. 0: another mod blocked the
+// body and cleared the outputs (HSMMod's stand-in guard, ScriptCall::ZeroOutputs). Anything else: the body ran, since it starts
+// its density at 1000 and only adds what the armour says. Up to pre16 the mark was the fighter's RT-Damage, which the body set on
+// Steam build 24185754 only: from 26568321 on nothing writes it, every blow read as one that left early, and no Strike was
+// recorded there.
+constexpr const char* kStrikeMark = "Material Density Out";
 constexpr double kNotRun = -1e30;
 constexpr double kStrikeGapMs = 150;     // calls of one striking component on one fighter this close together are one blow
 constexpr double kReadArmourMs = 2000;
@@ -46,26 +52,13 @@ constexpr int kParryLines = 12;          // parries logged in a level, for a tes
 }  // namespace
 
 // One Deal Complex Damage observer for every FightWatch (the recorder's and the clone's): two would each set and read the
-// RT-Damage mark and see the other's.
+// mark and see the other's.
 struct StrikeHub {
     static bool& on() { static bool v = true; return v; }
     static bool& installed() { static bool v = false; return v; }
     static std::vector<FightWatch*>& watches() { static std::vector<FightWatch*> v; return v; }
-    struct Mark { UObject* self; double was; double* at; };
+    struct Mark { UObject* self; double was; bool set; };
     static std::vector<Mark>& marks() { static std::vector<Mark> v; return v; }
-    static double* RtDamage(UObject* w) {
-        static UClass* cls = nullptr;
-        static int32_t off = -1;
-        UClass* c = ClassOf(w);
-        if (!c) return nullptr;
-        if (c != cls) {
-            cls = c;
-            FProperty* p = FindProperty(c, "RT-Damage");
-            off = p && PropertyType(p) == "DoubleProperty" ? PropertyOffset(p) : -1;
-            if (off < 0) HSM_LOG("clone: strikes: %s has no RT-Damage; a blow's outputs are taken as they are", ObjectName(reinterpret_cast<UObject*>(c)).c_str());
-        }
-        return off >= 0 ? reinterpret_cast<double*>(reinterpret_cast<uint8_t*>(w) + off) : nullptr;
-    }
     static void Add(FightWatch* w) {
         watches().push_back(w);
         if (installed() || !on()) return;
@@ -76,9 +69,12 @@ struct StrikeHub {
     }
     static void Before(ScriptCall& call) {
         UObject* self = call.self();
-        double* at = self ? RtDamage(self) : nullptr;
-        if (marks().size() < 64) marks().push_back({self, at ? *at : 0.0, at});
-        if (at) *at = kNotRun;
+        double was = 0;
+        const bool room = marks().size() < 64;
+        const bool set = room && call.get(kStrikeMark, was) && call.set(kStrikeMark, kNotRun);
+        if (room) marks().push_back({self, was, set});
+        static bool said = false;
+        if (room && !set && !said) { said = true; HSM_LOG("clone: strikes: %s has no %s to mark; a blow's outputs are taken as they are", kStrikeFunction, kStrikeMark); }
         for (FightWatch* w : watches()) w->StrikeBefore(call, 0);
     }
     static void After(ScriptCall& call) {
@@ -88,7 +84,8 @@ struct StrikeHub {
             const Mark m = marks().back();
             marks().pop_back();
             if (m.self != self) continue;
-            if (m.at) { ran = *m.at != kNotRun; if (!ran) *m.at = m.was; }
+            double now = 0;
+            if (m.set && call.get(kStrikeMark, now)) { ran = now != kNotRun && now != 0.0; if (now == kNotRun) call.set(kStrikeMark, m.was); }
             break;
         }
         uint8_t surface = 0;

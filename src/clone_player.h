@@ -3,7 +3,14 @@
 #pragma once
 #include "clone/hsm_clone.h"
 #include "clone/hsm_clone_drill.h"
+#include "clone/hsm_clone_kitarm.h"
+#include "clone/hsm_clone_path.h"
+#include "clone/hsm_clone_rules.h"
+#include "clone/hsm_clone_rework.h"
+#include "clone/hsm_clone_target.h"
+#include "clone/hsm_clone_veto.h"
 #include "clone/hsm_model.h"
+#include "clone/hsm_pause_clock.h"
 #include "fight_watch.h"
 #include "gameplay/adapter.h"
 #include "gameplay/standin_rig.h"
@@ -13,6 +20,7 @@
 #include "ui/clone_overlay.h"
 #include "ue/engine.h"
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <vector>
@@ -21,29 +29,76 @@ namespace fetch {
 
 struct Config {
     bool record = false;      // write how this player fights to Clones/<name>.hsmclone
+    bool pack = false;        // pack=1: each Clones/*.hsmclone packed into a .hsmpack beside it at start (hsm_clone_pack.h)
+    bool compress = true;     // compress=1: the recorder packs what it writes (Packed blocks, 0.4.0 on); 0: as before
+    bool reload = true;       // reload=1: the replay clone's recording is read again between its lives when it has grown (hsm_clone_reload.h)
     std::string name;         // that file's name; empty: the Steam name
     std::string clone;        // the clone to fight; empty: none, "1": the first in Clones/
     bool duel = true;         // Free Mode's own fighters leave while the clone is in
+    hsm::clone::TargetRule target = hsm::clone::TargetRule::Player;   // clone_target=: whom it fights with others in (duel=0)
     hsm::clone::BrainSetting brain = hsm::clone::BrainSetting::Auto;
     int menuKey = 0xBA;       // the menu's key (a virtual-key code, ';'); 0: no menu
     int mindKey = 0xBB;       // mind_key=: shows or hides the clone-thinking overlay ('='); 0: no key
     bool strikes = true;      // Deal Complex Damage is watched for Strike events (a script VM hook)
     bool parries = true;      // StopThatBlade is watched for Parried events (likewise)
+    hsm::clone::HoldWin holdWin = hsm::clone::HoldWin::Quiet;   // hold_win=0, game or 1: the game's own win in a clone duel or a session (win_guard.h)
     bool recordClones = true; // record_clones=: play against a clone (or with one in the fight) is recorded too
     bool recordOnline = true; // record_online=: play in a Steam lobby (a multiplayer fight) is recorded too
     uint8_t cloneWeapon = hsm::clone::kCloneKit;   // clone_weapon=: what the clone holds as it comes in (hsm_clone_drill.h)
-    uint8_t drill = 0;        // drill=: a training session's kind, 0 full tour, 1 fill gaps
-    int drillMinutes = 20;    // drill_minutes=
+    bool cutBuild = false;    // clone_build=cut: the clone's Weight cut to 0..1 as before 0.3.0; else its player's (hsm_clone_rules.h CloneBuildWeight)
     bool showMind = false;    // show_mind=: the overlay that shows the clone thinking (its brain keeps a trace of each look)
+    bool mindOld = false;     // mind_style=old: 0.5.x's overlay on the left (0.6.1's, top right, by default)
+    bool smoothMouse = true;  // smooth_mouse=: a frame shorter than a recorded sample plays its share of its mouse (hsm_clone.h MouseRest)
+    hsm::clone::Rework rework;   // the rework's settings, each its own key (hsm_clone_rework.h ReadRework); all off: the clone as it was
+    std::string blindAb;      // blind_ab=<a rework key>: each life of the clone has that part on or off, and only the log says which
+    bool lookLog = false;     // look_log=1: Fetch.looks.csv gets a line for each look of the replay clone
+    int notMeKey = 0;         // notme_key=: the move the clone is playing is left out from then on (hsm_clone_veto.h); 0: no key
+    bool menuPause = true;    // menu_pause=: offline, the game pauses while the menu is open
+    bool lifeCard = true;     // life_card=: a card with each clone life's figures, for a few seconds after it ends
+    int pilotKey = 0x77;      // pilot_key=: Fetch fights in your body against the clone (F8); 0: no key
+    std::string pilotNoKey;   // why pilot_key= was refused, for the menu ("F8 (notme_key's key too)"); empty: it was not
+    std::string pilotClone;   // pilot_clone=: the recording that plays your body; empty: your own
+    uint8_t pilotView = 0;    // pilot_view=: the view at hand-over (hsm_fetch_menu.h kPilotViews: orbit, first)
+    bool hireFetch = true;    // hire_fetch=: one of the Fencer's mercenaries for hire is Fetch
+    std::string hireClone;    // hire_clone=: the recording the hired Fetch plays; empty: your own
 };
+
+// A life of a brain, as the life card shows it once it ends (life_card=). seq: one more for each life said.
+struct LifeResult {
+    uint32_t seq = 0, life = 0, moves = 0;
+    float seconds = 0, dealt = 0, taken = 0, armed = 0, reach = 0;   // armed, reach: shares of the life, 0 to 1
+    std::string who, how;   // the recording's name; how the life ended
+};
+
+// Fetch's game time (ms): wall time less the spans the menu paused the game (menu_pause=). Game thread.
+hsm::clone::PauseClock& GameClock();
+uint64_t GameMs();
 
 class ClonePlayer {
 public:
+    // Clone: Fetch's own fighter, spawned and taken out by it (as ever). Pilot: your fighter, played by a recording against the
+    // clone (pilot_key=). Ally: a hired Fetch the game spawned, played against its enemies (hire_fetch=). The last two never
+    // spawn, destroy, arm or clear the level: the fighter and its foe are given each tick (TickBody).
+    enum class Role : uint8_t { Clone, Pilot, Ally };
+    ClonePlayer() = default;
+    explicit ClonePlayer(Role r) : role_(r) {}
+    ClonePlayer(const ClonePlayer&) = delete;
+    ClonePlayer& operator=(const ClonePlayer&) = delete;
+    ~ClonePlayer() { if (lookLog_) std::fclose(lookLog_); }
     // On the worker thread, before any tick: reading files never costs a frame. Refuses bad files whole and says why in the log.
     void Load(const Config& cfg);
     bool ready() const { return use_ != hsm::clone::BrainUse::None; }
     bool inFight() const { return fighter_ != nullptr; }
+    uint32_t beaten() const { return beaten_; }   // times the clone went down with the player still alive
     hsm::ue::UObject* fighter() const { return fighter_; }
+    Role role() const { return role_; }
+    const char* Tag() const { return role_ == Role::Pilot ? "pilot" : role_ == Role::Ally ? "hire" : "clone"; }   // its log lines' start
+    // Pilot and Ally, per tick, game thread: play body against foe (null: none now; it lets go and waits). A new body (a respawn)
+    // is a new life. Release: let go of the body, put back what was changed on it (the pilot's mouse look and lock-on), and say
+    // the life's line. how: why, for that line.
+    void TickBody(hsm::game::Adapter& a, hsm::ue::UObject* body, hsm::ue::UObject* foe, float dt, hsm::game::FightWatch& watch);
+    void Release(hsm::game::Adapter& a, const char* how);
+    const LifeResult& lastLife() const { return lastLife_; }
     // Per GameMode tick, game thread. mayFight: an offline fight level. watch: the clone's own fight's events (the clone is its
     // kMe), read before the brain looks; its sink calls Event.
     void Tick(hsm::game::Adapter& a, bool mayFight, float dt, hsm::game::FightWatch& watch);
@@ -57,8 +112,17 @@ public:
     // The overlay (game thread): SetMind has the brain keep what each look weighed; Mind says it, false with no clone fighting.
     void SetMind(bool on);
     bool Mind(ui::MindView& v) const;
+    // notme_key: the move the replay clone is playing is not one the player would make. It stops, and is never played again.
+    void NotMe();
     // "Ana, model, in the fight": what the menu shows.
     std::string Describe() const;
+    // reload= (hsm_clone_reload.h). file: the .hsmclone it plays; fileBytes: its size on disk as it was read, -1 when it plays no
+    // .hsmclone (a .hsmpack, a model, none). between: down, or out of the fight, when a recording read again may come in.
+    // Continue: this one, read again, goes on from old: its lives, the times it was beaten, blind_ab's draw.
+    const std::wstring& file() const { return file_; }
+    long long fileBytes() const { return fileBytes_; }
+    bool between() const { return !fighter_ || spawnAt_ != 0; }
+    void Continue(const ClonePlayer& old);
 private:
     template <class B> void Play(hsm::game::Adapter& a, B& brain, hsm::game::FightWatch& watch, hsm::ue::UObject* me, hsm::ue::UObject* w, uint32_t now, float dt);
     void Drive(hsm::game::Adapter& a, hsm::ue::UObject* w, float dt);
@@ -67,19 +131,70 @@ private:
     void LetGo(hsm::game::Adapter& a, hsm::ue::UObject* w);
     void PlayKeys(hsm::game::Adapter& a, hsm::ue::UObject* w, const std::vector<uint16_t>& keys);
     void Forget();
+    // The life line (LifeScore and what keep_weapon and clone_intent did), once a life, when it ends: the clone goes down, or
+    // leaves the fight (the level ends, the menu takes it out). The player going down is said apart and the life goes on.
+    void SayLife(const char* how);
     void ResetBrain(float yaw);
+    void BeginLife(hsm::ue::UObject* lockFrom, uint32_t now);
+    void Looked(uint32_t now, const float* seen);
+    hsm::ue::UObject* PickFoe(hsm::game::Adapter& a, hsm::ue::UObject* me, hsm::ue::UObject* w, uint32_t now);
+    hsm::clone::Clearance LookRound(hsm::game::Adapter& a, const hsm::sync::V3& at, float yaw);
+    void FollowPath(hsm::game::Adapter& a, hsm::ue::UObject* w, hsm::ue::UObject* foe, const hsm::sync::V3& at, float yaw, uint32_t now, float* seen);
 
+    Role role_ = Role::Clone;
+    LifeResult lastLife_;
+    bool downSaid_ = false;            // TickBody: its body's fall was said
+    // Pilot: what your fighter had before hand-over, put back by Release.
+    mutable std::vector<double> playClock_;   // the overlay's clock into the recording (hsm_clone_mind.h PlayClockTable)
+    bool kept_ = false, keptInvert_ = false;
+    double keptSens_ = 1, keptLock_ = 0;
+    bool keptSensThere_ = false, keptLockThere_ = false;
     bool duel_ = true;
+    hsm::clone::TargetPicker picker_;   // clone_target
+    hsm::ue::UObject* foe_ = nullptr;   // whom it fights now (PickFoe); the player with clone_target=player
+    int32_t foeIndex_ = -1;
+    uint32_t pickAt_ = 0, pickedAt_ = 0;
+    bool targetLogged_ = false;
     uint8_t cloneWeapon_ = hsm::clone::kCloneKit;
+    bool cutBuild_ = false;      // clone_build=cut
     uint32_t had_ = 0;           // the weapon groups it has moves enough for, a bit each
-    uint32_t armAt_ = 0;         // when the clone's weapon is given (a moment after it comes in)
+    // The clone's weapon is given once the game's setup of its kit is over (hsm_clone_kitarm.h): arming_ until then.
+    bool arming_ = false;
+    uint32_t armFrom_ = 0, armLookAt_ = 0;   // when it came in; the next look at its hands
+    int64_t armourAt_ = -1;      // when its armour was first seen on it, since it came in (-1: not yet)
+    uint8_t kitGroup_ = 0;       // clone_weapon=kit with a kit that arms nobody: the weapon type it is given (KitFallbackGroup)
+    uint32_t beaten_ = 0;        // times the player beat it
     hsm::clone::BrainUse use_ = hsm::clone::BrainUse::None;
     hsm::clone::Db db_;
     hsm::clone::Model model_;
-    std::unique_ptr<hsm::clone::Brain> replay_;
+    hsm::clone::Notes notes_[2];                       // [1]: blind_ab's other side, the part on
+    std::unique_ptr<hsm::clone::Driver> sides_[2];
+    hsm::clone::Driver* replay_ = nullptr;             // the side this life plays
+    std::string blindKey_;                             // blind_ab's part; empty: none
+    uint32_t blindSeed_ = 0, life_ = 0, cameAt_ = 0;   // lives so far; when this one came in
+    int side_ = -1;                                    // this life's side of blind_ab, -1 with none
+    bool wantLoose_ = false;                           // a side has clone_loose: the nearest weapon on the ground is looked for
+    bool looseThere_ = false;
+    uint32_t looseAt_ = 0;
+    hsm::sync::V3 loose_{};
+    uint32_t edgeAt_ = 0, edgeSaidAt_ = 0;             // arena_edge: when it looks round next; when it last said what is near
+    int edgeSaid_ = -2;                                // what it said: -1 open, else the nearest way * 2 (+ 1 a drop)
+    std::vector<hsm::clone::PathPoint> path_;          // clone_path: the game's path to the foe, when it goes round something
+    uint32_t pathAt_ = 0, pathTook_ = 0, pathSaidAt_ = 0;
+    int pathSaid_ = -1;                                // what it said last: -1 nothing yet, 0 straight, 1 by the path
+    FILE* lookLog_ = nullptr;                          // Fetch.looks.csv
+    uint32_t loggedLook_ = 0, lookedAt_ = 0;
+    hsm::clone::LifeScore score_;                      // how this life is going, said when it ends
+    bool lifeOpen_ = false;                            // a life is under way and its line not yet said (SayLife)
+    bool youDown_ = false;                             // the player went down in this life
+    std::unique_ptr<hsm::clone::Veto> veto_;           // the moves left out with notme_key
+    std::wstring vetoPath_;                            // Clones/<name>.notme
+    bool lockLogged_ = false;
     std::unique_ptr<hsm::clone::ModelBrain> modelBrain_;
     std::vector<uint8_t> kit_;   // the player's, when it passes
     std::string name_;           // the clone's, from its file
+    std::wstring file_;          // Clones/<name>.hsmclone
+    long long fileBytes_ = -1;   // its size as it was read (reload=)
     hsm::ue::UObject* fighter_ = nullptr;
     int32_t fighterIndex_ = -1;
     hsm::game::FighterRig rig_, foeRig_;

@@ -1,5 +1,7 @@
 // Merging recordings into one clone (the menu's Merge page, clonetrain --merge). Pure: the host reads the files and writes the
-// result. The merged file uses no block kind a recording does not already have, so every Fetch loads it:
+// result. A source with Packed blocks is expanded first (detail::ExpandSource). The merged file uses no block kind a recording
+// does not already have, so every Fetch loads it as written; a host that writes it through a PackStream (Fetch 0.4.0 on, with
+// compress=1) packs it, and then only a Fetch from 0.4.0 on plays it, as with any packed recording (docs/CLONE.md):
 //   header · [Name A][A's blocks, Kit left out] · [Name B][B's blocks] … · [Name MERGED][Kit]
 // Db::Load gives each Play block the Name in effect when it loads (Db::sources), so the clone knows whose play each move was.
 // An older Fetch sees the last Name, the merged one, and all the play. Events, More, Input and Later are counted from the sample
@@ -7,8 +9,10 @@
 // it is the merged clone's own.
 #pragma once
 #include "clone/hsm_clone.h"
+#include "clone/hsm_clone_pack.h"
 #include "util/hsm_names.h"
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -104,6 +108,35 @@ inline MergeScan ScanSource(const MergeSource& src) {
     return s;
 }
 
+// A source with Packed blocks (0.4.0 on), read whole and expanded, so it is merged as Db::Load reads it. One with none is read as
+// it is, a piece at a time. false: it could not be read, or is too big.
+inline bool ExpandSource(MergeSource& src) {
+    const std::vector<uint8_t> head = FileHeader();
+    std::vector<uint8_t> h(head.size());
+    if (src.size < head.size() || !src.read(0, h.data(), h.size()) || !IsFileHeader(h.data(), h.size())) return true;   // ScanSource says
+    bool packed = false;
+    for (uint64_t p = head.size(); src.size - p >= 9;) {
+        uint8_t bh[5];
+        if (!src.read(p, bh, 5)) break;
+        uint32_t len;
+        std::memcpy(&len, bh + 1, 4);
+        if (bh[0] == uint8_t(Block::Packed)) { packed = true; break; }
+        if (src.size - p - 9 < len) break;
+        p += uint64_t(len) + 9;
+    }
+    if (!packed) return true;
+    if (src.size > kMaxFile) return false;
+    auto bytes = std::make_shared<std::vector<uint8_t>>(size_t(src.size));
+    if (!src.read(0, bytes->data(), bytes->size()) || !ExpandInPlace(*bytes)) return false;
+    src.size = bytes->size();
+    src.read = [bytes](uint64_t at, uint8_t* to, size_t n) {
+        if (at > bytes->size() || n > bytes->size() - at) return false;
+        std::memcpy(to, bytes->data() + at, n);
+        return true;
+    };
+    return true;
+}
+
 inline std::string Plural(uint64_t n, const char* one) { return std::to_string(n) + " " + one + (n == 1 ? "" : "s"); }
 
 }  // namespace detail
@@ -114,7 +147,7 @@ inline std::string Plural(uint64_t n, const char* one) { return std::to_string(n
 // and a name one of them has. The host writes to a part file and keeps it only when ok (nothing is written when it is refused
 // before the copy; one that fails while copying leaves a part file to delete).
 // progress(writing, i, n): reading (false) or copying (true) source i of n.
-inline MergeResult MergeFiles(const std::vector<MergeSource>& sources, const std::string& name,
+inline MergeResult MergeFiles(std::vector<MergeSource> sources, const std::string& name,
                               const std::function<bool(const uint8_t*, size_t)>& sink,
                               const std::function<void(bool, uint32_t, uint32_t)>& progress = {}, const MergeLimits& limits = {}) {
     MergeResult r;
@@ -134,7 +167,8 @@ inline MergeResult MergeFiles(const std::vector<MergeSource>& sources, const std
     bool full = false;
     for (size_t i = 0; i < sources.size(); ++i) {
         if (progress) progress(false, uint32_t(i), r.asked);
-        scans.push_back(detail::ScanSource(sources[i]));
+        if (!detail::ExpandSource(sources[i])) { scans.emplace_back(); scans.back().why = "packed, and it could not be read"; }
+        else scans.push_back(detail::ScanSource(sources[i]));
         const detail::MergeScan& s = scans.back();
         if (!s.good) { left += (left.empty() ? "" : "; ") + sources[i].stem + ": " + s.why; continue; }
         if (full) continue;

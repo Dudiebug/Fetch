@@ -9,6 +9,7 @@ The file holds one person's play: keep it out of the repository.
 """
 import array, glob, math, multiprocessing, os, re, struct, sys, zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import hsmpack
 import hsmrec
 
 MAGIC = b"HSMCLONE"
@@ -282,6 +283,8 @@ def build(name, out, inputs):
 def read_blocks(data):
     if data[:16] != header():
         raise ValueError("not a clone file of this version")
+    if hsmpack.has_packed(data):   # Fetch 0.4.0 on (compress=1): read as what it expands to
+        data = hsmpack.expand(data)
     p = 16
     while len(data) - p >= 9:
         kind, n = struct.unpack_from("<BI", data, p)

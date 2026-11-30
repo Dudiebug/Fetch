@@ -58,6 +58,7 @@ public:
         double weight = -1.0, height = -1.0;          // a role's build (match/hsm_roles.h; Riot, Juggernaut): the passport Weight / Height this fighter spawns with, 0..1; negative: none (SetBuild's rules)
         const char* fighterClass = nullptr;           // nullptr = the stock Willie_BP_C; else the actor class to spawn as (match/hsm_fighter_class.h: the Zombies format's bots)
         bool careerBody = false;                      // keep the career's body (its injuries; session/hsm_career.h CareerBodyAtSpawn). Off: the fighter starts whole
+        bool playerBuild = false;                     // Fetch's clone: its passport's Weight, its player's, up to 2.0 (clone::CloneBuildWeight), not cut to 0..1
     };
     ue::UObject* SpawnFighter(const SpawnOptions& o);
     void KeepRemoteFighter(ue::UObject* willie, float yawDeg, float pitchDeg);   // per tick on the host
@@ -67,6 +68,9 @@ public:
     // Hand-off: a stand-in spawned without a controller gets the plain AIController a host-played fighter has
     // (SpawnFighter's brain), so KeepRemoteFighter can aim it. True when it has one.
     bool EnsureBrain(ue::UObject* willie);
+    // A hired fighter (hire.cpp): its own AI controller is taken off and destroyed, and it gets EnsureBrain's plain one, so
+    // Fetch's brain plays it and the game's AI does not. True when it has the new one.
+    bool ReplaceBrain(ue::UObject* willie);
     void RestoreGameInput();                               // game-only input, no cursor (as the stock death screens do)
     // The stock pause menu (a UserWidget whose class name contains "UI_Pause") is on screen. Cheap to call every frame: the
     // widgets are only searched for a moment after Esc or a pause, and then at most four times a second.
@@ -85,6 +89,8 @@ public:
     // The chat's keyboard: on, UI-only input with the pressed keys flushed (the game's own UI_DeathDoor on open), so the
     // viewport ignores keys while the player types; off, RestoreGameInput.
     void CaptureInput(bool on);
+    // The Fetch menu: CaptureInput(on) with the mouse cursor shown while it is on, so its buttons can be clicked.
+    void MenuCursor(bool on);
     // The mod has set a game-only or UI-only input mode this run (RestoreGameInput, CaptureInput): the next menu level
     // needs its cursor and clicks given back (MenuInputBack).
     // First hit straight down from just above `at`, looking through `ignore`; `hitName` gets the hit actor's name.
@@ -102,6 +108,10 @@ public:
     bool BoneLocation(ue::UObject* willie, const char* bone, ue::FVector& out);
     // A navmesh point within `tolerance` of `aim` that the navmesh connects to `from`; false: none found.
     bool ReachablePointNear(const ue::FVector& from, const ue::FVector& aim, double tolerance, ue::FVector& out);
+    // The navmesh path from `from` to `to` (UNavigationSystemV1::FindPathToLocationSynchronously, as the game's AI walks it),
+    // its points from start to end, read off the UNavigationPath at once; partial: it stops short of `to`. False: no path,
+    // no navigation in this level, or the call is not as expected in this build (said once in Fetch.log).
+    bool PathTo(const ue::FVector& from, const ue::FVector& to, std::vector<ue::FVector>& out, bool* partial = nullptr);
     void DestroyActor(ue::UObject* actor);
     // Destroys a fighter (when it is still the object spawned at index) with what it carries: its weapons ("Weapon R",
     // "Weapon L") and quiver are actors of their own and its armour pieces are attached actors, none of which the
@@ -236,13 +246,17 @@ public:
     bool ReadArmour(ue::UObject* willie, std::vector<clone::ArmourPiece>& out);
     // The game's weapon type of what each hand holds if it is forged, by its parts (clone::ForgedWeaponType); 0: it is not, or unknown.
     void ReadForgedTypes(ue::UObject* willie, uint8_t* types);
-    // Destroys every weapon lying loose: no "Parent Actor" (held and sheathed weapons keep it, Willie_BP.cpp:5987, 6299, 6995).
+    // A modular weapon's holders: every fighter whose hand or sheath has it. Build 26641406 on lists them in "Parent Actors";
+    // the builds before name one in "Parent Actor". WeaponHolder is the holder added last, null when none.
+    static ue::UObject* WeaponHolder(ue::UObject* weapon);
+    static bool WeaponHeldBy(ue::UObject* weapon, ue::UObject* who);
+    // Destroys every weapon lying loose: no holder (held and sheathed weapons keep theirs, Willie_BP.cpp:5987, 6299, 6995).
     // "Last Parent" is not asked: ModularWeaponBP clears it itself 300 uu from the holder (:1152-1157) and on a re-grab
     // (:1021-1023). levelStart says whether a weapon is one the level placed and still lies at its spot (kept); the
     // rule is session/hsm_ground_clear.h. Counts what was destroyed and what stayed.
     struct DropClear { int destroyed = 0, held = 0, sheathed = 0, level = 0; };
     DropClear DestroyDroppedWeapons(const std::function<bool(ue::UObject*)>& levelStart);
-    // Weapons the level itself placed: lying loose (no "Parent Actor") and never held ("Last Parent" empty). The map reset
+    // Weapons the level itself placed: lying loose (no holder) and never held ("Last Parent" empty). The map reset
     // records them at the match start (object_sync.h). One pass over the object array.
     std::vector<ue::UObject*> LevelWeapons();
     // A new actor of a class (a Blueprint or native actor class with no setup of its own) at a place, spawned always.
@@ -306,6 +320,8 @@ public:
     // way a bought weapon is (Set Up Right Hand Weapon with its passport). What the hands held before is destroyed, not
     // dropped. cls: the class it came as. False (logged) when the generator is not loaded or a step failed.
     bool GiveWeapon(ue::UObject* willie, uint8_t type, int tier, std::string* cls = nullptr);
+    // Nothing in either hand ("Weapon R" and "Weapon L" both empty): a weapon of any kind counts, forged or not.
+    static bool HandsEmpty(ue::UObject* willie);
     // The game's weapon type (1..7) of what the fighter holds, the longer-handled hand first; 0: fists, premade or unknown.
     uint8_t HeldWeaponType(ue::UObject* willie);
     // The Willie's own passport serialized like ExportPassport (bots are relayed as blobs too).
@@ -340,6 +356,7 @@ public:
     size_t BoneCount() const { return bones_.size(); }
     ue::UObject* GameInstance();
     bool MouseLook(float& sensitivity, bool& invert);   // GI_Settings' mouse sensitivity and invert
+    bool LockOnStrength(double& strength);              // GI_Settings' Lock On Strength (Willie_BP's own is set from it)
     // Build 26568321 scales a fighter's mouse by its own Mouse Sesitivity / Inverted?, set only on local players 0 and 1
     // (Willie_BP Apply Settings); a spawned fighter never gets it, and its arms do not aim. Gives it these. False: the build has none.
     bool SetFighterMouseLook(ue::UObject* willie, float sensitivity, bool invert);
@@ -396,7 +413,7 @@ private:
     std::wstring saveDir_;
     uint32_t slotCounter_ = 0;
     bool CopyPassport(ue::UObject* willie, const SpawnOptions& o, double& height);
-    void ApplyBuild(ue::UObject* willie, ue::FProperty* passport, bool bot, double roleWeight);
+    void ApplyBuild(ue::UObject* willie, ue::FProperty* passport, bool bot, double roleWeight, bool playerBuild = false);
     void StripEquipment(ue::UObject* willie, ue::FProperty* passport);
     void WholeBody(uint8_t* passport, bool heal);
     bool SavePassportFrom(ue::UObject* owner, ue::FProperty* src, std::vector<uint8_t>& out);

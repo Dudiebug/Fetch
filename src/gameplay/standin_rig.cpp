@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <set>
 #include <string>
 
 namespace hsm::game {
@@ -167,12 +168,14 @@ bool ReadGripFrames(UObject* joint, std::array<sync::GripFrame, 2>& frames) {
     return sync::GripFrameRotation(frames[0], rotation) && sync::GripFrameRotation(frames[1], rotation);
 }
 
-// A Willie field of the given reflected type, or nullptr (logged) when it is missing or of another type.
+// A Willie field of the given reflected type, or nullptr when it is missing or of another type. That is logged once a
+// field: a rig is bound for every clone, and a field a game build lacks (Bend Over Extreme, gone in later builds) stays gone.
 FProperty* TypedField(const UClass* cls, const char* name, const char* type) {
+    static std::set<std::string> said;
     FProperty* p = FindProperty(cls, name);
-    if (!p) { HSM_LOG("rig: Willie has no field '%s'", name); return nullptr; }
+    if (!p) { if (said.insert(name).second) HSM_LOG("rig: Willie has no field '%s' (said once)", name); return nullptr; }
     const std::string t = PropertyType(p);
-    if (t != type) { HSM_LOG("rig: Willie field '%s' is %s, not %s", name, t.c_str(), type); return nullptr; }
+    if (t != type) { if (said.insert(name).second) HSM_LOG("rig: Willie field '%s' is %s, not %s (said once)", name, t.c_str(), type); return nullptr; }
     return p;
 }
 

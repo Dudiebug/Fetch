@@ -67,15 +67,22 @@ inline Coverage CoverageOf(const Db& db) {
     return c;
 }
 
+// What else a stage asks (drill_stages=1): plain, as before; disarmed, the player's weapon drops at their feet as each foe comes,
+// so the recording shows how they get a weapon back off the ground (clone_loose and clone_purpose play from that); two foes at
+// once, so it shows how they fight more than one (the recorder keeps the nearest as the foe, and changes it as they turn).
+enum class StageKind : uint8_t { Plain, Disarmed, TwoFoes };
+constexpr int kStageKinds = 3;
+inline const char* StageKindName(StageKind k) { static const char* const n[] = {"plain", "disarmed", "two foes", "plain"}; return n[size_t(k) & 3u]; }
 // One stage: the player's weapon group and the foe it asks for, for so long.
-struct Stage { uint8_t group = kFirstDrillGroup; FoeArmour armour = FoeArmour::Bare; uint8_t tier = 0; float seconds = 0; };
+struct Stage { uint8_t group = kFirstDrillGroup; FoeArmour armour = FoeArmour::Bare; uint8_t tier = 0; float seconds = 0; StageKind kind = StageKind::Plain; };
 // Tour: every weapon against every kind of foe, in turn, as far as the time goes. Gaps: the pairs the recording has least of.
 enum class DrillMode : uint8_t { Tour, Gaps };
 constexpr float kStageSeconds = 75.f;                       // long enough for a few foes, short enough to see many pairs
 constexpr int kMinDrillMinutes = 5, kMaxDrillMinutes = 60;
 
-// The stages of a session of `minutes`. The same seed gives the same session. No weapon follows itself where another can.
-inline std::vector<Stage> PlanSession(const Coverage& have, int minutes, DrillMode mode, uint32_t seed) {
+// The stages of a session of `minutes`. The same seed gives the same session. No weapon follows itself where another can. more
+// (drill_stages=1): of each four stages the second is disarmed and the fourth two foes; the weapons and foes are as without.
+inline std::vector<Stage> PlanSession(const Coverage& have, int minutes, DrillMode mode, uint32_t seed, bool more = false) {
     minutes = std::clamp(minutes, kMinDrillMinutes, kMaxDrillMinutes);
     const int count = std::max(1, int(float(minutes) * 60.f / kStageSeconds + .5f));
     struct Cell { uint8_t group; FoeArmour armour; float had; uint32_t tie; };
@@ -103,12 +110,15 @@ inline std::vector<Stage> PlanSession(const Coverage& have, int minutes, DrillMo
     }
     const float left = float(minutes) * 60.f - kStageSeconds * float(count);   // the rounding goes on the last stage
     out.back().seconds = std::max(30.f, out.back().seconds + left);
+    if (more)
+        for (size_t i = 0; i < out.size(); ++i) out[i].kind = i % 4 == 1 ? StageKind::Disarmed : i % 4 == 3 ? StageKind::TwoFoes : StageKind::Plain;
     return out;
 }
 
-// A Stage event's a and b: the group, and the tier and armour asked for.
+// A Stage event's a and b: the group, and the tier, armour and kind asked for (b's bits 0-3, 4-5 and 6-7). Every Fetch that reads
+// Stage events (pre11 on) takes b's bits 0-3 and 4-5 alone, so the kind is unseen there and the stage reads as it did.
 inline FightEvent StageEvent(uint8_t index, const Stage& s) {
-    return MakeEvent(Ev::Stage, kMe, kNoHand, index, float(s.group), float(s.tier | uint32_t(s.armour) << 4));
+    return MakeEvent(Ev::Stage, kMe, kNoHand, index, float(s.group), float(s.tier | uint32_t(s.armour) << 4 | (uint32_t(s.kind) & 3u) << 6));
 }
 inline FightEvent SessionEndEvent() { return MakeEvent(Ev::Stage, kMe, kNoHand, kNoPart); }
 inline Stage StageOf(const FightEvent& e) {
@@ -116,6 +126,8 @@ inline Stage StageOf(const FightEvent& e) {
     const uint32_t b = std::isfinite(e.b) && e.b >= 0 && e.b < 256 ? uint32_t(e.b) : 0;
     s.group = std::isfinite(e.a) && e.a >= 0 && e.a < kWeaponGroups ? uint8_t(e.a) : 0;
     s.tier = uint8_t(std::min(b & 15u, 7u)); s.armour = FoeArmour(b >> 4 & 3u);
+    const uint32_t k = b >> 6 & 3u;
+    s.kind = k < uint32_t(kStageKinds) ? StageKind(k) : StageKind::Plain;
     return s;
 }
 
@@ -124,8 +136,9 @@ inline std::string StageBanner(size_t index, size_t count, const Stage& s, float
     const int left = std::max(0, int(secondsLeft + .999f));
     char t[16];
     std::snprintf(t, sizeof t, "%d:%02d", left / 60, left % 60);
+    const char* more = s.kind == StageKind::Disarmed ? " (your weapon drops as each foe comes)" : s.kind == StageKind::TwoFoes ? ", two at once" : "";
     return "Stage " + std::to_string(index + 1) + " of " + std::to_string(count) + ": " + GroupName(s.group) + " vs " +
-           FoeArmourName(s.armour) + ", " + t + " left";
+           FoeArmourName(s.armour) + more + ", " + t + " left";
 }
 
 // The clone's weapon (Fetch.ini clone_weapon=): kit, what the recording holds (as before pre11); random, a weapon it has moves for,
@@ -177,6 +190,16 @@ inline uint8_t PickCloneGroup(uint8_t setting, uint8_t playerGroup, uint32_t had
     int n = 0;
     for (uint8_t g = kFirstDrillGroup; g <= kLastDrillGroup; ++g) if (had >> g & 1u) pool[n++] = g;
     return n ? pool[roll % uint32_t(n)] : 0;
+}
+
+// clone_weapon=kit, and the kit put nothing in the clone's hands: in Free Mode the game can hand the player a weapon as the
+// fight starts, which the kit (the passport) does not hold. The weapon type the recording has the most play with, when that is
+// more than its play with empty hands; 0: it stays as it is (its player fought bare-handed, or it has too little of any type).
+inline uint8_t KitFallbackGroup(const std::array<float, kWeaponGroups>& secs) {
+    uint8_t best = 0;
+    for (uint8_t g = kFirstDrillGroup; g <= kLastDrillGroup; ++g)
+        if (secs[g] >= kCloneGroupSeconds && (!best || secs[g] > secs[best])) best = g;
+    return best && secs[best] > secs[0] ? best : 0;
 }
 
 }  // namespace hsm::clone

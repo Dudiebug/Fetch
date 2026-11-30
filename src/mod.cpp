@@ -5,15 +5,20 @@
 #include "clone_player.h"
 #include "clone_style.h"
 #include "clone/hsm_clone_merge.h"
+#include "clone/hsm_clone_reload.h"
 #include "clone/hsm_clone_rules.h"
 #include "clone/hsm_fetch_menu.h"
+#include "clone/hsm_pilot.h"
+#include "hire.h"
 #include "log.h"
 #include "mod_link.h"
 #include "paths.h"
+#include "pilot.h"
 #include "steam_lobby.h"
-#include "training.h"
+#include "win_guard.h"
 #include "ui/clone_overlay.h"
 #include "ui/fetch_menu.h"
+#include "ui/life_card.h"
 #include "ue/engine.h"
 #include "ue/hook.h"
 #include <algorithm>
@@ -34,8 +39,16 @@ namespace {
 constexpr char kDefaultIni[] =
     "; Fetch: style clones (docs/CLONE.md). Clones only ever fight offline.\r\n"
     "[fetch]\r\n"
-    "; record=1 writes how you fight to Clones/<name>.hsmclone next to the game, about 25 MB an hour.\r\n"
+    "; record=1 writes how you fight to Clones/<name>.hsmclone next to the game, about 20 MB an hour.\r\n"
     "record=0\r\n"
+    "; compress=1 packs the recording as it is written, to about a third of its size (55 MB an hour as it was). A Fetch before\r\n"
+    "; 0.4.0 cannot play a packed recording: send the one in Clones/unpacked/, or make one with tools/hsmpack.py unblock.\r\n"
+    "; compress=0 writes it as before. The menu's Pack old recordings packs those made before 0.4.0 (the originals are kept).\r\n"
+    "compress=1\r\n"
+    "; pack=1: when the game starts, each recording in Clones/ not packed already (compress=0, or before 0.4.0) is also packed\r\n"
+    "; into a .hsmpack beside it, about a third of the size, to keep or send. The .hsmclone stays as it was. A Fetch with no\r\n"
+    "; .hsmclone of that name plays the .hsmpack; an older Fetch cannot (unpack it: tools/hsmpack.py unpack).\r\n"
+    "pack=0\r\n"
     "; record_clones=0 records nothing while a clone is in the fight. By default your fight against a clone is recorded too.\r\n"
     "record_clones=1\r\n"
     "; record_online=0 records nothing in a Steam lobby (a multiplayer fight). By default your own play there is recorded too.\r\n"
@@ -44,9 +57,17 @@ constexpr char kDefaultIni[] =
     "name=\r\n"
     "; clone=<name>: offline, the clone in Clones/<name>.hsmmodel or .hsmclone joins each fight level. 1: the first there. 0: none.\r\n"
     "clone=0\r\n"
+    "; reload=1: when the clone goes down, its recording is read again if it has grown (your own, recorded as you fight it), and\r\n"
+    "; the next clone plays what you just did too. 0: it plays the recording as it was when it came in.\r\n"
+    "reload=1\r\n"
     "; duel=0 keeps Free Mode's own fighters in the fight. By default it is one against one.\r\n"
     "duel=1\r\n"
-    "; brain=auto uses the trained model if there is one. model or replay ask for one of them.\r\n"
+    "; clone_target= picks whom the clone fights when other fighters are in (duel=0): player (you, as before), nearest (the nearest\r\n"
+    ";   fighter standing), threat (the most dangerous to it now: near, facing it, armed) or weakest (the least health left). It\r\n"
+    ";   turns to another only once that one has been clearly better for a second. Fetch.log says each time it turns.\r\n"
+    "clone_target=player\r\n"
+    "; brain=auto plays the recording (replay), Fetch's standard; a trained model only when there is no recording of that name.\r\n"
+    "; brain=model asks for the model. Trained models are being phased out: they still load and play, and nothing new is for them.\r\n"
     "brain=auto\r\n"
     "; menu_key=; opens the Fetch menu in game: a letter, a digit, F1 to F12 or ;. Not P, the game's pause key. 0: no menu.\r\n"
     "menu_key=;\r\n"
@@ -57,14 +78,92 @@ constexpr char kDefaultIni[] =
     "; clone_weapon=kit: the clone holds what its recording held. random: a weapon type it has moves for, new each time it comes in.\r\n"
     "; match: your weapon's type, when it has moves for it. Or one type: sword1h sword2h mace1h mace2h axe1h axe2h polearm.\r\n"
     "clone_weapon=kit\r\n"
-    "; drill=tour: a training session (the menu) takes every weapon type against every kind of foe. gaps: what your recording is short of.\r\n"
-    "drill=tour\r\n"
-    "; drill_minutes=20: a training session's length, 5 to 60.\r\n"
-    "drill_minutes=20\r\n"
+    "; clone_build=player: the clone has its player's body, the Weight (Free Mode's build) its recording was made with, up to 2.0:\r\n"
+    ";   its mass, how hard its hands hold its weapon, and the damage it takes are its player's. cut: cut to 0 to 1, as before 0.3.0.\r\n"
+    "clone_build=player\r\n"
+    "; hold_win=0 lets the game call a Free Mode fight won at once in a clone duel. By default Fetch holds\r\n"
+    "; that win back until you have beaten one of its foes: the game gives it as soon as nobody but you is standing, which is\r\n"
+    "; before the first foe comes in. Then the level counts as won quietly, without the win screen's music and slow motion.\r\n"
+    ";   hold_win=game: the game's own win screen then, as before 0.5.2.\r\n"
+    "hold_win=1\r\n"
+    "; smooth_mouse=0 plays the clone's mouse as before: in lumps, a recorded sample (about 16 ms) at a time. By default each frame\r\n"
+    "; gets its share, so at a high frame rate the clone's camera and weapon move every frame.\r\n"
+    "smooth_mouse=1\r\n"
     "; show_mind=1 shows the clone thinking while it fights: what it plays and why, the moments it weighed, what they cost.\r\n"
     "show_mind=0\r\n"
+    "; mind_style=new: the overlay top right, with the foe on a half disc in front of the clone (0.6.1). old: 0.5.x's, on the left.\r\n"
+    "mind_style=new\r\n"
     "; mind_key== shows or hides it in game (the = key): a letter, a digit, F1 to F12, ; or =. 0: no key.\r\n"
-    "mind_key==\r\n";
+    "mind_key==\r\n"
+    "; pilot_key=F8: Fetch fights for you: offline, a recording plays your own fighter against the clone, and a camera watches\r\n"
+    "; (V: first person or the orbit, C: on its foe or on you, F: free flight with W A S D, Space and Ctrl, the wheel zooms).\r\n"
+    "; The key again gives your fighter back. 0: no key.\r\n"
+    "pilot_key=F8\r\n"
+    "; pilot_clone= the recording that plays you, a name in Clones/. Empty: your own.\r\n"
+    "pilot_clone=\r\n"
+    "; pilot_view=orbit: the view as it starts. first: your fighter's own view.\r\n"
+    "pilot_view=orbit\r\n"
+    "; hire_fetch=1: offline, one of the Fencer's mercenaries for hire (Hire muscle) is named Fetch; hired, it fights at your\r\n"
+    "; side played by a recording. 0: the game's offers as they are.\r\n"
+    "hire_fetch=1\r\n"
+    "; hire_clone= the recording the hired Fetch plays, a name in Clones/. Empty: your own.\r\n"
+    "hire_clone=\r\n"
+    "; life_card=1: for a few seconds after a life of the clone (or of Fetch fighting for you, or the hired Fetch) ends, a card\r\n"
+    "; with its figures. 0: no card.\r\n"
+    "life_card=1\r\n"
+    "; menu_pause=1: offline, the game pauses while the Fetch menu is open. 0: it plays on.\r\n"
+    "menu_pause=1\r\n"
+    "; look_log=1 writes each look of the replay clone to Fetch.looks.csv next to Fetch.log: what it saw and what it picked.\r\n"
+    "look_log=0\r\n"
+    "; blind_ab=<a setting of the rework, such as split>: each life of the clone has that setting on or off, as often one as the\r\n"
+    "; other, and only Fetch.log says which (when the clone goes down). Say which lives felt more like the player, then look.\r\n"
+    "blind_ab=\r\n"
+    "; The rework of the replay clone (docs/CLONE.md, The rework). rework=1 (the default) turns on the parts recommended\r\n"
+    "; together: clone_lock clone_loose weapon_gate leave_out foe_cut hold_swing split. rework=0 turns them off.\r\n"
+    "; A part set by its own key wins either way, so rework=1 with split=0 is all of them but split.\r\n"
+    "rework=1\r\n"
+    "; clone_lock=1: with a guard up the clone's camera follows you by the game's own lock-on rule, as the player's did.\r\n"
+    "; clone_loose=1: with empty hands the clone takes into account where the nearest weapon lies.\r\n"
+    "; weapon_gate=1: it does not play a moment recorded with another weapon type than the one in its hand.\r\n"
+    "; leave_out=1: it does not play the player running off with no foe reached, or waiting at a distance.\r\n"
+    "; foe_cut=1: a move ends where the recording's foe became another fighter.\r\n"
+    "; hold_swing=1: a swing under way is harder to cut short.\r\n"
+    "; split=1: its feet and its weapon each pick their own moment of the recording.\r\n"
+    "; keep_weapon=1 (on unless set to 0, with or without rework): a grab key plays only as you pressed it whole, and with\r\n"
+    "; a weapon in hand only where you had one in hand as you pressed it: the clone throws, drops and sheathes as you did,\r\n"
+    "; never by a cut of the recording, and never turns your pick-up into a throw.\r\n"
+    "; event_looks=1 (on unless set to 0, with or without rework): it looks again at once when something happens.\r\n"
+    "; Not part of rework=1, to try one at a time:\r\n"
+    "; vote=0.5 (among the closest moments it takes the one most of them agree with; 0 to 4),\r\n"
+    "; sharpness=1 (kinds of move that paid off in that kind of moment are picked a little more; 0 to 1),\r\n"
+    "; clone_purpose=1 (it has a purpose: closing, fighting, fetching a weapon, getting up, holding off or finishing,\r\n"
+    "; taken from the moment that fits best and then kept to for a while, and it plays moments of that purpose),\r\n"
+    "; sequence=1 (a kind of move the player rarely made after the one just played is picked a little less; 0 to 1),\r\n"
+    "; phases=1 (a moment from another phase of the fight, fresh, even, ahead, behind or the foe down, is picked a little\r\n"
+    "; less, so it fights as you did when ahead and when behind; 0 to 1),\r\n"
+    "; habits=1 (a move you make far more often in one kind of moment than elsewhere, your signature, is picked a little\r\n"
+    "; more there; 0 to 1). Fetch.log lists the habits it found as the clone loads.\r\n"
+    "; feet_net=1: a small net learns, as the clone loads, which way your feet go next from where your foe is and how it moves;\r\n"
+    "; footwork it thinks you would not do then is picked a little less (0 to 1; with split=1 it is the feet that lean). It\r\n"
+    "; trains in a second or two on a long recording; Fetch.log says how long and how often it guesses your way right.\r\n"
+    "; arena_edge=1: the clone looks round itself twice a second for walls, fences and drops; footwork that steps towards one\r\n"
+    "; within 1.5 m is picked less, so it does not back into a wall (0 to 1; not part of rework=1). Fetch.log says what is near.\r\n"
+    "; clone_path=1: with you far off and out of its sight (round a wall or a fence), the clone asks the game's own navigation\r\n"
+    "; (the one its fighters walk by) for the way to you, and sees you as if you stood along that way, so it comes round by\r\n"
+    "; your own moves for closing in instead of walking into the wall. Not part of rework=1. Fetch.log says when it does.\r\n"
+    "; tip_aim=1: during a swing, the replay clone's camera turns a few degrees (8 at most) so its weapon's tip comes at your\r\n"
+    "; head as the player's came at their foe's, stood where you stand (0 to 1; not part of rework=1). clone_lock comes first.\r\n"
+    "; stay=0.5: how long the replay clone keeps to the move it is playing before it takes a better fit: lower keeps it on\r\n"
+    "; longer, so a swing is played out (0.25 to 1; not set: 0.75, as before). blind_ab=stay tries 0.5 against 0.75.\r\n"
+    "; clone_intent=1: it attacks as you did, in whole swings and on your clock: a swing is begun at its start and played to\r\n"
+    "; its end (1.2 s at most; cut short at once if it is hurt), and in reach, once it has waited as long as you usually\r\n"
+    "; did, a swing start is picked more and more, until it swings. With you down and near, its finishing blows are picked\r\n"
+    "; more, as far as you finished a downed foe in the recording (not at all if you never did); clone_finish=0 leaves that out.\r\n"
+    "; Fetch.log says what it found in the recording as it loads.\r\n"
+    "; On unless set to 0 (0.6.2), with or without rework. blind_ab=clone_intent tries it against the clone without it.\r\n"
+    "; notme_key=<a key, such as F7>: press it when the replay clone does something you would not. The move it is playing stops\r\n"
+    "; and is never played again. The list is kept in Clones/<name>.notme; delete that file to take it all back. 0: no key.\r\n"
+    "notme_key=0\r\n";
 
 std::string ReadIni(const std::wstring& ini, const wchar_t* key, const wchar_t* fallback) {
     wchar_t w[256];
@@ -95,11 +194,11 @@ void WriteIni(const wchar_t* key, const std::string& value) {
         HSM_LOG("fetch: could not write %ls to Fetch.ini", key);
 }
 
-// The clones the menu offers: Clones/*.hsmmodel and *.hsmclone, by name, once each, in name order.
+// The clones the menu offers: Clones/*.hsmmodel, *.hsmclone and *.hsmpack, by name, once each, in name order.
 std::vector<std::string> ListClones() {
     std::vector<std::string> out;
     const std::wstring dir = ModFilePath(L"Clones\\");
-    for (const wchar_t* pattern : {L"*.hsmmodel", L"*.hsmclone"}) {
+    for (const wchar_t* pattern : {L"*.hsmmodel", L"*.hsmclone", L"*.hsmpack"}) {
         WIN32_FIND_DATAW d;
         HANDLE h = FindFirstFileW((dir + pattern).c_str(), &d);
         if (h == INVALID_HANDLE_VALUE) continue;
@@ -147,7 +246,7 @@ public:
         for (int vk = 'A'; vk <= 'Z'; ++vk) Watch(vk);
         for (int vk = '0'; vk <= '9'; ++vk) Watch(vk);
         for (int vk = VK_NUMPAD0; vk <= VK_NUMPAD9; ++vk) Watch(vk);
-        for (int vk : {VK_BACK, VK_OEM_MINUS, VK_SUBTRACT, VK_SHIFT}) Watch(vk);
+        for (int vk : {VK_BACK, VK_OEM_MINUS, VK_SUBTRACT, VK_SHIFT, VK_TAB, VK_CONTROL}) Watch(vk);
     }
     void Poll() {
         DWORD pid = 0;
@@ -163,6 +262,7 @@ public:
     }
     void Watch(int vk) { if (vk > 0 && vk < 256 && std::find(watched_.begin(), watched_.end(), vk) == watched_.end()) watched_.push_back(vk); }
     bool Pressed(int vk) const { return vk > 0 && vk < 256 && ((now_[size_t(vk)] && !was_[size_t(vk)]) || tapped_[size_t(vk)]); }
+    bool Held(int vk) const { return vk > 0 && vk < 256 && now_[size_t(vk)]; }
     // While a name is typed: the keys that make one this tick. Backspace held goes on erasing.
     std::vector<clone::TypeKey> Typed() {
         std::vector<clone::TypeKey> out;
@@ -188,6 +288,7 @@ public:
         if (Pressed(VK_RIGHT) || Pressed('D')) return clone::MenuKey::Right;
         if (Pressed(VK_RETURN) || Pressed(VK_SPACE)) return clone::MenuKey::Enter;
         if (Pressed(VK_ESCAPE)) return clone::MenuKey::Close;
+        if (Pressed(VK_TAB)) return now_[VK_SHIFT] ? clone::MenuKey::PrevTab : clone::MenuKey::NextTab;
         return clone::MenuKey::None;
     }
 private:
@@ -204,21 +305,38 @@ Config LoadConfig() {
     }
     Config c;
     c.record = ReadIni(ini, L"record", L"0") != "0";
+    c.pack = ReadIni(ini, L"pack", L"0") != "0";
+    c.compress = ReadIni(ini, L"compress", L"1") != "0";
+    c.reload = ReadIni(ini, L"reload", L"1") != "0";
     c.name = ReadIni(ini, L"name", L"");
     c.clone = ReadIni(ini, L"clone", L"0");
     if (c.clone == "0") c.clone.clear();
     c.duel = ReadIni(ini, L"duel", L"1") != "0";
+    {
+        const std::string t = ReadIni(ini, L"clone_target", L"player");
+        if (!clone::ParseTargetRule(t, c.target)) HSM_LOG("fetch: clone_target=%s is not one Fetch knows (player, nearest, threat, weakest); it fights you", t.c_str());
+    }
     c.brain = clone::ParseBrain(ReadIni(ini, L"brain", L"auto"));
     c.strikes = ReadIni(ini, L"strikes", L"1") != "0";
     c.parries = ReadIni(ini, L"parries", L"1") != "0";
+    c.holdWin = clone::ParseHoldWin(ReadIni(ini, L"hold_win", L"1"));
     c.recordClones = ReadIni(ini, L"record_clones", L"1") != "0";
     c.recordOnline = ReadIni(ini, L"record_online", L"1") != "0";
     const std::string weapon = ReadIni(ini, L"clone_weapon", L"kit");
     c.cloneWeapon = clone::ParseCloneWeapon(weapon);
+    {
+        const std::string b = clone::Lower(ReadIni(ini, L"clone_build", L"player"));
+        c.cutBuild = b == "cut";
+        if (b != "cut" && b != "player") HSM_LOG("fetch: clone_build=%s is not one Fetch knows (player, cut); the clone has its player's build", b.c_str());
+    }
     if (c.cloneWeapon == 0xFF) { HSM_LOG("fetch: clone_weapon=%s is not one Fetch knows; the clone keeps its kit", weapon.c_str()); c.cloneWeapon = clone::kCloneKit; }
-    c.drill = clone::Lower(ReadIni(ini, L"drill", L"tour")).find("gap") != std::string::npos ? 1 : 0;
     c.showMind = ReadIni(ini, L"show_mind", L"0") == "1";
-    c.drillMinutes = std::clamp(std::atoi(ReadIni(ini, L"drill_minutes", L"20").c_str()), clone::kMinDrillMinutes, clone::kMaxDrillMinutes);
+    c.mindOld = clone::Lower(ReadIni(ini, L"mind_style", L"new")) == "old";
+    c.smoothMouse = ReadIni(ini, L"smooth_mouse", L"1") != "0";
+    c.rework = clone::ReadRework([&](const char* key) { return ReadIni(ini, std::wstring(key, key + std::strlen(key)).c_str(), L""); });
+    c.blindAb = clone::Lower(ReadIni(ini, L"blind_ab", L""));
+    if (c.blindAb == "0") c.blindAb.clear();
+    c.lookLog = ReadIni(ini, L"look_log", L"0") == "1";
     const std::string key = ReadIni(ini, L"menu_key", L";");
     c.menuKey = clone::ParseMenuKey(key);
     const std::string fallback = clone::MenuKeyName(clone::kMenuKeyDefault);
@@ -236,6 +354,27 @@ Config LoadConfig() {
         c.mindKey = clone::kMindKeyDefault;
     }
     if (c.mindKey && c.mindKey == c.menuKey) { HSM_LOG("fetch: mind_key is the menu's key; the overlay has no key (the menu's row still turns it on)"); c.mindKey = 0; }
+    const std::string notMe = ReadIni(ini, L"notme_key", L"0");
+    c.notMeKey = clone::ParseMenuKey(notMe);
+    if (c.notMeKey < 0 || clone::MenuKeyClash(c.notMeKey) || (c.notMeKey && (c.notMeKey == c.menuKey || c.notMeKey == c.mindKey))) {
+        HSM_LOG("fetch: notme_key=%s is not a key Fetch can use here (not one it knows, the game's pause key, or the menu's or the overlay's); no such key", notMe.c_str());
+        c.notMeKey = 0;
+    }
+    const std::string pilot = ReadIni(ini, L"pilot_key", L"F8");
+    c.pilotKey = clone::ParseMenuKey(pilot);
+    if (const char* why = clone::PilotKeyClash(c.pilotKey, c.menuKey, c.mindKey, c.notMeKey)) {
+        HSM_LOG("fetch: pilot_key=%s is %s; Fight for me has no key (the menu's row still starts it). Another key in Fetch.ini fixes it", pilot.c_str(), why);
+        c.pilotKey = 0;
+        c.pilotNoKey = pilot + " (" + why + ")";
+    }
+    c.pilotClone = ReadIni(ini, L"pilot_clone", L"");
+    if (c.pilotClone == "0") c.pilotClone.clear();
+    c.pilotView = clone::Lower(ReadIni(ini, L"pilot_view", L"orbit")) == "first" ? 1 : 0;
+    c.hireFetch = ReadIni(ini, L"hire_fetch", L"1") != "0";
+    c.hireClone = ReadIni(ini, L"hire_clone", L"");
+    if (c.hireClone == "0") c.hireClone.clear();
+    c.lifeCard = ReadIni(ini, L"life_card", L"1") != "0";
+    c.menuPause = ReadIni(ini, L"menu_pause", L"1") != "0";
     return c;
 }
 
@@ -253,8 +392,12 @@ std::string SteamName() {
 class Mod {
 public:
     explicit Mod(const Config& c) : cfg_(c) {
-        keys_.Watch(cfg_.menuKey); keys_.Watch(cfg_.mindKey);
+        keys_.Watch(cfg_.menuKey); keys_.Watch(cfg_.mindKey); keys_.Watch(cfg_.notMeKey); keys_.Watch(cfg_.pilotKey);
+        for (int vk : {'V', 'C', 'F'}) keys_.Watch(vk);
+        hire_.Hook(adapter_);
         style_.SetRecordClones(cfg_.recordClones);
+        style_.SetPack(cfg_.compress);
+        HSM_LOG("fetch: compress=%d: %s", cfg_.compress ? 1 : 0, cfg_.compress ? "recordings are packed as they are written" : "recordings are written as before 0.4.0");
         if (!cfg_.recordClones) HSM_LOG("fetch: record_clones=0: nothing is recorded while a clone is in the fight");
         if (!cfg_.recordOnline) HSM_LOG("fetch: record_online=0: nothing is recorded in a Steam lobby");
     }
@@ -264,6 +407,7 @@ public:
     bool CloneReady() const { return player_->ready(); }
 
     void Tick(UObject* gameMode, float dt) {
+        gameTickAt_ = GetTickCount64();
         LinkTick();
         const bool changed = gameMode != lastMode_;
         if (changed) { FlushReflectionCache(); cloneWatch_.ForgetLevel(); }   // the old level's classes are gone
@@ -273,8 +417,12 @@ public:
             level_ = ObjectName(OuterOf(OuterOf(gameMode)));   // GameMode -> PersistentLevel -> World
             fightLevel_ = clone::IsFighterLevel(level_, adapter_.FreeModeActive());
             game::FightWatch::LevelLoaded();   // the new level's fighter classes get the strike watch
+            winGuard_.LevelLoaded();
+            foeBeaten_ = false;
             HSM_LOG("fetch: level %s%s", level_.c_str(), fightLevel_ ? ", a fight level" : "");
             if (menu_.open()) CloseMenu();
+            pilot_.Stop(adapter_, "the level changed");
+            hire_.LevelChanged(adapter_);
             if (clone::IsMenuLevel(level_)) adapter_.MenuInputBack();   // the menus' cursor, if the Fetch menu ever held the keys
         }
         adapter_.SetDestroyAware(true);
@@ -283,30 +431,60 @@ public:
         const bool offline = lobby.Offline(), mayFight = fightLevel_ && offline;
         if (lobby.Up() && !offline != online_) { online_ = !offline; if (online_) Joined(); }
         SwapLoadedClone();
+        const bool holdClone = ReloadTick();
         MergeDone();
+        PackOldDone();
         if (!named_ && lobby.Up()) {   // the game may start straight into a lobby
             named_ = true;
             mine_ = SteamName();
             if (mine_.empty()) mine_ = "player";
             name_ = cfg_.name.empty() ? mine_ : cfg_.name;
         }
-        // A training session records throughout, into the player's own file, whatever record= says.
-        const bool training = training_.running();
-        if (cfg_.record || training) {
-            if (training && !cfg_.record && !style_.on()) style_.SetOn(true);
+        if (cfg_.record) {
             // Nothing until Steam says whose the play is (named_), and nothing in a lobby with record_online=0.
-            style_.Tick(adapter_, adapter_.PlayerWillie(0), player_->fighter(), fightLevel_, !offline, !named_ || (!offline && !cfg_.recordOnline), dt,
-                        name_);
+            // Nothing either while old recordings are packed: the one played into may be one of them.
+            style_.Tick(adapter_, adapter_.PlayerWillie(0), player_->fighter(), fightLevel_, !offline,
+                        !named_ || (!offline && !cfg_.recordOnline) || settings_.packing || pilot_.holds(), dt, name_);
         }
-        training_.Tick(adapter_, style_, mayFight && adapter_.FreeModeActive() && !player_->inFight());
-        if (training_.running() != training && !training_.running()) EndTraining();
-        player_->Tick(adapter_, mayFight && !training_.running(), dt, cloneWatch_);   // the clone stays out of a session
-        ui::BannerTick(menu_.open() ? std::string() : training_.Banner());
+        // The clone stays out while its recording is read again (reload=): the next one comes from that.
+        player_->Tick(adapter_, mayFight && !holdClone, dt, cloneWatch_);
+        if (const uint32_t n = player_->beaten(); n != beatenSeen_) {
+            if (n > beatenSeen_) {   // the player has beaten Fetch's foe: the win is theirs (fewer: another clone was chosen)
+                if (!foeBeaten_ && winGuard_.holding())
+                    HSM_LOG("fetch: Fetch's foe is beaten: the game's own win is let through from here in this level");
+                foeBeaten_ = true;
+            }
+            beatenSeen_ = n;
+        }
+        WinInputs win;
+        win.setting = cfg_.holdWin;
+        win.offline = offline;
+        win.freeModeFight = fightLevel_ && adapter_.FreeModeActive();
+        win.cloneReady = player_->ready();
+        win.cloneDuel = clone::CloneDuelFor(cfg_.duel, !cfg_.clone.empty(), win.cloneReady, loading_);
+        win.beaten = foeBeaten_;
+        winGuard_.Tick(win, offline ? player_->fighter() : nullptr, offline ? adapter_.PlayerWillie(0) : nullptr);
         if (!player_->watching()) cloneWatch_.Pause();
         MenuTick(offline);
+        PilotTick(offline, dt);
+        hire_.Tick(adapter_, cfg_, name_, offline, fightLevel_, dt);
+        settings_.hireStatus = hire_.Status();
         MindTick(offline);
+        LifeCardTick();
         if (const interop::FetchState f = LinkState(); !(f == told_)) { told_ = f; Link().Write(f); }   // HSMMod leaves its keys at once
         adapter_.TickDeferredDestroys();
+    }
+    // While Fetch has the game paused (menu_pause=), the GameMode's tick stops: the menu runs from the widgets' own ticks
+    // instead (they go on), at most once a frame, and only while the GameMode's has not run for a moment.
+    void PausedTick() {
+        if (!menuPaused_) return;
+        const ULONGLONG now = GetTickCount64();
+        if (now - gameTickAt_ < 100 || now - pausedTickAt_ < 15) return;
+        pausedTickAt_ = now;
+        LinkTick();
+        lobby.Tick(now);
+        MenuTick(lobby.Offline());
+        if (const interop::FetchState f = LinkState(); !(f == told_)) { told_ = f; Link().Write(f); }
     }
 private:
     // What HSMMod is told. The menu counts as open for a moment after it shuts: the Enter that chose Close, or Esc, is still
@@ -341,7 +519,7 @@ private:
 
     // A Steam lobby joined: a menu or overlay key that is also one of HSMMod's says so.
     void Joined() {
-        for (const auto& [name, vk] : {std::pair<const char*, int>{"menu_key", cfg_.menuKey}, {"mind_key", cfg_.mindKey}})
+        for (const auto& [name, vk] : {std::pair<const char*, int>{"menu_key", cfg_.menuKey}, {"mind_key", cfg_.mindKey}, {"notme_key", cfg_.notMeKey}, {"pilot_key", cfg_.pilotKey}})
             if (const char* why = clone::HsmModKeyClash(vk))
                 HSM_LOG("fetch: %s=%s is also %s; in a lobby one press may do both. Another key in Fetch.ini avoids that", name,
                         clone::MenuKeyName(vk).c_str(), why);
@@ -365,35 +543,115 @@ private:
         settings_.brain = uint8_t(cfg_.brain);
         settings_.duel = cfg_.duel;
         settings_.cloneWeapon = cfg_.cloneWeapon;
-        settings_.drill = cfg_.drill;
-        settings_.drillMinutes = cfg_.drillMinutes;
         settings_.showMind = cfg_.showMind;
-        settings_.training = training_.running();
         settings_.recordTo = cfg_.name;
         settings_.mine = mine_;
         settings_.online = !offline;
-        clones_ = ListClones();
-        recordings_ = ListRecordings();
+        settings_.pilot = pilot_.on();
+        settings_.pilotClone = cfg_.pilotClone;
+        settings_.pilotView = cfg_.pilotView;
+        settings_.hireFetch = cfg_.hireFetch;
+        settings_.hireClone = cfg_.hireClone;
+        settings_.hireStatus = hire_.Status();
+        settings_.lifeCard = cfg_.lifeCard;
+        settings_.menuPause = cfg_.menuPause;
+        pilotWanted_ = false;
+        lists_.clones = ListClones();
+        lists_.recordings = ListRecordings();
+        if (!settings_.packing) settings_.oldRecordings = int(game::OldRecordings().size());
         settings_.targetThere = FileThere(game::RecordingBase(name_) + L".hsmclone");
         menuNote_.clear();
         menu_.Open();
-        adapter_.CaptureInput(true);   // the menu's keys do not reach the fighter
-        HSM_LOG("fetch: menu open (%zu clones in Clones/)%s", clones_.size(), offline ? "" : " in a Steam lobby: the clone rows are offline only");
+        adapter_.MenuCursor(true);   // the menu's keys do not reach the fighter, and the mouse clicks it
+        if (offline && cfg_.menuPause && !adapter_.GamePaused()) {
+            GameClock().Pause(GetTickCount64());
+            adapter_.SetGamePaused(true);
+            menuPaused_ = true;
+        }
+        HSM_LOG("fetch: menu open (%zu clones in Clones/)%s%s", lists_.clones.size(), offline ? "" : " in a Steam lobby: the clone rows are offline only",
+                menuPaused_ ? "; the game is paused while it is open" : "");
     }
 
     // giveBack false: the game's own screen (the death screen) has taken the input mode, and keeps it.
     void CloseMenu(bool giveBack = true) {
         menu_.Close();
         menuTailUntil_ = GetTickCount64() + kMenuTailMs;
-        if (giveBack) adapter_.CaptureInput(false);
+        if (giveBack) adapter_.MenuCursor(false);
         ui::MenuTick(false, {});
-        HSM_LOG("fetch: menu closed");
+        const bool wasPaused = menuPaused_;
+        if (menuPaused_) {
+            menuPaused_ = false;
+            adapter_.SetGamePaused(false);
+            GameClock().Resume(GetTickCount64());
+        }
+        HSM_LOG("fetch: menu closed%s", wasPaused ? "; the game plays on" : "");
+        if (pilotWanted_) { pilotWanted_ = false; StartPilot(lobby.Offline(), "the menu"); }
+    }
+
+    // Fetch fights for you (pilot_key=, the menu's Fight for me). by: what asked, for the log.
+    void StartPilot(bool offline, const char* by) {
+        clone::PilotAsk ask;
+        ask.offline = offline;
+        ask.fightLevel = fightLevel_;
+        ask.menuOpen = menu_.open();
+        UObject* me = adapter_.PlayerWillie(0);
+        ask.youAlive = me && !adapter_.IsDead(me);
+        ask.recording = RecordingThere(cfg_.pilotClone.empty() ? name_ : cfg_.pilotClone);
+        clone::PilotWhy why = clone::PilotWhy::Ok;
+        if (!pilot_.Start(adapter_, cfg_, name_, ask, why)) {
+            if (why != clone::PilotWhy::Ok) HSM_LOG("pilot: cannot start (%s): %s", by, clone::PilotWhyText(why));
+        } else {
+            pilot_.SetMind(cfg_.showMind);
+        }
+        settings_.pilot = pilot_.on();
+    }
+
+    void PilotTick(bool offline, float dt) {
+        PilotKeys k;
+        if (pilot_.on() && !menu_.open()) {
+            k.v = keys_.Pressed('V');
+            k.c = keys_.Pressed('C');
+            k.f = keys_.Pressed('F');
+            auto axis = [&](int plus, int minus) { return double(keys_.Held(plus)) - double(keys_.Held(minus)); };
+            k.fly.fwd = axis('W', 'S');
+            k.fly.right = axis('D', 'A');
+            k.fly.up = axis(VK_SPACE, VK_CONTROL);
+            k.fast = keys_.Held(VK_SHIFT);
+        }
+        pilot_.Tick(adapter_, adapter_.PlayerWillie(0), player_->fighter(), offline, fightLevel_, k, dt);
+        settings_.pilot = pilot_.on() || pilotWanted_;
+    }
+
+    // The life card: for a few seconds after a life of any of Fetch's brains ends (life_card=).
+    struct LifeSeen { const void* who = nullptr; uint32_t seq = 0; };
+    void LifeSeenCheck(LifeSeen& seen, const void* who, const LifeResult* r, const char* title) {
+        if (!r) { seen = {}; return; }
+        if (seen.who != who) { seen.who = who; seen.seq = r->seq; return; }   // another brain: its old lives are not news
+        if (r->seq == seen.seq) return;
+        seen.seq = r->seq;
+        if (!cfg_.lifeCard || r->seconds <= 0.f) return;
+        char b[160];
+        card_.title = std::string(title) + ", LIFE " + std::to_string(r->life);
+        card_.who = r->who;
+        std::snprintf(b, sizeof b, "%.0f s   dealt %.0f   taken %.0f", double(r->seconds), double(r->dealt), double(r->taken));
+        card_.figures = b;
+        std::snprintf(b, sizeof b, "armed %.0f%%   in reach %.0f%%   moves %u", double(r->armed) * 100.0, double(r->reach) * 100.0, r->moves);
+        card_.shares = b;
+        card_.how = r->how;
+        cardUntil_ = GetTickCount64() + kCardMs;
+    }
+    void LifeCardTick() {
+        LifeSeenCheck(cloneSeen_, player_.get(), player_->ready() ? &player_->lastLife() : nullptr, "THE CLONE");
+        LifeSeenCheck(pilotSeen_, &pilot_, pilot_.lastLife(), "FETCH FOR YOU");
+        LifeSeenCheck(hireSeen_, &hire_, hire_.lastLife(), "HIRED FETCH");
+        ui::LifeCardTick(cfg_.lifeCard && !menu_.open() && GetTickCount64() < cardUntil_, card_);
     }
 
     // by: what turned it, to say in the log (null: the menu, which says so itself).
     void SetShowMind(bool on, const char* by) {
         cfg_.showMind = settings_.showMind = on;
         player_->SetMind(on);
+        pilot_.SetMind(on);
         WriteIni(L"show_mind", on ? "1" : "0");
         mindAt_ = 0;
         if (by) HSM_LOG("fetch: the clone-thinking overlay is %s (%s, %s)", on ? "ON" : "OFF", by, clone::MenuKeyName(cfg_.mindKey).c_str());
@@ -401,22 +659,33 @@ private:
 
     // The overlay that shows the clone thinking: offline, while a clone fights, never over the menu. Five times a second.
     void MindTick(bool offline) {
-        if (!cfg_.showMind || !offline || menu_.open() || !player_->inFight()) { ui::MindTick(false, mindView_); return; }
+        const ClonePlayer* brain = pilot_.brain() ? pilot_.brain() : player_.get();
+        if (!cfg_.showMind || !offline || menu_.open() || !brain->inFight()) { ui::MindTick(false, mindView_); return; }
         const ULONGLONG now = GetTickCount64();
         if (now < mindAt_) return;
         mindAt_ = now + kMindEveryMs;
-        ui::MindTick(player_->Mind(mindView_), mindView_);
+        const bool there = brain->Mind(mindView_);
+        mindView_.oldStyle = cfg_.mindOld;
+        mindView_.hideKey = cfg_.mindKey ? clone::MenuKeyName(cfg_.mindKey) : std::string();
+        ui::MindTick(there, mindView_);
     }
 
     void MenuTick(bool offline) {
-        if (!cfg_.menuKey && !cfg_.mindKey) return;
+        if (!cfg_.menuKey && !cfg_.mindKey && !cfg_.notMeKey && !cfg_.pilotKey) return;
         keys_.Poll();
+        // Fetch fights for you, or gives your fighter back: not with the menu open (its row does it there).
+        if (cfg_.pilotKey && !menu_.open() && !menu_.typing() && keys_.Pressed(cfg_.pilotKey)) {
+            if (pilot_.on()) pilot_.Stop(adapter_, "its key");
+            else StartPilot(offline, "its key");
+        }
+        // "That is not me", offline, with no menu open.
+        if (cfg_.notMeKey && offline && !menu_.open() && !menu_.typing() && keys_.Pressed(cfg_.notMeKey)) player_->NotMe();
         // The overlay's key, offline, but not while a name is typed.
         if (cfg_.mindKey && offline && !menu_.typing() && keys_.Pressed(cfg_.mindKey)) SetShowMind(!cfg_.showMind, "its key");
         if (!cfg_.menuKey) return;
-        if (menu_.typing()) { for (const clone::TypeKey& k : keys_.Typed()) Apply(menu_.Type(k, settings_, recordings_)); }   // the menu key is a letter too
+        if (menu_.typing()) { for (const clone::TypeKey& k : keys_.Typed()) Apply(menu_.Type(k, settings_, lists_)); }   // the menu key is a letter too
         else if (keys_.Pressed(cfg_.menuKey)) { if (menu_.open()) CloseMenu(); else OpenMenu(offline); }
-        else if (menu_.open()) Apply(menu_.Key(keys_.Nav(), settings_, clones_, recordings_));
+        else if (menu_.open()) Apply(menu_.Key(keys_.Nav(), settings_, lists_));
         if (!menu_.open()) return;
         settings_.online = !offline;   // a lobby joined or left with the menu open
         if (interop::FetchMenuMustClose(offline, Link().live(), Link().hsm())) {
@@ -424,9 +693,26 @@ private:
             CloseMenu();
             return;
         }
-        if (UObject* me = adapter_.PlayerWillie(0); !me || adapter_.IsDead(me)) { CloseMenu(false); return; }
-        if (!ui::MenuCanShow()) { CloseMenu(); return; }   // the HUD went (a level change, a death screen): the keys go back
-        ui::MenuTick(true, View());
+        if (UObject* me = adapter_.PlayerWillie(0); !me || adapter_.IsDead(me)) { HSM_LOG("fetch: menu closes: your fighter is down"); CloseMenu(false); return; }
+        if (!ui::MenuCanShow()) { HSM_LOG("fetch: menu closes: the HUD went"); CloseMenu(); return; }   // a level change, a death screen: the keys go back
+        if (adapter_.PauseMenuOpen()) { HSM_LOG("fetch: menu closes: the game's pause menu is open"); CloseMenu(); return; }
+        if (menuPaused_ && !offline) {   // a lobby joined with the menu open: other players must not freeze
+            menuPaused_ = false;
+            adapter_.SetGamePaused(false);
+            GameClock().Resume(GetTickCount64());
+            HSM_LOG("fetch: menu: a Steam lobby; the game plays on");
+        }
+        const ui::MenuClick click = ui::MenuTick(true, View());
+        using K = ui::MenuClick::Kind;
+        switch (click.kind) {
+            case K::None: break;
+            case K::Tab: Apply(menu_.ClickTab(clone::MenuTab(click.index))); break;
+            case K::Row: Apply(menu_.ClickRow(click.index, settings_, lists_)); break;
+            case K::Item: Apply(menu_.ClickItem(click.index, settings_, lists_)); break;
+            case K::MergeItem: Apply(menu_.ClickMergeItem(click.index, settings_, lists_)); break;
+            case K::Close: Apply(menu_.ClickClose()); break;
+            case K::Away: menu_.ClickAway(); break;
+        }
     }
 
     void Apply(clone::MenuChange c) {
@@ -438,6 +724,7 @@ private:
                 WriteIni(L"record", cfg_.record ? "1" : "0");
                 break;
             case clone::MenuChange::Clone:
+                reloading_ = false;   // the menu's choice goes in at once, as ever
                 cfg_.clone = settings_.clone;
                 WriteIni(L"clone", cfg_.clone.empty() ? "0" : cfg_.clone);
                 StartLoad();
@@ -445,6 +732,7 @@ private:
             case clone::MenuChange::Brain:
                 cfg_.brain = clone::BrainSetting(settings_.brain % 3);
                 WriteIni(L"brain", clone::kBrainNames[settings_.brain % 3]);
+                reloading_ = false;
                 if (!cfg_.clone.empty()) StartLoad();
                 break;
             case clone::MenuChange::Duel:
@@ -458,24 +746,41 @@ private:
                 player_->SetCloneWeapon(cfg_.cloneWeapon);
                 WriteIni(L"clone_weapon", clone::CloneWeaponToken(cfg_.cloneWeapon));
                 break;
-            case clone::MenuChange::Drill:
-                cfg_.drill = settings_.drill;
-                WriteIni(L"drill", cfg_.drill ? "gaps" : "tour");
-                break;
-            case clone::MenuChange::DrillMinutes:
-                cfg_.drillMinutes = settings_.drillMinutes;
-                WriteIni(L"drill_minutes", std::to_string(cfg_.drillMinutes));
-                break;
-            case clone::MenuChange::Training:
-                if (training_.running()) { training_.Stop(adapter_, style_, "stopped"); EndTraining(); }
-                else StartTraining();
-                settings_.training = training_.running();
-                break;
             case clone::MenuChange::Closed: CloseMenu(); break;
             case clone::MenuChange::RecordTo: SetTarget(settings_.recordTo); break;
             case clone::MenuChange::Rename: RenameRecording(name_, settings_.renameTo); break;
             case clone::MenuChange::MergeMake: StartMerge(); break;
             case clone::MenuChange::ShowMind: SetShowMind(settings_.showMind, nullptr); break;
+            case clone::MenuChange::PackOld: StartPackOld(); break;
+            case clone::MenuChange::Pilot:
+                if (!settings_.pilot) { pilotWanted_ = false; pilot_.Stop(adapter_, "the menu"); }
+                else if (!pilot_.on()) { pilotWanted_ = true; menu_.Say("Fight for me starts when the menu closes"); }
+                settings_.pilot = pilot_.on() || pilotWanted_;
+                break;
+            case clone::MenuChange::PilotClone:
+                cfg_.pilotClone = settings_.pilotClone;
+                WriteIni(L"pilot_clone", cfg_.pilotClone);
+                break;
+            case clone::MenuChange::PilotView:
+                cfg_.pilotView = uint8_t(settings_.pilotView % 2);
+                WriteIni(L"pilot_view", clone::kPilotViews[cfg_.pilotView]);
+                break;
+            case clone::MenuChange::HireFetch:
+                cfg_.hireFetch = settings_.hireFetch;
+                WriteIni(L"hire_fetch", cfg_.hireFetch ? "1" : "0");
+                break;
+            case clone::MenuChange::HireClone:
+                cfg_.hireClone = settings_.hireClone;
+                WriteIni(L"hire_clone", cfg_.hireClone);
+                break;
+            case clone::MenuChange::LifeCard:
+                cfg_.lifeCard = settings_.lifeCard;
+                WriteIni(L"life_card", cfg_.lifeCard ? "1" : "0");
+                break;
+            case clone::MenuChange::MenuPause:
+                cfg_.menuPause = settings_.menuPause;
+                WriteIni(L"menu_pause", cfg_.menuPause ? "1" : "0");
+                break;
         }
         if (c != clone::MenuChange::None && c != clone::MenuChange::Closed) HSM_LOG("fetch: menu: %s is now %s", clone::MenuLabel(menu_.row()), clone::MenuValue(menu_.row(), settings_).c_str());
     }
@@ -495,6 +800,7 @@ private:
     // being kept into it. Record to and clone= follow it.
     void RenameRecording(const std::string& from, const std::string& to) {
         if (style_.live()) { menuNote_ = "Rename: not in the middle of a recorded fight"; return; }
+        if (settings_.packing) { menuNote_ = "Rename: not while old recordings are packed"; return; }
         const std::wstring a = game::RecordingBase(from), b = game::RecordingBase(to);
         const bool sameFile = clone::SameName(clone::FileStem(from), clone::FileStem(to));   // only its case changes
         style_.Retarget();   // what is kept goes in first
@@ -504,7 +810,7 @@ private:
             HSM_LOG("fetch: rename %s to %s: the file could not move (error %lu)", from.c_str(), to.c_str(), e);
             return;
         }
-        for (const wchar_t* ext : {L".hsmmodel", L".hsmmodel.bak"}) {
+        for (const wchar_t* ext : {L".hsmmodel", L".hsmmodel.bak", L".hsmpack"}) {   // a pack: packed again from the renamed file (pack=1)
             if (!FileThere(a + ext)) continue;
             if ((!sameFile && FileThere(b + ext)) || !MoveFileW((a + ext).c_str(), (b + ext).c_str()))
                 HSM_LOG("fetch: rename %s to %s: Clones/%s%ls stays (there is one of the new name, or it could not move)", from.c_str(), to.c_str(), clone::FileStem(from).c_str(), ext);
@@ -515,10 +821,11 @@ private:
         if (!cfg_.clone.empty() && clone::SameName(clone::FileStem(cfg_.clone), clone::FileStem(from))) {
             cfg_.clone = settings_.clone = to;
             WriteIni(L"clone", to);
+            reloading_ = false;
             StartLoad();
         }
-        clones_ = ListClones();
-        recordings_ = ListRecordings();
+        lists_.clones = ListClones();
+        lists_.recordings = ListRecordings();
         menuNote_ = "Renamed " + from + " to " + to;
     }
 
@@ -527,6 +834,7 @@ private:
     // and a half-made one is never a clone.
     void StartMerge() {
         if (settings_.merging) return;
+        if (settings_.packing) { menuNote_ = "Merge: not while old recordings are packed"; return; }
         const std::vector<std::string> from = settings_.mergeFrom;
         const std::string name = settings_.mergeName;
         const std::wstring out = game::RecordingBase(name) + L".hsmclone";
@@ -539,7 +847,8 @@ private:
         mergeDone_.store(false, std::memory_order_relaxed);
         mergeName_ = name;
         HSM_LOG("fetch: merging %zu recordings into Clones/%s.hsmclone", from.size(), clone::FileStem(name).c_str());
-        merger_ = std::thread([this, from, name, out] {
+        const bool compress = cfg_.compress;
+        merger_ = std::thread([this, from, name, out, compress] {
             clone::MergeResult r;
             std::vector<FILE*> files;
             std::vector<clone::MergeSource> in;
@@ -559,10 +868,15 @@ private:
             if (in.size() == from.size()) {
                 const std::wstring part = out + L".part";
                 if (FILE* w = _wfopen(part.c_str(), L"wb")) {
-                    r = clone::MergeFiles(in, name, [w](const uint8_t* d, size_t n) { return std::fwrite(d, 1, n, w) == n; },
+                    // compress=1: packed as the recorder writes (Packed blocks); compress=0: as before.
+                    const auto file = [w](const uint8_t* d, size_t n) { return std::fwrite(d, 1, n, w) == n; };
+                    clone::PackStream packed(file);
+                    const bool pack = compress;
+                    r = clone::MergeFiles(in, name, [&](const uint8_t* d, size_t n) { return pack ? packed.Put(d, n) : file(d, n); },
                                           [this](bool writing, uint32_t i, uint32_t n) {
                                               mergeAt_.store(uint32_t(writing) << 31 | (i + 1) << 16 | n, std::memory_order_relaxed);
                                           });
+                    if (r.ok && pack && !packed.Finish()) { r.ok = false; r.why = "the new file could not be written"; }
                     const bool closed = std::fclose(w) == 0;
                     if (r.ok && !closed) { r.ok = false; r.why = "the new file could not be written"; }
                     if (r.ok && !MoveFileW(part.c_str(), out.c_str())) { r.ok = false; r.why = "there is a recording of that name already"; }
@@ -589,28 +903,53 @@ private:
             HSM_LOG("fetch: made Clones/%s.hsmclone: %s of play, %llu rows, %.1f MB, from %s%s%s", stem.c_str(), clone::Clock(r.seconds).c_str(),
                     static_cast<unsigned long long>(r.rows), double(r.bytes) / (1024.0 * 1024.0), names.c_str(), r.why.empty() ? "" : ". ", r.why.c_str());
             mergeNote_ = "Made " + stem + ": " + clone::Clock(r.seconds) + " of play from " + std::to_string(r.used) +
-                         (r.used < r.asked ? " of " + std::to_string(r.asked) : std::string()) + " recordings. Train it with train.bat";
+                         (r.used < r.asked ? " of " + std::to_string(r.asked) : std::string()) + " recordings. Set it as the clone to fight";
         } else {
             HSM_LOG("fetch: merge into Clones/%s.hsmclone: not made: %s", stem.c_str(), r.why.c_str());
             mergeNote_ = "Merge: " + r.why;
         }
-        clones_ = ListClones();
-        recordings_ = ListRecordings();
+        lists_.clones = ListClones();
+        lists_.recordings = ListRecordings();
     }
 
-    // Only in a Free Mode fight, offline, with no clone in it (the menu says why not on its status line).
-    void StartTraining() {
-        if (!lobby.Offline()) { trainingNote_ = "Training: offline only"; return; }
-        if (!fightLevel_ || !adapter_.FreeModeActive()) { trainingNote_ = "Training: only in a Free Mode fight"; return; }
-        if (player_->inFight()) player_->Despawn(adapter_);   // the clone goes for the session
-        trainingNote_.clear();
-        trainedRecording_ = cfg_.record;
-        training_.Start(name_, clone::DrillMode(cfg_.drill & 1), cfg_.drillMinutes);
-        CloseMenu();
+    // Pack old recordings (the menu): the recordings in Clones/ not packed, packed where they are on a thread of their own, the
+    // originals moved to Clones/unpacked/ (game::PackOldRecordings). Not in the middle of a recorded fight; what is kept so far goes
+    // in first, and the recorder keeps nothing until it is done.
+    void StartPackOld() {
+        if (settings_.packing || settings_.merging) return;
+        if (style_.live()) { menuNote_ = "Pack: not in the middle of a recorded fight"; return; }
+        style_.Save();
+        const std::vector<std::string> names = game::OldRecordings();
+        settings_.oldRecordings = int(names.size());
+        if (names.empty()) { menuNote_ = "Pack: every recording in Clones is packed already"; return; }
+        settings_.packing = true;
+        settings_.packingAt = "1 of " + std::to_string(names.size());
+        packDone_.store(false, std::memory_order_relaxed);
+        packAt_.store(uint32_t(names.size()), std::memory_order_relaxed);
+        HSM_LOG("fetch: packing %zu old recordings", names.size());
+        packer_ = std::thread([this, names] {
+            packed_ = game::PackOldRecordings(names, &packAt_);
+            packDone_.store(true, std::memory_order_release);
+        });
     }
-    // A session that turned recording on for itself turns it off again: record= is the player's.
-    void EndTraining() {
-        if (!trainedRecording_ && !cfg_.record && style_.on()) style_.SetOn(false);
+
+    void PackOldDone() {
+        if (!settings_.packing) return;
+        if (!packDone_.load(std::memory_order_acquire)) {
+            const uint32_t at = packAt_.load(std::memory_order_relaxed);
+            settings_.packingAt = std::to_string(std::max(1u, at >> 16)) + " of " + std::to_string(at & 0xFFFF);
+            return;
+        }
+        packer_.join();
+        settings_.packing = false;
+        const game::PackOldResult& r = packed_;
+        char b[160];
+        std::snprintf(b, sizeof b, "Packed %d recordings: %.0f MB now %.0f MB%s", r.packed, r.before, r.after,
+                      r.skipped ? " (some were left as they were: Fetch.log says why)" : "; the originals are in Clones/unpacked");
+        menuNote_ = b;
+        settings_.oldRecordings = int(game::OldRecordings().size());
+        lists_.clones = ListClones();
+        lists_.recordings = ListRecordings();
     }
 
     // A clone or brain chosen in the menu is read on a thread of its own (a recording can be big) and goes in on a tick. A
@@ -630,44 +969,77 @@ private:
 
     void SwapLoadedClone() {
         if (!loading_ || !loadDone_.load(std::memory_order_acquire)) return;
+        if (reloading_ && player_->inFight() && !loadAgain_) return;   // read again: in when this one's body has gone
         loader_.join();
         loading_ = false;
         if (loadAgain_) { loadAgain_ = false; loaded_.reset(); StartLoad(); return; }
+        if (reloading_) {
+            reloading_ = false;
+            if (!loaded_->ready()) {   // refused (cut short, damaged): the one there plays on
+                HSM_LOG("clone: reload: the recording could not be read again; the clone plays it as it was");
+                loaded_.reset();
+                return;
+            }
+            loaded_->Continue(*player_);
+            HSM_LOG("clone: reload: read again (%.1f MB on disk, was %.1f MB); the next clone plays it", double(loaded_->fileBytes()) / 1e6,
+                    double(player_->fileBytes()) / 1e6);
+        }
         player_->Despawn(adapter_);
         player_ = std::move(loaded_);
         HSM_LOG("fetch: clone now %s", player_->Describe().c_str());
+    }
+
+    // reload=: once each time the clone goes down or leaves the fight, what the recorder holds is written, and the clone's
+    // recording is read again when it has changed (hsm_clone_reload.h). True while that read keeps the next clone back.
+    bool ReloadTick() {
+        if (!cfg_.reload || !player_->ready() || player_->fileBytes() < 0) return false;
+        if (reloadGate_.Edge(player_->between()) && !loading_ && !settings_.packing && !settings_.merging) {
+            if (style_.on()) style_.Save();   // the fight that just ended goes in first
+            const long long now = game::FileBytes(player_->file());
+            if (clone::WorthReload(player_->fileBytes(), now)) {
+                HSM_LOG("clone: reload: its recording is %.1f MB now, %.1f MB when it was read; reading it again while the next one waits",
+                        double(now) / 1e6, double(player_->fileBytes()) / 1e6);
+                reloading_ = true;
+                StartLoad();
+            }
+        }
+        return reloading_ && loading_ && !player_->inFight();
     }
 
     ui::MenuView View() const {
         ui::MenuView v;
         v.key = clone::MenuKeyName(cfg_.menuKey);
         v.typing = menu_.typing();
-        v.merge = menu_.onMerge();
-        v.lines = menu_.Lines(settings_, recordings_, v.title);
-        char b[160];
+        v.paused = menuPaused_;
+        v.page = menu_.Page(settings_, lists_, cfg_.pilotKey ? clone::MenuKeyName(cfg_.pilotKey) : std::string(), cfg_.pilotNoKey);
+        if (v.page.note.empty()) {
+            std::string merging;
+            if (settings_.merging) {
+                char m[96];
+                const uint32_t at = mergeAt_.load(std::memory_order_relaxed);
+                std::snprintf(m, sizeof m, "Merging: %s %u of %u...", at >> 31 ? "writing" : "reading", at >> 16 & 0x7FFF, at & 0xFFFF);
+                merging = m;
+            }
+            v.page.note = !menuNote_.empty() ? menuNote_ : !merging.empty() ? merging : mergeNote_;
+        }
+        char b[192];
         if (!cfg_.record) v.status[0] = "Recording: off";
+        else if (pilot_.holds()) v.status[0] = "Recording: held while Fetch fights for you";
         else if (!style_.on()) v.status[0] = "Recording: stopped (Fetch.log says why)";
         else {
-            std::snprintf(b, sizeof b, "Recording%s into %s: %s of play kept, %.1f MB", style_.live() ? " now" : " (waiting for a fight)",
+            std::snprintf(b, sizeof b, "Recording%s into %s: %s kept, %.1f MB", style_.live() ? " now" : " (waiting for a fight)",
                           clone::FileStem(name_).c_str(), clone::Clock(style_.seconds()).c_str(), double(style_.bytes()) / (1024.0 * 1024.0));
             v.status[0] = b;
         }
-        const clone::Tally& t = style_.tally();
-        std::snprintf(b, sizeof b, "Hits: %u landed, %u taken   Clashes: %u   Parries: %u made, %u taken", t.landed, t.taken, t.clashes, t.parries, t.parried);
-        v.status[1] = b;
-        std::snprintf(b, sizeof b, "Damage: %.0f dealt, %.0f taken   Kills: %u   Deaths: %u", double(t.dealt), double(t.suffered), t.kills, t.deaths);
-        v.status[2] = b;
-        std::snprintf(b, sizeof b, "Strikes: %u through a gap, %u on bare skin, %u beat the armour, %u held by it", t.gaps, t.bare, t.beat, t.held);
-        v.status[3] = b;
-        v.status[4] = "Clone: " + (loading_ ? std::string("loading...") : player_->Describe());
-        std::string merging;
-        if (settings_.merging) {
-            const uint32_t at = mergeAt_.load(std::memory_order_relaxed);
-            std::snprintf(b, sizeof b, "Merging: %s %u of %u...", at >> 31 ? "writing" : "reading", at >> 16 & 0x7FFF, at & 0xFFFF);
-            merging = b;
+        v.status[1] = "Clone: " + (loading_ ? std::string("loading...") : player_->Describe());
+        if (pilot_.on()) v.status[1] += "   Fight for me: " + pilot_.Describe();
+        const LifeResult& l = player_->lastLife();
+        if (l.seq == 0) v.status[2] = "Last life: none yet";
+        else {
+            std::snprintf(b, sizeof b, "Last life %u: %.0f s, dealt %.0f, taken %.0f, armed %.0f%%, %u moves", l.life, double(l.seconds), double(l.dealt),
+                          double(l.taken), double(l.armed) * 100.0, l.moves);
+            v.status[2] = b;
         }
-        v.status[5] = !menu_.note().empty() ? menu_.note() : !menuNote_.empty() ? menuNote_ : !merging.empty() ? merging : !mergeNote_.empty() ? mergeNote_
-                    : trainingNote_.empty() ? training_.Status() : trainingNote_;
         return v;
     }
 
@@ -681,13 +1053,24 @@ private:
     std::thread loader_;
     std::atomic<bool> loadDone_{false};
     bool loading_ = false, loadAgain_ = false;
+    bool reloading_ = false;              // the load running is reload='s: it goes in between lives, and goes on from the one there
+    clone::ReloadGate reloadGate_;
     clone::Menu menu_;
     clone::MenuSettings settings_;
     static constexpr ULONGLONG kMindEveryMs = 200;
     ULONGLONG mindAt_ = 0;          // MindTick: when the overlay is drawn next
     ui::MindView mindView_;
-    std::vector<std::string> clones_, recordings_;
+    clone::MenuLists lists_;
     Keys keys_;
+    Pilot pilot_;
+    Hire hire_;
+    bool pilotWanted_ = false;          // the menu's Fight for me: it starts as the menu closes
+    bool menuPaused_ = false;           // Fetch paused the game as the menu opened (menu_pause=)
+    ULONGLONG gameTickAt_ = 0, pausedTickAt_ = 0;
+    static constexpr ULONGLONG kCardMs = 8000;
+    ui::LifeCardView card_;
+    ULONGLONG cardUntil_ = 0;
+    LifeSeen cloneSeen_, pilotSeen_, hireSeen_;
     UObject* lastMode_ = nullptr;
     std::string level_, name_, mine_;   // name_: the recording play goes into; mine_: the player's own (Steam) name
     bool named_ = false;
@@ -700,14 +1083,18 @@ private:
     std::string menuNote_;              // what the last Rename came to
     // The Merge page's merge, on a thread of its own (StartMerge), until MergeDone takes its result.
     std::thread merger_;
+    std::thread packer_;                // Pack old recordings (StartPackOld), until PackOldDone takes its result
+    std::atomic<bool> packDone_{false};
+    std::atomic<uint32_t> packAt_{0};   // the one it is on << 16 | of how many
+    game::PackOldResult packed_;
     std::atomic<bool> mergeDone_{false};
     std::atomic<uint32_t> mergeAt_{0};  // writing << 31 | the source it is on << 16 | of how many
     clone::MergeResult merged_;
     std::string mergeName_, mergeNote_; // mergeNote_: what the last merge came to
     bool fightLevel_ = false;
-    TrainingSession training_;
-    bool trainedRecording_ = false;
-    std::string trainingNote_;
+    WinGuard winGuard_;
+    bool foeBeaten_ = false;      // this level: the player has beaten a clone (clone::HoldsStockWin)
+    uint32_t beatenSeen_ = 0;
 };
 
 Mod* g_mod = nullptr;   // never deleted: the process exit outlives the game's objects
@@ -722,11 +1109,12 @@ DWORD WINAPI Main(void*) {
     LogInit();
     HSM_LOG("Fetch loaded");
     const Config cfg = LoadConfig();
+    if (cfg.pack) game::StartPacking();
     game::FightWatch::SetStrikes(cfg.strikes);
     if (!cfg.strikes) HSM_LOG("fetch: strikes=0: no Strike events");
     game::FightWatch::SetParries(cfg.parries);
     if (!cfg.parries) HSM_LOG("fetch: parries=0: no Parried events");
-    const bool menu = cfg.menuKey != 0;
+    const bool menu = cfg.menuKey != 0 || cfg.pilotKey != 0 || cfg.hireFetch;
     if (!cfg.record && cfg.clone.empty() && !menu) { HSM_LOG("fetch: record=0, clone=0 and menu_key=0: nothing to do, nothing hooked"); return 0; }
     Mod* mod = new Mod(cfg);
     if (!cfg.clone.empty()) mod->LoadClone();
@@ -746,6 +1134,11 @@ DWORD WINAPI Main(void*) {
         if (FProperty* p = FindProperty(fn, "DeltaSeconds")) std::memcpy(&dt, static_cast<uint8_t*>(params) + PropertyOffset(p), sizeof dt);
         if (!(dt > 0.f && dt < 1.f)) dt = 1.f / 60.f;
         g_mod->Tick(obj, dt);
+        return false;
+    });
+    // The menu while Fetch has the game paused (menu_pause=): widgets tick on through a pause, the GameMode does not.
+    if (cfg.menuPause) HookFunctionsMatching([](const std::string& n) { return n == "Tick"; }, [](UObject*, UFunction*, void*) {
+        if (g_mod) g_mod->PausedTick();
         return false;
     });
     Sleep(kHookDelayMs);

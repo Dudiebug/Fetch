@@ -1,6 +1,7 @@
 #include "clone_style.h"
 #include "gameplay/adapter.h"
 #include "hsm_owner.h"
+#include "clone/hsm_clone_pack.h"
 #include "clone/hsm_clone_rules.h"
 #include "log.h"
 #include "mod_link.h"
@@ -10,8 +11,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <io.h>
+#include <mutex>
+#include <thread>
 #include <windows.h>
 
 namespace hsm::game {
@@ -19,7 +24,7 @@ using namespace hsm::ue;
 
 namespace {
 constexpr double kFindFoeMs = 500;
-constexpr double kFindLooseMs = 500, kReadTypesMs = 500;
+constexpr double kFindLooseMs = 500, kReadTypesMs = 500, kSeenMs = 250;
 constexpr uint32_t kFlushSamples = 900;   // about 15 s: what a crash can lose
 constexpr wchar_t kDir[] = L"Clones\\";
 
@@ -28,23 +33,29 @@ std::wstring Wide(const std::string& ascii) { return std::wstring(ascii.begin(),
 std::wstring BaseInClones(const std::string& stem) { return ModFilePath((kDir + Wide(stem)).c_str()); }
 std::wstring InClones(const std::string& stem) { return BaseInClones(stem) + L".hsmclone"; }
 
-// Where the last whole block ends: a block cut by a crash must not sit in front of what is written next.
-long long GoodEnd(FILE* f, long long size);
+// Where the last whole block ends: a block cut by a crash must not sit in front of what is written next. raw: the recording's
+// size unpacked, to there.
+long long GoodEnd(FILE* f, long long size, long long* raw = nullptr);
 
 std::vector<uint8_t> NameBlock(const std::string& name) {
     return clone::EncodeBlock(clone::Block::Name, reinterpret_cast<const uint8_t*>(name.data()), std::min(name.size(), clone::kMaxName * 4));
 }
 
-long long GoodEnd(FILE* f, long long size) {
-    long long p = (long long)(clone::FileHeader().size());
+long long GoodEnd(FILE* f, long long size, long long* raw) {
+    long long p = (long long)(clone::FileHeader().size()), r = p;
     while (size - p >= 9) {
-        uint8_t head[5];
+        uint8_t head[5 + clone::kRunHeader];
         if (_fseeki64(f, p, SEEK_SET) || std::fread(head, 1, 5, f) != 5) break;
         uint32_t len;
         std::memcpy(&len, head + 1, 4);
         if (size - p - 9 < (long long)(len)) break;
+        uint32_t run = 0;
+        if (head[0] == uint8_t(clone::Block::Packed) && len >= clone::kRunHeader && std::fread(head + 5, 1, clone::kRunHeader, f) == clone::kRunHeader)
+            std::memcpy(&run, head + 5 + 8, 4);
+        r += run ? (long long)(run) : (long long)(len) + 9;
         p += (long long)(len) + 9;
     }
+    if (raw) *raw = r;
     return p;
 }
 }  // namespace
@@ -67,10 +78,202 @@ bool AppendNameBlock(const std::wstring& path, const std::string& name) {
     return std::fclose(f) == 0 && ok;
 }
 
+// Clones/ names: ASCII by construction (FileStem); anything else is shown as '?'.
+std::string Narrow(const std::wstring& w) { std::string s; for (wchar_t c : w) s += c < 128 ? char(c) : '?'; return s; }
+
+bool ReadPackFile(const std::wstring& path, std::vector<uint8_t>& out) {
+    std::vector<uint8_t> packed;
+    if (!ReadCloneFile(path, packed, clone::kMaxFile)) return false;
+    std::string why;
+    const std::string file = Narrow(path.substr(path.find_last_of(L'\\') + 1));
+    if (!clone::Unpack(packed.data(), packed.size(), out, &why)) { HSM_LOG("clone: Clones/%s was refused: %s", file.c_str(), why.c_str()); return false; }
+    if (!clone::ExpandInPlace(out, &why)) { HSM_LOG("clone: Clones/%s was refused: %s", file.c_str(), why.c_str()); return false; }
+    HSM_LOG("clone: no .hsmclone; Clones/%s unpacked (%.1f MB from %.1f MB)", file.c_str(), double(out.size()) / 1e6, double(packed.size()) / 1e6);
+    return true;
+}
+
+bool ReadRecordingFile(const std::wstring& path, std::vector<uint8_t>& out) {
+    if (!ReadCloneFile(path, out, clone::kMaxFile)) return false;
+    std::string why;
+    const size_t was = out.size();
+    const bool packed = clone::HasPackedBlocks(out.data(), out.size());
+    const std::string file = Narrow(path.substr(path.find_last_of(L'\\') + 1));
+    if (!clone::ExpandInPlace(out, &why)) {
+        HSM_LOG("clone: Clones/%s could not be unpacked: %s", file.c_str(), why.c_str());
+        out.clear();
+        return false;
+    }
+    if (packed) HSM_LOG("clone: Clones/%s: %.1f MB, %.1f MB unpacked", file.c_str(), double(was) / 1e6, double(out.size()) / 1e6);
+    return true;
+}
+
+void StartPacking() {
+    std::thread([] {
+        const std::wstring dir = ModFilePath(kDir);
+        WIN32_FIND_DATAW d;
+        HANDLE h = FindFirstFileW((dir + L"*.hsmclone").c_str(), &d);
+        if (h == INVALID_HANDLE_VALUE) { HSM_LOG("fetch: pack=1: no recordings in Clones/ to pack"); return; }
+        std::vector<std::wstring> names;
+        do {
+            const std::wstring f = d.cFileName;
+            if (!(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && f.size() > 9 && _wcsicmp(f.c_str() + f.size() - 9, L".hsmclone") == 0)
+                names.push_back(f.substr(0, f.size() - 9));   // not .hsmclone.old
+        } while (FindNextFileW(h, &d));
+        FindClose(h);
+        int packed = 0, current = 0;
+        for (const std::wstring& n : names) {
+            const std::wstring src = dir + n + L".hsmclone", dst = dir + n + L".hsmpack", part = dst + L".part";
+            const std::string name = Narrow(n);
+            WIN32_FILE_ATTRIBUTE_DATA a{}, b{};
+            if (!GetFileAttributesExW(src.c_str(), GetFileExInfoStandard, &a)) continue;
+            const bool havePack = GetFileAttributesExW(dst.c_str(), GetFileExInfoStandard, &b) != 0;
+            if (havePack && CompareFileTime(&b.ftLastWriteTime, &a.ftLastWriteTime) >= 0) { ++current; continue; }
+            std::vector<uint8_t> raw, back;
+            if (!ReadCloneFile(src, raw, clone::kMaxFile)) { HSM_LOG("fetch: pack: Clones/%s.hsmclone could not be read; not packed", name.c_str()); continue; }
+            if (clone::HasPackedBlocks(raw.data(), raw.size())) { ++current; continue; }   // compress=1 packs it already: a pack would be no smaller
+            if (havePack) {   // only over a pack of this recording as it was: anything else may be the only copy
+                std::vector<uint8_t> old;
+                if (!ReadCloneFile(dst, old, clone::kMaxFile) || !clone::PackMayReplace(old.data(), old.size(), raw.data(), raw.size())) {
+                    HSM_LOG("fetch: pack: Clones/%s.hsmpack holds more than %s.hsmclone, or other play; it is kept, and nothing is packed "
+                            "(move one of them out, or unpack the pack with tools/hsmpack.py)", name.c_str(), name.c_str());
+                    continue;
+                }
+            }
+            const std::vector<uint8_t> p = clone::Pack(raw.data(), raw.size());
+            const size_t rawSize = raw.size();
+            raw = {};   // the pack's CRC is the file's: unpacking it whole is the check
+            if (!clone::Unpack(p.data(), p.size(), back) || back.size() != rawSize) { HSM_LOG("fetch: pack: Clones/%s.hsmclone did not pack true; not written", name.c_str()); continue; }
+            FILE* w = _wfopen(part.c_str(), L"wb");
+            const bool wrote = w && std::fwrite(p.data(), 1, p.size(), w) == p.size();
+            back = {};
+            const bool closed = w && std::fclose(w) == 0;
+            if (!wrote || !closed || !MoveFileExW(part.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                DeleteFileW(part.c_str());
+                HSM_LOG("fetch: pack: Clones/%s.hsmpack could not be written", name.c_str());
+                continue;
+            }
+            ++packed;
+            HSM_LOG("fetch: pack: Clones/%s.hsmclone (%.1f MB) packed into %s.hsmpack (%.1f MB); the .hsmclone stays as it was", name.c_str(),
+                    double(rawSize) / 1e6, name.c_str(), double(p.size()) / 1e6);
+        }
+        HSM_LOG("fetch: pack=1: %d recordings packed, %d already packed", packed, current);
+    }).detach();
+}
+
+namespace {
+constexpr long long kOldWorthPacking = 256 * 1024;        // play not yet packed: under this a recording is left as it is
+constexpr long long kMaxPackInGame = 256LL * 1024 * 1024;   // bigger: tools/hsmpack.py blocks, not the game's memory
+
+// How much of a recording is not packed (its whole blocks of other kinds), its header and block heads read only.
+long long UnpackedPart(const std::wstring& path, long long* size) {
+    FILE* f = _wfopen(path.c_str(), L"rb");
+    if (!f) return -1;
+    uint8_t got[64] = {};
+    const std::vector<uint8_t> header = clone::FileHeader();
+    long long n = -1;
+    if (clone::IsFileHeader(got, std::fread(got, 1, header.size(), f)) && !_fseeki64(f, 0, SEEK_END)) {
+        const long long end = _ftelli64(f);
+        *size = end;
+        n = 0;
+        for (long long p = (long long)(header.size()); end - p >= 9;) {
+            uint8_t head[5];
+            if (_fseeki64(f, p, SEEK_SET) || std::fread(head, 1, 5, f) != 5) break;
+            uint32_t len;
+            std::memcpy(&len, head + 1, 4);
+            if (end - p - 9 < (long long)(len)) break;
+            if (head[0] != uint8_t(clone::Block::Packed)) n += (long long)(len) + 9;
+            p += (long long)(len) + 9;
+        }
+    }
+    std::fclose(f);
+    return n;
+}
+
+// Clones/unpacked/<name>.hsmclone, or "<name> (2).hsmclone" and on when that is taken.
+std::wstring BackupPath(const std::wstring& stem) {
+    const std::wstring dir = ModFilePath(L"Clones\\unpacked\\");
+    CreateDirectoryW(dir.c_str(), nullptr);
+    for (int i = 1; i < 1000; ++i) {
+        const std::wstring p = dir + stem + (i == 1 ? std::wstring() : L" (" + std::to_wstring(i) + L")") + L".hsmclone";
+        if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) return p;
+    }
+    return {};
+}
+}  // namespace
+
+std::vector<std::string> OldRecordings() {
+    std::vector<std::string> out;
+    const std::wstring dir = ModFilePath(kDir);
+    WIN32_FIND_DATAW d;
+    HANDLE h = FindFirstFileW((dir + L"*.hsmclone").c_str(), &d);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do {
+        const std::wstring f = d.cFileName;
+        if ((d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || f.size() < 10 || _wcsicmp(f.c_str() + f.size() - 9, L".hsmclone") != 0) continue;
+        long long size = 0;
+        if (UnpackedPart(dir + f, &size) >= kOldWorthPacking) out.push_back(Narrow(f.substr(0, f.size() - 9)));
+    } while (FindNextFileW(h, &d));
+    FindClose(h);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+PackOldResult PackOldRecordings(const std::vector<std::string>& names, std::atomic<uint32_t>* at) {
+    PackOldResult r;
+    const std::wstring dir = ModFilePath(kDir);
+    for (size_t i = 0; i < names.size(); ++i) {
+        if (at) at->store(uint32_t(i + 1) << 16 | uint32_t(names.size()), std::memory_order_relaxed);
+        const std::string& name = names[i];
+        const std::wstring stem = Wide(name), src = dir + stem + L".hsmclone", part = src + L".part";
+        long long size = 0;
+        const long long loose = UnpackedPart(src, &size);
+        if (loose < kOldWorthPacking) continue;   // gone, or packed meanwhile
+        auto skip = [&](const char* why) { ++r.skipped; HSM_LOG("fetch: pack old: Clones/%s.hsmclone is left as it is: %s", name.c_str(), why); };
+        if (size > kMaxPackInGame) { skip("too big to pack in the game (tools/hsmpack.py blocks packs it)"); continue; }
+        std::vector<uint8_t> raw;
+        if (!ReadCloneFile(src, raw, size_t(kMaxPackInGame))) { skip("it could not be read"); continue; }
+        size_t end = 0;
+        std::vector<uint8_t> packed = clone::PackRecording(raw.data(), raw.size(), &end);
+        // The check: the packed file reads back as exactly the recording did, block for block, to where a Fetch stops reading it.
+        std::vector<uint8_t> mine, theirs;
+        bool same = !packed.empty() && clone::ExpandRecording(packed.data(), packed.size(), mine);
+        if (same && clone::HasPackedBlocks(raw.data(), end)) same = clone::ExpandRecording(raw.data(), end, theirs) && mine == theirs;
+        else same = same && mine.size() == end && std::equal(mine.begin(), mine.end(), raw.begin());
+        mine = {}; theirs = {};
+        if (!same) { skip("it did not pack true"); continue; }
+        if (end < raw.size()) HSM_LOG("fetch: pack old: Clones/%s.hsmclone: %zu bytes at its end did not read as a block and are left out (the original keeps them)", name.c_str(), raw.size() - end);
+        raw = {};
+        FILE* w = _wfopen(part.c_str(), L"wb");
+        const bool wrote = w && std::fwrite(packed.data(), 1, packed.size(), w) == packed.size();
+        const bool closed = w && std::fclose(w) == 0;
+        if (!wrote || !closed) { DeleteFileW(part.c_str()); skip("the packed file could not be written"); continue; }
+        const std::wstring backup = BackupPath(stem);
+        if (backup.empty() || !MoveFileW(src.c_str(), backup.c_str())) {   // open in another program, say
+            DeleteFileW(part.c_str());
+            skip("it could not move to Clones/unpacked/ (is it open?)");
+            continue;
+        }
+        if (!MoveFileW(part.c_str(), src.c_str())) {
+            const bool back = MoveFileW(backup.c_str(), src.c_str()) != 0;
+            DeleteFileW(part.c_str());
+            if (!back) HSM_LOG("fetch: pack old: Clones/%s.hsmclone could not be put back: it is in Clones/unpacked/", name.c_str());
+            skip("the packed file could not take its name");
+            continue;
+        }
+        ++r.packed;
+        r.before += double(size) / 1e6;
+        r.after += double(packed.size()) / 1e6;
+        HSM_LOG("fetch: pack old: Clones/%s.hsmclone %.1f MB -> %.1f MB; the original is Clones/unpacked/%s", name.c_str(), double(size) / 1e6,
+                double(packed.size()) / 1e6, Narrow(backup.substr(backup.find_last_of(L'\\') + 1)).c_str());
+    }
+    HSM_LOG("fetch: pack old: %d packed (%.1f MB -> %.1f MB), %d left as they were", r.packed, r.before, r.after, r.skipped);
+    return r;
+}
+
 std::wstring CloneFileBase(const std::string& value) {
     if (value != "1") return BaseInClones(clone::FileStem(value));
     const std::wstring dir = ModFilePath(kDir);
-    for (const wchar_t* pattern : {L"*.hsmmodel", L"*.hsmclone"}) {
+    for (const wchar_t* pattern : {L"*.hsmmodel", L"*.hsmclone", L"*.hsmpack"}) {
         WIN32_FIND_DATAW d;
         HANDLE h = FindFirstFileW((dir + pattern).c_str(), &d);
         if (h == INVALID_HANDLE_VALUE) continue;
@@ -79,6 +282,12 @@ std::wstring CloneFileBase(const std::string& value) {
         return dir + file.substr(0, file.find_last_of(L'.'));
     }
     return {};
+}
+
+long long FileBytes(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a) || (a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return -1;
+    return static_cast<long long>((uint64_t(a.nFileSizeHigh) << 32) | a.nFileSizeLow);
 }
 
 bool ReadCloneFile(const std::wstring& path, std::vector<uint8_t>& out, size_t maxSize) {
@@ -94,6 +303,75 @@ bool ReadCloneFile(const std::wstring& path, std::vector<uint8_t>& out, size_t m
     }
     std::fclose(f);
     return ok;
+}
+
+// Packs and appends what the recorder keeps, on a thread of its own and in the order it was given, so the game thread never waits
+// on the disk or on deflate (a few ms a flush on a fast PC, more on a slow one). A write that fails drops every one after it until
+// the recorder opens the file again (Clear, once GoodEnd has cut it back): a block must never go on the end of one cut short.
+class RecordWriter {
+public:
+    RecordWriter() : thread_([this] { Run(); }) {}
+    ~RecordWriter() {
+        { std::lock_guard<std::mutex> l(m_); stop_ = true; }
+        cv_.notify_all();
+        thread_.join();
+    }
+    void Post(const std::wstring& path, std::vector<uint8_t> bytes, bool pack) {
+        { std::lock_guard<std::mutex> l(m_); q_.push_back({path, std::move(bytes), pack}); }
+        cv_.notify_all();
+    }
+    // Until every write given is in its file.
+    void Drain() {
+        std::unique_lock<std::mutex> l(m_);
+        done_.wait(l, [this] { return q_.empty() && !busy_; });
+    }
+    // Whether a write failed: nothing is written after it until Clear.
+    bool Failed() { std::lock_guard<std::mutex> l(m_); return failed_; }
+    void Clear() { std::lock_guard<std::mutex> l(m_); failed_ = false; }
+private:
+    struct Job { std::wstring path; std::vector<uint8_t> bytes; bool pack; };
+    void Run() {
+        for (;;) {
+            Job j;
+            {
+                std::unique_lock<std::mutex> l(m_);
+                cv_.wait(l, [this] { return stop_ || !q_.empty(); });
+                if (q_.empty()) return;
+                j = std::move(q_.front());
+                q_.pop_front();
+                busy_ = true;
+                if (failed_) { busy_ = false; done_.notify_all(); continue; }
+            }
+            if (j.pack && clone::pack_detail::WholeRun(j.bytes.data(), j.bytes.size())) j.bytes = clone::PackRun(j.bytes.data(), j.bytes.size());
+            FILE* f = _wfopen(j.path.c_str(), L"ab");
+            const bool ok = f && std::fwrite(j.bytes.data(), 1, j.bytes.size(), f) == j.bytes.size();
+            const bool closed = f && std::fclose(f) == 0;
+            {
+                std::lock_guard<std::mutex> l(m_);
+                busy_ = false;
+                if (!ok || !closed) failed_ = true;
+            }
+            done_.notify_all();
+        }
+    }
+    std::mutex m_;
+    std::condition_variable cv_, done_;
+    std::deque<Job> q_;
+    bool busy_ = false, failed_ = false, stop_ = false;
+    std::thread thread_;   // last: it starts once the rest is made
+};
+
+StyleRecorder::StyleRecorder() : writer_(std::make_unique<RecordWriter>()) {}
+StyleRecorder::~StyleRecorder() { WaitWritten(); }
+
+void StyleRecorder::WaitWritten() {
+    writer_->Drain();
+    if (on_ && writer_->Failed()) { HSM_LOG("clone: writing to Clones/ failed; recording stops"); path_.clear(); on_ = false; }
+}
+
+void StyleRecorder::Save() {
+    Flush();
+    WaitWritten();
 }
 
 void StyleRecorder::CountNew() {
@@ -118,6 +396,7 @@ void StyleRecorder::SetOn(bool on) {
 
 void StyleRecorder::Retarget() {
     Flush();
+    WaitWritten();   // a rename may move the file next
     collector_.Break();
     opened_ = false; path_.clear(); size_ = 0; kitSeen_ = false;
     kit_.clear();   // the new file gets the kit too
@@ -170,6 +449,8 @@ void StyleRecorder::FindFoe(Adapter& adapter, UObject* me, bool online) {
 bool StyleRecorder::Open(const std::string& name) {
     if (opened_) return !path_.empty();
     opened_ = true;
+    writer_->Drain();   // what went before is in, and a write that failed is cut back below
+    writer_->Clear();
     CreateDirectoryW(ModFilePath(kDir).c_str(), nullptr);
     const std::wstring path = InClones(clone::FileStem(name));
     const std::vector<uint8_t> header = clone::FileHeader();
@@ -180,9 +461,10 @@ bool StyleRecorder::Open(const std::string& name) {
         const long long size = _ftelli64(f);
         const bool ours = clone::IsFileHeader(got, n);
         if (ours) {
-            const long long end = GoodEnd(f, size);
+            long long raw = 0;
+            const long long end = GoodEnd(f, size, &raw);
             if (end != size) { HSM_LOG("clone: a cut block at the end of the file is dropped"); _chsize_s(_fileno(f), end); }
-            size_ = end;
+            size_ = raw;
         }
         std::fclose(f);
         if (ours) { path_ = path; return true; }
@@ -199,24 +481,22 @@ bool StyleRecorder::Open(const std::string& name) {
     return !path_.empty();
 }
 
-void StyleRecorder::Append(const std::vector<uint8_t>& bytes) {
+void StyleRecorder::Append(std::vector<uint8_t> bytes, bool pack) {
     if (path_.empty() || bytes.empty()) return;
-    FILE* f = _wfopen(path_.c_str(), L"ab");
-    const bool ok = f && std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
-    if (f) std::fclose(f);
     size_ += (long long)(bytes.size());
-    if (!ok) { HSM_LOG("clone: writing to Clones/ failed; recording stops"); path_.clear(); on_ = false; }
-    else if (size_t(size_) >= clone::kMaxWrite) { HSM_LOG("clone: the file is full; recording stops"); path_.clear(); on_ = false; }
+    writer_->Post(path_, std::move(bytes), pack);
+    if (size_t(size_) >= clone::kMaxWrite) { HSM_LOG("clone: the file is full; recording stops"); path_.clear(); on_ = false; }
 }
 
 void StyleRecorder::Flush() {
     CountNew();
-    if (opened_) Append(collector_.Take());
+    if (opened_) Append(collector_.Take(), pack_);   // compress=1: one Packed block
     else collector_.Take();
     counted_ = 0;
 }
 
 void StyleRecorder::Tick(Adapter& adapter, UObject* me, UObject* clone, bool fightLevel, bool online, bool paused, float dt, const std::string& name) {
+    if (on_ && writer_->Failed()) { HSM_LOG("clone: writing to Clones/ failed; recording stops"); path_.clear(); on_ = false; }
     if (!on_) return;
     live_ = false;
     if (!fightLevel || !me) {
@@ -271,8 +551,44 @@ void StyleRecorder::Tick(Adapter& adapter, UObject* me, UObject* clone, bool fig
                 }
                 watch_.ReadArmour(adapter, me, foe_);   // every couple of seconds; an Armour event when it changes
                 if (now >= nextTypesMs_) { nextTypesMs_ = now + kReadTypesMs; adapter.ReadForgedTypes(me, forged_); adapter.ReadForgedTypes(foe_, foeForged_); }
-                if (mv.state & kVitalsStateGiveUp) collector_.Break();   // the fight is over for me: no style in this
-                else collector_.Row({&mine, &mv, watch_.cover(clone::kMe), forged_}, {&theirs, &tv, watch_.cover(clone::kFoe), foeForged_}, looseThere_ ? &loose_ : nullptr, uint64_t(uint32_t(foeIndex_)));
+                if (now >= nextSeenMs_) {   // what a row cannot hold: the camera lock, the weapons' types, who else is in the fight
+                    nextSeenMs_ = now + kSeenMs;
+                    seen_ = {};
+                    seen_.known = true;
+                    bool lock = false;
+                    if (UObject* gi = adapter.GameInstance()) GetBool(gi, "Camera Lock On", lock);
+                    const double* strength = Field<double>(me, "Lock on Strength");
+                    seen_.lockSet = lock; seen_.lockStrength = strength ? float(*strength) : 0.f;
+                    seen_.myWeapon = adapter.HeldWeaponType(me); seen_.foeWeapon = adapter.HeldWeaponType(foe_);
+                    struct Near { double d; clone::OtherSeen at; };
+                    Near near2[clone::kSeenOthers];
+                    int have = 0, all = 0;
+                    const sync::V3 at = mine.bones[0].pos;
+                    for (UObject* w : adapter.AllWillies()) {
+                        if (w == me || w == foe_ || adapter.IsDead(w)) continue;
+                        ++all;
+                        const FVector q = adapter.ActorLocation(w);
+                        bool down = false;
+                        GetBool(w, "Fallen", down);
+                        Near n{(q.x - at.x) * (q.x - at.x) + (q.y - at.y) * (q.y - at.y), clone::PlaceOther(at, p.yaw, {q.x, q.y, q.z}, down)};
+                        for (int k = 0; k < clone::kSeenOthers; ++k) {   // kept nearest first
+                            if (k >= have) { near2[k] = n; ++have; break; }
+                            if (n.d < near2[k].d) std::swap(n, near2[k]);
+                        }
+                    }
+                    seen_.fighters = uint8_t(std::min(all, 255));
+                    for (int k = 0; k < have; ++k) seen_.other[k] = near2[k].at;
+                    if (!seenLogged_) {
+                        seenLogged_ = true;
+                        HSM_LOG("clone: recording the camera lock too (now %s, Lock On Strength %.2f), and the %d other fighters in the fight", lock ? "set" : "not set",
+                                double(seen_.lockStrength), all);
+                    }
+                }
+                if (mv.state & kVitalsStateGiveUp) { collector_.GaveUp(); collector_.Break(); }   // the fight is over for me: no style in this
+                else {
+                    collector_.Row({&mine, &mv, watch_.cover(clone::kMe), forged_}, {&theirs, &tv, watch_.cover(clone::kFoe), foeForged_}, looseThere_ ? &loose_ : nullptr, uint64_t(uint32_t(foeIndex_)));
+                    collector_.Seen(seen_);
+                }
             }
         }
     }

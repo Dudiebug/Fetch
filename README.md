@@ -25,27 +25,37 @@ does nothing until you turn something on.
 
 1. Start an offline fight (Free Mode, or any fight level).
 2. Press `;` (the key right of L on a US keyboard). The Fetch menu opens.
-3. On **Record my fighting**, press D so it says ON. Press `;` to close the menu.
+3. On the **RECORD** tab, turn **Record my fighting** on. Press `;` to close the menu.
 4. Fight. Only play near a living foe is kept, so walking around menus or an empty arena adds nothing.
 
-Your fighting goes into `Clones/<your Steam name>.hsmclone`, about 22 MB an hour, and every later session adds to the same file. The
-more you fight, and the more weapons and foes you fight with, the better the clone. A **training session** (in the same menu) walks
-you through every weapon type against every kind of foe for you; see [docs/CLONE.md](docs/CLONE.md#training-sessions).
+Your fighting goes into `Clones/<your Steam name>.hsmclone`, about 20 MB an hour, and every later session adds to the same file. The
+more you fight, and the more weapons and foes you fight with, the better the clone.
+
+**Coming from 0.1.0-pre16 or older?** We recommend re-creating your clones with this version: recordings now keep much more of the
+fight. Keep a copy of your old `Clones` folder: a recording made by this version does not play in pre16.
 
 Recording pauses while you fight a clone, and in a Steam lobby.
 
 ## 3. Fight a clone
 
 1. Make sure the `.hsmclone` you want is in the `Clones` folder: your own, or one someone sent you.
-2. In an offline fight, open the menu with `;`, go to **Clone to fight**, and press D until it shows that name.
+2. In an offline fight, open the menu with `;`, and on the **FIGHT** tab set **Clone to fight** to that name.
 3. Close the menu. About 3 s later the clone appears 5 m ahead of you, facing you, and Free Mode's own fighters leave. When you
    beat it, another comes.
 
 The clone plays back real moments of the recorded player's input, picked to fit what is happening in your fight. It wears the kit the
 player last recorded in.
 
-If there is also a `.hsmmodel` of the same name, the clone uses that instead. To stay with the recording, set **Clone brain** to
-`replay` in the menu.
+## Let your Fetch fight for you
+
+Offline, in a fight with a clone, press F8 (or **Fight for me** on the menu's **FETCH VS FETCH** tab). A recording takes over your
+own fighter against the clone while you watch: V switches first person and orbit, C turns the orbit on the clone, F flies the
+camera freely, and the mouse wheel zooms. F8 again gives your fighter back.
+
+## Hire your Fetch
+
+In Progression, the Fencer's **Hire muscle** lists one mercenary named Fetch. Hire it like any other: it fights on your side,
+played by your recording.
 
 ## 4. Share
 
@@ -54,19 +64,17 @@ Fetch uploads nothing itself.
 
 ## The menu (`;`)
 
-W/S or the arrow keys choose a row, A/D change it, Enter runs it, and `;` or Esc closes the menu. It opens only offline, in a fight,
-with your fighter alive. Every change is saved to `Fetch.ini`.
+Click with the mouse, or use the keys: Tab and Shift+Tab change tab, W/S choose a row, A/D change it, Enter runs it, and `;` or
+Esc closes the menu. Offline, the game pauses while it is open. Every change is saved to `Fetch.ini`.
 
-| Row | What it does |
+| Tab | What is on it |
 |---|---|
-| Record my fighting | Recording on or off. |
-| Clone to fight | Which clone from `Clones/` joins your fights, or none. |
-| Clone brain | `auto`, `model` or `replay`. |
-| Clone's weapon | Its own kit, a random weapon type, the same type as yours, or one type. |
-| One on one | Whether Free Mode's own fighters leave while a clone is in. |
-| Bring the clone back | The clone leaves, and a new one comes. |
-| Training session | Starts a guided session (Free Mode only): every weapon against every kind of foe, or what your recording lacks. |
-| Session length | 5 to 60 minutes. |
+| FIGHT | The clone to fight, its brain and weapon, one on one, bring the clone back. |
+| FETCH VS FETCH | Fight for me, which recording plays you, and the view. |
+| HIRE | Offer Fetch at the Fencer, and which recording it fights with. |
+| RECORD | Record my fighting, which recording grows, rename. |
+| RECORDINGS | Merge recordings, pack old recordings. |
+| SHOW | Show the clone thinking (`=`), life results, pause the game while the menu is open. |
 
 All the settings are also in `Fetch.ini`, explained in [docs/CLONE.md](docs/CLONE.md).
 
@@ -76,8 +84,8 @@ A recording grows with play. A trained model is a fixed 6 MB however long you pl
 same real clips but picks them with a small neural network. This way has been tested less in game.
 
 Put `clonetrain.exe` and `train.bat` from the release next to `dsound.dll`, double-click `train.bat`, pick your recording, and
-press Enter at each question. In under 5 minutes it writes `Clones/<name>.hsmmodel`, which the clone then uses. It needs no GPU and
-no network. The release's `all.hsmmodel` is a ready-made one to try.
+press Enter at each question. In under 5 minutes it writes `Clones/<name>.hsmmodel`. It needs no GPU and no network. The clone plays
+the recording when there is one; set **Clone brain** to `model` to use the model.
 
 ## If something is wrong
 
@@ -105,9 +113,9 @@ This writes `build/dsound.dll` and `build/clonetrain.exe`.
 
 | Path | What |
 |---|---|
-| `src/` | The mod: hooks, the game adapter, recording, the clone, training sessions, the menu. |
+| `src/` | The mod: hooks, the game adapter, recording, the clone, Fight for me, hiring, the menu. |
 | `shared/` | Game-independent logic, header-only C++20. `shared/clone/` is Fetch's own; the rest is shared with HSMMod. |
-| `tools/` | `clonetrain.cpp` (the trainer and merger), `train.bat`, `merge.bat`, and `hsmclone.py` for reading recordings. |
+| `tools/` | `clonetrain.cpp` (the trainer and merger), `train.bat`, `merge.bat`, `hsmclone.py` for reading recordings, and `hsmpack.py` for packed ones. |
 | `docs/` | `CLONE.md` (how it works), `HUMAN_TESTING.md` (in-game checks), `measurements/`. |
 | `third_party/minhook/` | MinHook, for the hooks. |
 

@@ -35,6 +35,33 @@ using namespace hsm::ue;
 namespace {
 
 struct FObjArray { UObject** data = nullptr; int32_t num = 0, max = 0; };
+
+// The fighters holding or carrying a modular weapon. Since build 26641406 the weapon keeps them in "Parent Actors", an
+// array: a hand that takes the weapon or a sheath adds its fighter, a drop removes it (Willie_BP.cpp Set_Up_Left_Hand_Weapon,
+// Sheathe_on_Spawn), so two fighters can hold one weapon. The builds before had one "Parent Actor", which each pick-up
+// overwrote. Fetch runs on both, so it reads whichever the weapon has. known is false when the actor has neither field
+// (not a modular weapon) or the array is not sane; an entry may be null.
+struct WeaponParents { UObject* const* data = nullptr; int32_t num = 0; bool known = false; };
+WeaponParents ParentsOf(UObject* weapon) {
+    WeaponParents out;
+    if (!weapon) return out;
+    if (const FObjArray* a = Field<FObjArray>(weapon, "Parent Actors")) {
+        if (a->num < 0 || a->num > 64 || (a->num > 0 && !a->data)) return out;
+        out.data = a->data; out.num = a->num; out.known = true;
+    } else if (UObject** one = Field<UObject*>(weapon, "Parent Actor")) {
+        out.data = one; out.num = 1; out.known = true;
+    }
+    return out;
+}
+// The holder added last (the one the single "Parent Actor" named), or null.
+UObject* LastParent(const WeaponParents& p) {
+    for (int32_t i = p.num - 1; i >= 0; --i) if (p.data[i]) return p.data[i];
+    return nullptr;
+}
+bool HasParent(const WeaponParents& p, UObject* who) {
+    for (int32_t i = 0; who && i < p.num; ++i) if (p.data[i] == who) return true;
+    return false;
+}
 constexpr const char* kWillieClass = "Willie_BP_C";
 constexpr const char* kZombieClass = "Willie_BP_Zombie_C";   // the Zombies format's bots: a child of Willie_BP_C with the rotten look, no new fields
 constexpr const char* kGameInstanceClass = "GI_Settings_C";
@@ -238,6 +265,14 @@ void Adapter::CaptureInput(bool on) {
         .set<bool>("bFlushInput", true).invoke();
 }
 
+void Adapter::MenuCursor(bool on) {
+    CaptureInput(on);
+    if (!on) return;
+    Call pc(statics_, "GetPlayerController");
+    pc.set<UObject*>("WorldContextObject", world_).set<int32_t>("PlayerIndex", 0);
+    if (UObject* ctrl = pc.invoke() ? pc.get<UObject*>("ReturnValue") : nullptr) SetBool(ctrl, "bShowMouseCursor", true);
+}
+
 // One LineTraceSingle on the visibility channel from `start` to `end`, looking through `ignore`: true on a hit, with
 // its impact point and the hit actor's name when asked for.
 bool Adapter::TraceLine(const FVector& start, const FVector& end, const std::vector<UObject*>& ignore, FVector* impact, std::string* hitName) {
@@ -325,6 +360,42 @@ bool Adapter::ReachablePointNear(const FVector& from, const FVector& aim, double
         if (d2 <= best) { best = d2; out = v; found = true; }
     }
     return found;
+}
+
+bool Adapter::PathTo(const FVector& from, const FVector& to, std::vector<FVector>& out, bool* partial) {
+    out.clear();
+    if (partial) *partial = false;
+    UObject* nav = NavigationSystem();
+    if (!nav || !world_) return false;
+    static bool said = false;
+    Call c(nav, "FindPathToLocationSynchronously");
+    if (!c.valid() || !c.paramPtr("PathStart") || !c.paramPtr("PathEnd") || !c.paramPtr("ReturnValue")) {
+        if (!said) { said = true; HSM_LOG("nav: FindPathToLocationSynchronously is not as expected in this build; no paths"); }
+        return false;
+    }
+    c.set<UObject*>("WorldContextObject", world_).set("PathStart", from).set("PathEnd", to);
+    if (c.paramPtr("PathfindingContext")) c.set<UObject*>("PathfindingContext", nullptr);
+    if (c.paramPtr("FilterClass")) c.set<UObject*>("FilterClass", nullptr);
+    if (!c.invoke()) return false;
+    UObject* path = c.get<UObject*>("ReturnValue");
+    if (!path) return false;
+    struct FVectorArray { FVector* data = nullptr; int32_t num = 0, max = 0; };
+    const FVectorArray* pts = Field<FVectorArray>(path, "PathPoints");
+    if (!pts) {
+        if (!said) { said = true; HSM_LOG("nav: a path has no PathPoints in this build; no paths"); }
+        return false;
+    }
+    if (!pts->data || pts->num < 2 || pts->num > 256 || pts->max < pts->num) return false;
+    for (int32_t i = 0; i < pts->num; ++i) {
+        const FVector& v = pts->data[i];
+        if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) { out.clear(); return false; }
+        out.push_back(v);
+    }
+    if (partial) {
+        Call p(path, "IsPartial");
+        *partial = p.valid() && p.invoke() && p.get<bool>("ReturnValue");
+    }
+    return true;
 }
 
 // What a floor trace for a spawn must look through (test 5: it hit the fighter already standing at the spot): every
@@ -610,7 +681,7 @@ bool Adapter::CopyPassport(UObject* willie, const SpawnOptions& o, double& heigh
                 height = std::clamp(o.height, 0.0, hsm::kMaxSpawnHeight);   // past 1.0: the Juggernaut's INI scale; the game's own height map runs unclamped
                 std::memcpy(reinterpret_cast<uint8_t*>(willie) + PropertyOffset(dst) + PropertyOffset(h), &height, sizeof height);
             }
-    ApplyBuild(willie, dst, o.bot, o.weight);
+    ApplyBuild(willie, dst, o.bot, o.weight, o.playerBuild && !o.bot);
     if (bare_) StripEquipment(willie, dst);
     if (!o.bot && !o.careerBody) WholeBody(reinterpret_cast<uint8_t*>(willie) + PropertyOffset(dst), true);
     return true;
@@ -668,8 +739,8 @@ void Adapter::StripEquipment(UObject* willie, FProperty* passport) {
 // is the Muscle Rate in the game's Willie_BP: the body's mass scale runs 1..1.25 over 0..1 and the grip's hold limit
 // 1..1.5, so two players with different Weights are different bodies (a Free Mode 2.0 made one fighter 33% heavier with a 60%
 // stronger grip: #294 #295 #301). A player gets exactly the forced Weight (SetBuild); a bot, or any fighter with
-// force_strength=0, its own clamped to 0..1.
-void Adapter::ApplyBuild(UObject* willie, FProperty* passport, bool bot, double roleWeight) {
+// force_strength=0, its own clamped to 0..1. Fetch's clone (playerBuild): its own, its player's, up to 2.0 (clone::CloneBuildWeight).
+void Adapter::ApplyBuild(UObject* willie, FProperty* passport, bool bot, double roleWeight, bool playerBuild) {
     UObject* st = FindObject(kPassportStruct, "UserDefinedStruct");
     FProperty* w = st ? FindPropertyPrefix(st, "Weight_") : nullptr;
     if (!w || PropertySize(w) != sizeof(double)) {
@@ -683,10 +754,13 @@ void Adapter::ApplyBuild(UObject* willie, FProperty* passport, bool bot, double 
     std::memcpy(&own, at, sizeof own);
     const bool role = roleWeight >= 0.0 && std::isfinite(roleWeight) && !bot;   // a role's Weight is the mode's rule: it holds with force_strength off too
     const bool force = (buildOn_ || role) && !bot;
-    const double want = BuildWeight(own, role ? roleWeight : buildWeight_, force);
+    const double want = playerBuild && !force ? clone::CloneBuildWeight(own, false) : BuildWeight(own, role ? roleWeight : buildWeight_, force);
     if (want != own) std::memcpy(at, &want, sizeof want);          // a NaN own compares unequal too
     const std::string name = ObjectName(willie);
-    if (force)
+    if (playerBuild && !force)
+        HSM_LOG("adapter: %s build kept as its player's (Weight %.3f%s, mass x%.2f, grip x%.2f)", name.c_str(), want,
+                want != own ? ", read out of range" : "", MassScaleFor(want), GripScaleFor(want));
+    else if (force)
         HSM_LOG("adapter: %s build forced (Weight %.3f -> %.3f, tier %d, mass x%.2f, grip x%.2f)", name.c_str(), own, want, buildTier_,
                 MassScaleFor(want), GripScaleFor(want));
     else if (want != own)
@@ -1026,6 +1100,16 @@ bool Adapter::EnsureBrain(UObject* willie) {
     return ctrl != nullptr;
 }
 
+bool Adapter::ReplaceBrain(UObject* willie) {
+    if (!willie) return false;
+    if (UObject* ctrl = ControllerOf(willie)) {
+        Call(ctrl, "UnPossess").invoke();
+        DestroyActor(ctrl);
+    }
+    if (ControllerOf(willie)) { HSM_LOG("adapter: %s kept its own controller", ObjectName(willie).c_str()); return false; }
+    return EnsureBrain(willie);
+}
+
 // The game's mouse look scale (GI_Settings: Willie_BP.cpp:11407, 11542 multiply the mouse axes by it, Y also by the
 // invert). Host physics: a client's mouse axes go out multiplied by its own, and the host divides its own back out
 // (sync audit item 16).
@@ -1036,6 +1120,14 @@ bool Adapter::MouseLook(float& sensitivity, bool& invert) {
     sensitivity = float(*sens);
     invert = false;
     GetBool(gi, "Invert Mouse", invert);
+    return true;
+}
+
+bool Adapter::LockOnStrength(double& strength) {
+    UObject* gi = GameInstance();
+    const double* lock = gi ? Field<double>(gi, "Lock On Strength") : nullptr;
+    if (!lock || !std::isfinite(*lock)) return false;
+    strength = *lock;
     return true;
 }
 
@@ -1139,11 +1231,11 @@ std::vector<UObject*> Adapter::CarriedActors(UObject* willie) {
         if (UObject** p = Field<UObject*>(willie, f); p && *p) carried.push_back(*p);
     // Also its feet, the fists of a cut-off upper body and its sheathed weapons: actors of their own, constrained to the
     // body, not attached (Willie_BP.cpp:18941, 18811, 7007). A slot variable can outlive its weapon's sheath, so a weapon
-    // is taken only while its "Parent Actor" is still this fighter.
+    // is taken only while this fighter is still one of its holders (ParentsOf).
     for (const char* f : {"Foot R Weapon", "Foot L Weapon", "Sapwned R Hand Weapon Upper Body", "Sapwned L Hand Weapon Upper Body",
                           "Weapon Slot R 1", "Weapon Slot R 2", "Weapon Slot Back", "Weapon Slot L 1", "Weapon Slot L 2"})
         if (UObject** p = Field<UObject*>(willie, f); p && *p)
-            if (UObject** parent = Field<UObject*>(*p, "Parent Actor"); parent && *parent == willie) carried.push_back(*p);
+            if (HasParent(ParentsOf(*p), willie)) carried.push_back(*p);
     Call att(willie, "GetAttachedActors");
     att.set<bool>("bResetArray", true).set<bool>("bRecursivelyIncludeAttachedActors", true);
     if (att.invoke())
@@ -1158,8 +1250,10 @@ void Adapter::StopHair(UObject* willie, bool destroy) {
     UObject** p = Field<UObject*>(willie, "Hair");
     UObject* hair = p ? *p : nullptr;
     if (!hair || IsGarbage(hair) || BeingDestroyed(hair)) return;   // none, or already going: the game's Destroy Hair skips it too
+    // Its one parameter (a bool, bInEnableSimulation in UE 5.4) starts zeroed, which is false, so it is not set by name. Up to
+    // 0.3.0 it was set as "bEnable", which the call does not have: the call still turned it off, and logged an error each time.
     Call off(hair, "SetEnableSimulation");
-    const bool stopped = off.valid() && off.set<bool>("bEnable", false).invoke();
+    const bool stopped = off.valid() && off.invoke();
     if (destroy) Call(hair, "K2_DestroyComponent").invoke();
     HSM_LOG("adapter: hair of %s simulation %s%s", ObjectName(willie).c_str(), stopped ? "off" : "NOT turned off", destroy ? ", destroyed" : "");
 }
@@ -2019,12 +2113,14 @@ bool Adapter::IsBodyWeapon(UObject* actor) {
     return false;
 }
 
+UObject* Adapter::WeaponHolder(UObject* weapon) { return LastParent(ParentsOf(weapon)); }
+bool Adapter::WeaponHeldBy(UObject* weapon, UObject* who) { return HasParent(ParentsOf(weapon), who); }
+
 UObject* Adapter::FighterOf(UObject* actor) {
     for (int depth = 0; actor && depth < 4; ++depth) {
         if (IsWillie(actor)) return actor;
         if (IsWeapon(actor)) {
-            UObject** p = Field<UObject*>(actor, "Parent Actor");
-            if (p && *p) return *p;
+            if (UObject* holder = LastParent(ParentsOf(actor))) return holder;
             UObject** last = Field<UObject*>(actor, "Last Parent");
             return last ? *last : nullptr;              // thrown weapons credit their last holder
         }
@@ -2063,8 +2159,8 @@ bool Adapter::NearestLooseWeapon(const FVector& from, FVector& out) {
     double best = 1e300; bool found = false;
     for (UObject* w : WeaponActors()) {
         if (IsBodyWeapon(w) || IsModActor(w)) continue;
-        UObject** parent = Field<UObject*>(w, "Parent Actor");
-        if (!parent || *parent) continue;
+        const WeaponParents parents = ParentsOf(w);
+        if (!parents.known || LastParent(parents)) continue;
         const FVector v = ActorLocation(w);
         const double d = (v.x - from.x) * (v.x - from.x) + (v.y - from.y) * (v.y - from.y) + (v.z - from.z) * (v.z - from.z);
         if (d < best) { best = d; out = v; found = true; }
@@ -2082,18 +2178,21 @@ bool Adapter::IsModActor(UObject* a) {
 Adapter::DropClear Adapter::DestroyDroppedWeapons(const std::function<bool(UObject*)>& levelStart) {
     DropClear out;
     for (UObject* w : WeaponActors()) {
-        UObject** parent = Field<UObject*>(w, "Parent Actor");
-        if (!parent) continue;                                   // not a modular weapon after all
+        const WeaponParents parents = ParentsOf(w);
+        if (!parents.known) continue;                            // not a modular weapon after all
         DropCandidate c;
         c.bodyWeapon = IsBodyWeapon(w);
         c.beingDestroyed = BeingDestroyed(w);
         c.modOwned = IsModActor(w);                              // the CTF flags: respawned by the mod when they are gone, but never cleared as drops
-        c.hasParent = *parent != nullptr;
-        if (c.hasParent) {
-            UObject** right = Field<UObject*>(*parent, "Weapon R");
-            UObject** left = Field<UObject*>(*parent, "Weapon L");
+        c.hasParent = LastParent(parents) != nullptr;
+        for (int32_t i = 0; i < parents.num && !c.inHand; ++i) {   // in a hand of any holder
+            UObject* holder = parents.data[i];
+            if (!holder) continue;
+            UObject** right = Field<UObject*>(holder, "Weapon R");
+            UObject** left = Field<UObject*>(holder, "Weapon L");
             c.inHand = (right && *right == w) || (left && *left == w);
-        } else if (!c.bodyWeapon) {
+        }
+        if (!c.hasParent && !c.bodyWeapon) {
             c.levelStart = levelStart && levelStart(w);
         }
         switch (ClearableDrop(c)) {
@@ -2111,9 +2210,9 @@ std::vector<UObject*> Adapter::LevelWeapons() {
     std::vector<UObject*> out;
     for (UObject* w : WeaponActors()) {
         if (IsBodyWeapon(w) || IsModActor(w)) continue;          // a flag is no level weapon: the map reset must not put it back or respawn it
-        UObject** parent = Field<UObject*>(w, "Parent Actor");
+        const WeaponParents parents = ParentsOf(w);
         UObject** last = Field<UObject*>(w, "Last Parent");
-        if (parent && !*parent && last && !*last) out.push_back(w);
+        if (parents.known && !LastParent(parents) && last && !*last) out.push_back(w);
     }
     return out;
 }
@@ -2162,23 +2261,37 @@ void Adapter::ReadForgedTypes(UObject* willie, uint8_t* types) {
 }
 
 // The pieces a fighter wears: each one's class, slot and own data (hsm_clone_armor.h reads a modded piece by its data where its
-// name says nothing). Each class is logged once with what it read as, so a player can check a piece the mod does not know.
+// name says nothing). The game keeps them in the Willie's "Currently Equipped Armor" (slot -> Str_Passport_Armor1, whose
+// ArmorCore is the piece's class): Set Up Armor spawns each piece only to read its settings, copies its meshes onto the Willie
+// and destroys it (Willie_BP.cpp, Set Up Armor), so no armour actor stays attached. A piece's settings are its class defaults:
+// the game sets none of the ones read here at spawn (BP_Armor_Master and its children only read them).
+// Each class is logged once with what it read as, so a player can check a piece the mod does not know.
 bool Adapter::ReadArmour(UObject* willie, std::vector<clone::ArmourPiece>& out) {
     out.clear();
-    Call att(willie, "GetAttachedActors");
-    att.set<bool>("bResetArray", true).set<bool>("bRecursivelyIncludeAttachedActors", false);
-    FObjArray* arr = att.invoke() ? static_cast<FObjArray*>(att.paramPtr("OutActors")) : nullptr;
-    if (!arr || arr->num < 0 || arr->num > 256) return false;
+    UClass* master = FindClass(kArmorClass);   // checked each time: a Blueprint class can be reloaded elsewhere
+    std::vector<ue::MapPair> pairs;
+    FProperty *keyProp = nullptr, *valueProp = nullptr;
+    if (!master || !MapPairs(willie, "Currently Equipped Armor", pairs, &keyProp, &valueProp) || !keyProp || !valueProp) return false;
+    static bool toldLayout = false;
+    FProperty* core = FindPropertyPrefix(PropertyStruct(valueProp), "ArmorCore_");
+    if (PropertySize(keyProp) != 1 || !core || PropertyType(core) != "ClassProperty" || PropertySize(core) != 8) {
+        if (!toldLayout) HSM_LOG("adapter: armour map has key size %d, value %s, core %s: not read", PropertySize(keyProp),
+                                 PropertyType(valueProp).c_str(), core ? PropertyType(core).c_str() : "missing");
+        toldLayout = true;
+        return false;
+    }
     static std::set<std::string> told;
-    for (int32_t i = 0; i < arr->num; ++i) {
-        UObject* a = arr->data[i];
-        if (!a || !ArmorClass(ClassOf(a))) continue;
+    for (const ue::MapPair& pair : pairs) {
+        UClass* cls;
+        std::memcpy(&cls, pair.value + PropertyOffset(core), sizeof cls);
+        UObject* a = cls && IsChildOf(cls, master) ? DefaultObject(cls) : nullptr;
+        if (!a) continue;   // an empty slot (no class) or a class that is not armour
         clone::ArmourPiece p;
-        p.cls = ObjectName(reinterpret_cast<UObject*>(ClassOf(a)));
-        if (const uint8_t* slot = Field<uint8_t>(a, "Armor Slot")) p.slot = *slot;
+        p.cls = ObjectName(reinterpret_cast<UObject*>(cls));
+        p.slot = *pair.key;
         GetBool(a, "Metal?", p.metal);
         GetBool(a, "Hide Jaw (BS)", p.hideJaw);
-        if (FProperty* v = FindProperty(ClassOf(a), "Visor Max Open"); v && PropertyType(v) == "StructProperty" && PropertySize(v) == 24) {
+        if (FProperty* v = FindProperty(cls, "Visor Max Open"); v && PropertyType(v) == "StructProperty" && PropertySize(v) == 24) {
             double r[3];
             std::memcpy(r, reinterpret_cast<const uint8_t*>(a) + PropertyOffset(v), sizeof r);
             p.visor = std::any_of(std::begin(r), std::end(r), [](double x) { return std::isfinite(x) && std::fabs(x) > 1e-3; });
@@ -2918,6 +3031,12 @@ bool Adapter::GiveWeapon(UObject* willie, uint8_t type, int tier, std::string* c
                 ObjectName(reinterpret_cast<UObject*>(ClassOf(*Field<UObject*>(willie, "Weapon R")))).c_str(), int(t[0]));
     }
     return given;
+}
+
+bool Adapter::HandsEmpty(UObject* willie) {
+    for (const char* f : {"Weapon R", "Weapon L"})
+        if (UObject** held = Field<UObject*>(willie, f); held && *held) return false;
+    return true;
 }
 
 uint8_t Adapter::HeldWeaponType(UObject* willie) {

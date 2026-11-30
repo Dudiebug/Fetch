@@ -1,6 +1,6 @@
 #!/bin/bash
 # Cross-compiles Fetch as dsound.dll (a load-time import of the game exe) with llvm-mingw, and the clonetrain program.
-# Usage: ./build.sh [Release|Debug]   Output: build/dsound.dll, build/clonetrain.exe
+# Usage: ./build.sh [Release|Debug]   Output: build/dsound.dll, build/clonetrain(.exe)
 set -euo pipefail
 cd "$(dirname "$0")"
 TC=${LLVM_MINGW:-$HOME/.local/opt/llvm-mingw-20260922-ucrt-ubuntu-22.04-x86_64}

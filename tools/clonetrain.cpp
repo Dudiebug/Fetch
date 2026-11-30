@@ -2,6 +2,7 @@
 // stops inside its time limit. No installs, no GPU, no network. docs/CLONE.md.
 // clonetrain --merge OUT NAME IN...: merges recordings into one new clone (hsm_clone_merge.h), as the Fetch menu's Merge page does.
 #include "clone/hsm_clone_merge.h"
+#include "clone/hsm_clone_pack.h"
 #include "clone/hsm_train.h"
 #include <cstdio>
 #include <cstdlib>
@@ -60,9 +61,12 @@ static int Merge(int argc, char** argv) {   // argv[0] is "--merge"
     const fs::path tmp = out.string() + ".part";
     std::ofstream w(tmp, std::ios::binary | std::ios::trunc);
     if (!w) { std::printf("cannot write %s\n", tmp.string().c_str()); return 1; }
-    const MergeResult r = MergeFiles(
-        in, name, [&w](const uint8_t* d, size_t n) { w.write(reinterpret_cast<const char*>(d), std::streamsize(n)); return bool(w); },
+    // Packed as Fetch 0.4.0 writes a recording (Packed blocks): tools/hsmpack.py unblock makes one an older Fetch plays.
+    PackStream packed([&w](const uint8_t* d, size_t n) { w.write(reinterpret_cast<const char*>(d), std::streamsize(n)); return bool(w); });
+    MergeResult r = MergeFiles(
+        in, name, [&packed](const uint8_t* d, size_t n) { return packed.Put(d, n); },
         [](bool writing, uint32_t i, uint32_t n) { std::printf("%s %u of %u\n", writing ? "merging" : "reading", i + 1, n); std::fflush(stdout); });
+    if (r.ok && !packed.Finish()) { r.ok = false; r.why = "cannot write it"; }
     w.close();
     if (!r.ok || !w) {
         fs::remove(tmp, ec);
@@ -101,7 +105,9 @@ int main(int argc, char** argv) {
     LowPriority();
     std::ifstream f(in, std::ios::binary);
     if (!f) { std::printf("cannot read %s\n", in.c_str()); return 1; }
-    const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), {});
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), {});
+    std::string unpackWhy;
+    if (!ExpandInPlace(bytes, &unpackWhy)) { std::printf("%s could not be unpacked: %s\n", in.c_str(), unpackWhy.c_str()); return 1; }
     Db db;
     if (!db.Load(bytes.data(), bytes.size())) { std::printf("%s is not a clone file with play in it\n", in.c_str()); return 1; }
     std::printf("%s: %.1f hours of play, %u rows, %d threads, limit %.1f min\n", db.name().c_str(), db.PlayedSeconds() / 3600, db.rows(), o.threads, o.budgetS / 60);

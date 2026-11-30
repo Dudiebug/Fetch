@@ -1,0 +1,589 @@
+// The rework of the replay clone (docs/CLONE.md, "The rework"): what it plays is still the player's own recorded input, and
+// what changes is how the moment to play from is chosen and where the camera points. Each part has its own [fetch] setting, and
+// with all of them off a Driver plays exactly as a Brain does.
+//   lock         with a guard up the camera follows the game's lock-on rule, as the player's did (hsm_clone.h LockAim)
+//   loose        the clone is told where the nearest weapon lies, and with empty hands that counts in the match
+//   weapon_gate  a moment recorded with another weapon type than the one in hand (bare hands are a type) is not played
+//   leave_out    going nowhere and waiting at a distance are not played (Out::Nowhere, Out::Waiting)
+//   foe_cut      a clip ends where the recorder's foe became another fighter
+//   hold_swing   a swing under way is harder to cut
+//   split        the feet and the weapon each pick their own moment, the feet seeing a little of what the weapon does
+//   vote         among the closest moments, the one most of them agree with
+//   event_looks  it looks again at once when something happens
+//   sharpness    kinds of move that paid in that kind of moment cost a little less
+//   purpose      it has a purpose, chosen as the player chose, and plays moments of that purpose (hsm_clone_purpose.h)
+//   sequence     a kind of move the player rarely made after the one just played costs a little more (hsm_clone_profile.h)
+//   phases       a moment of another phase of the fight (fresh, even, ahead, behind, foe down) costs a little more (hsm_clone_habits.h)
+//   habits       a move the player makes far more often in that kind of moment than elsewhere costs a little less there (likewise)
+//   feet_net     a small net trained as the clone loads says which way the feet go next; other footwork costs a little more
+//                (hsm_clone_feetnet.h)
+//   arena_edge   footwork that steps towards a wall or a drop near the clone costs more (hsm_clone_edge.h; the client looks)
+//   path         a foe far off and out of sight is seen as if it stood along the game's own path to it (hsm_clone_path.h)
+//   tip_aim      during a swing the camera turns a few degrees so the tip comes at the foe's head as the player's came at
+//                theirs (hsm_clone_tipaim.h); the camera lock comes first
+//   keep_weapon  a grab press that would drop or sheathe what a hand holds is not played (hsm_clone_grab.h); on by default
+//   clone_intent whole swings, entered at their start and held to their end, on the player's own clock (hsm_clone_intent.h,
+//                hsm_clone_moves.h); with a foe down and near, its finishing blows are picked more, as far as the player was
+//                keen to finish; clone_finish=0 leaves that out. Not part of rework=1: in the lab it did not beat the clone
+//                without it (docs/CLONE.md, "Whole swings, measured")
+// Pure logic: client/Fetch reads the settings and feeds the game in and out; training/lab measures the same code.
+#pragma once
+#include "hsm_clone.h"
+#include "hsm_clone_edge.h"
+#include "hsm_clone_feetnet.h"
+#include "hsm_clone_grab.h"
+#include "hsm_clone_habits.h"
+#include "hsm_clone_intent.h"
+#include "hsm_clone_profile.h"
+#include "hsm_clone_purpose.h"
+#include "hsm_clone_tipaim.h"
+#include <cstdlib>
+#include <string>
+
+namespace hsm::clone {
+
+struct Rework {
+    bool lock = false, loose = false, weaponGate = false, leaveOut = false, foeCut = false, holdSwing = false;
+    bool split = false, eventLooks = false, purpose = false;
+    bool path = false;     // clone_path
+    float vote = 0;        // 0 off; .5 is what the lab tried
+    float sharpness = 0;   // 0 to 1
+    float sequence = 0;    // 0 to 1
+    float phases = 0;      // 0 to 1
+    float habits = 0;      // 0 to 1
+    float feetNet = 0;     // 0 to 1
+    float edge = 0;        // arena_edge: 0 to 1
+    float tipAim = 0;      // tip_aim: 0 to 1
+    float stay = 0;        // stay: what the row ahead of the move playing costs, kMinStay to 1; 0: kStay
+    bool keepWeapon = false;   // keep_weapon (ReadRework has it on unless set to 0)
+    bool intent = false;       // clone_intent
+    IntentTune intentTune;     // clone_intent's costs; clone_finish=0 sets its finish to 1 (off)
+};
+constexpr float kHoldSwingStay = .5f;    // hold_swing: the row ahead costs half as much again while mid-swing
+constexpr float kMinStay = .25f;         // stay=: the lowest; lower holds a move on longer, 1 gives it no bonus
+constexpr float kBlindStay = .5f;        // blind_ab=stay: the side that is on (the lab's .5: clips of about 600 ms)
+constexpr float kEventPeekMs = 50.f;     // event_looks: how often it peeks
+constexpr float kCouple = .25f;          // split: what the feet see of the weapon, as a share of its usual weight
+constexpr float kLooseWeight = .25f;     // loose: the weapon on the ground counts as the foe's place does
+constexpr float kSharpMost = .25f;       // sharpness 1: a row's cost changes by at most this share
+constexpr float kLockStrength = .5f;     // clone_lock: the game's own default Lock On Strength, when the player's is off
+constexpr float kWorthMs = 1500.f;       // a moment's worth: what was dealt less what was taken in this long after it
+constexpr float kWorthFull = .1f;        // a tenth of a body part's health each way is a full win or loss
+constexpr float kWorthShrink = 30.f;     // a kind of moment seen fewer times than this counts for less
+
+// The settings, from whatever holds them: get("lock") gives the text set for a key, or "" when it is not set. rework=1 (the
+// default from 0.6.2; rework=0 turns it off) turns on the parts recommended together; a key that is set wins either way.
+// event_looks and clone_intent are on unless set to 0 (0.6.2), with or without rework.
+template <class Get>
+Rework ReadRework(Get&& get) {
+    const std::string rework = get("rework");
+    const bool all = rework.empty() || rework == "1";
+    auto on = [&](const char* key, bool recommended) {
+        const std::string v = get(key);
+        return v.empty() ? all && recommended : v != "0";
+    };
+    auto onUnlessOff = [&](const char* key) { return std::string(get(key)) != "0"; };
+    auto num = [&](const char* key, float lo, float hi) {
+        const std::string v = get(key);
+        char* end = nullptr;
+        const float x = v.empty() ? 0.f : std::strtof(v.c_str(), &end);
+        return std::isfinite(x) && end != v.c_str() ? std::clamp(x, lo, hi) : 0.f;
+    };
+    Rework r;
+    r.lock = on("clone_lock", true); r.loose = on("clone_loose", true); r.weaponGate = on("weapon_gate", true);
+    r.leaveOut = on("leave_out", true); r.foeCut = on("foe_cut", true); r.holdSwing = on("hold_swing", true); r.split = on("split", true);
+    r.eventLooks = onUnlessOff("event_looks"); r.purpose = on("clone_purpose", false); r.path = on("clone_path", false);
+    r.vote = num("vote", 0, 4); r.sharpness = num("sharpness", 0, 1); r.sequence = num("sequence", 0, 1);
+    r.phases = num("phases", 0, 1); r.habits = num("habits", 0, 1); r.feetNet = num("feet_net", 0, 1);
+    r.edge = num("arena_edge", 0, 1); r.tipAim = num("tip_aim", 0, 1);
+    const float stay = num("stay", 0, 1);
+    r.stay = stay > 0 ? std::max(stay, kMinStay) : 0.f;
+    r.keepWeapon = std::string(get("keep_weapon")) != "0";
+    r.intent = onUnlessOff("clone_intent");
+    const std::string fin = get("clone_finish");
+    if (fin == "0" || fin == "player") r.intentTune.finish = 1.f;
+    return r;
+}
+// The stay a brain is given: stay= when set, else kStay, as before it could be set.
+inline float StayOf(const Rework& r) { return r.stay > 0 ? r.stay : kStay; }
+inline std::string Describe(const Rework& r) {
+    std::string s;
+    auto add = [&](bool on, const std::string& name) { if (on) s += (s.empty() ? "" : ", ") + name; };
+    char b[48];
+    add(r.lock, "lock"); add(r.loose, "loose"); add(r.weaponGate, "weapon_gate"); add(r.leaveOut, "leave_out"); add(r.foeCut, "foe_cut");
+    add(r.holdSwing, "hold_swing"); add(r.split, "split"); add(r.eventLooks, "event_looks"); add(r.purpose, "purpose"); add(r.path, "path");
+    if (r.vote > 0) { std::snprintf(b, sizeof b, "vote %.2f", double(r.vote)); add(true, b); }
+    if (r.sharpness > 0) { std::snprintf(b, sizeof b, "sharpness %.2f", double(r.sharpness)); add(true, b); }
+    if (r.sequence > 0) { std::snprintf(b, sizeof b, "sequence %.2f", double(r.sequence)); add(true, b); }
+    if (r.phases > 0) { std::snprintf(b, sizeof b, "phases %.2f", double(r.phases)); add(true, b); }
+    if (r.habits > 0) { std::snprintf(b, sizeof b, "habits %.2f", double(r.habits)); add(true, b); }
+    if (r.feetNet > 0) { std::snprintf(b, sizeof b, "feet_net %.2f", double(r.feetNet)); add(true, b); }
+    if (r.edge > 0) { std::snprintf(b, sizeof b, "arena_edge %.2f", double(r.edge)); add(true, b); }
+    if (r.tipAim > 0) { std::snprintf(b, sizeof b, "tip_aim %.2f", double(r.tipAim)); add(true, b); }
+    if (r.stay > 0) { std::snprintf(b, sizeof b, "stay %.2f", double(r.stay)); add(true, b); }
+    add(r.keepWeapon, "keep_weapon"); add(r.intent, r.intentTune.finish > 1.f ? "clone_intent" : "clone_intent (no finishing)");
+    return s.empty() ? "off" : s;
+}
+
+// One part on or off by its Fetch.ini key (blind_ab=): "rework" is the parts recommended together, vote on is .5, and sharpness,
+// sequence, phases, habits, feet_net, arena_edge and tip_aim on are 1, stay on is kBlindStay and off kStay. false: not a key of the rework.
+inline bool SetPart(Rework& r, const std::string& key, bool on) {
+    if (key == "rework") r.lock = r.loose = r.weaponGate = r.leaveOut = r.foeCut = r.holdSwing = r.split = on;
+    else if (key == "clone_lock") r.lock = on;
+    else if (key == "clone_loose") r.loose = on;
+    else if (key == "weapon_gate") r.weaponGate = on;
+    else if (key == "leave_out") r.leaveOut = on;
+    else if (key == "foe_cut") r.foeCut = on;
+    else if (key == "hold_swing") r.holdSwing = on;
+    else if (key == "split") r.split = on;
+    else if (key == "event_looks") r.eventLooks = on;
+    else if (key == "clone_purpose") r.purpose = on;
+    else if (key == "clone_path") r.path = on;
+    else if (key == "vote") r.vote = on ? .5f : 0.f;
+    else if (key == "sharpness") r.sharpness = on ? 1.f : 0.f;
+    else if (key == "sequence") r.sequence = on ? 1.f : 0.f;
+    else if (key == "phases") r.phases = on ? 1.f : 0.f;
+    else if (key == "habits") r.habits = on ? 1.f : 0.f;
+    else if (key == "feet_net") r.feetNet = on ? 1.f : 0.f;
+    else if (key == "arena_edge") r.edge = on ? 1.f : 0.f;
+    else if (key == "tip_aim") r.tipAim = on ? 1.f : 0.f;
+    else if (key == "stay") r.stay = on ? kBlindStay : 0.f;
+    else if (key == "keep_weapon") r.keepWeapon = on;
+    else if (key == "clone_intent") r.intent = on;
+    else return false;
+    return true;
+}
+// blind_ab=: whether the clone's nth life (0 the first) has the part on. Lives go in pairs, one of each on and one off, in an
+// order the seed picks: the two are played equally often, and nobody can tell which is which by counting.
+inline bool BlindSide(uint32_t seed, uint32_t life) {
+    uint32_t h = (seed ^ 0x9E3779B9u) + (life / 2) * 0x85EBCA6Bu;
+    h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 12; h *= 0x297A2D39u; h ^= h >> 15;
+    return ((h & 1u) != 0) != ((life & 1u) != 0);
+}
+
+// The buttons the feet press: the rest are the hands'.
+constexpr uint32_t kFootBits = (1u << kKeyBit) | (1u << (kKeyBit + 1)) | (1u << (kKeyBit + 2)) | (1u << (kKeyBit + 3)) | (1u << kRunBit) |
+                               (1u << uint32_t(Action::Jump)) | (1u << uint32_t(Action::CrouchKey)) | (1u << uint32_t(Action::CrouchHold));
+
+// What each feature counts for the feet and for the hands of a split, from what it counts for one brain. The feet: how the
+// fighter moves and stands, where the foe is and how it moves, the keys and run; and, at `couple` of their weight, what the
+// weapon is doing (its speed, the mouse of late, the guards), so a step and a swing stay the pair the player made. The hands:
+// everything but the fighter's own movement and keys.
+inline void SplitWeights(const float* base, float* feet, float* hands, float couple = kCouple) {
+    for (int k = 0; k < kFeatures; ++k) { feet[k] = 0; hands[k] = base[k]; }
+    for (int k : {9, 10, 11, 17, 18, 19, 20, 21, 22, 23, 31, 35, 36, 37, 38, 41}) feet[k] = base[k];
+    for (int k : {3, 4, 5, 33, 34, 39, 40}) feet[k] = base[k] * couple;
+    for (int k : {9, 10, 11, 22, 23, 31, 35, 36, 37, 38, 41}) hands[k] = 0;
+}
+
+// Each row's worth, -1 to 1: how well the kind of thing the player did there went in that kind of moment, over all the times
+// they did it. One moment's own luck says little (a third of them deal more than they take at all), so the rows are put in
+// kinds first: the weapon type, how far the foe is, whether its weapon is fast, and what the player does next (swings, guards,
+// steps, or nothing). A kind's worth is the mean of what its rows dealt less what they took in the next kWorthMs (from the
+// Damage events where the play has them, else from the health columns), against the mean of all rows, in units of the spread
+// between kinds, and less for a kind seen few times.
+inline std::vector<float> Worth(const Db& db) {
+    const uint32_t n = db.rows();
+    std::vector<float> raw(n, 0.f);
+    std::vector<uint16_t> kind(n, 0);
+    const auto& ev = db.events();
+    size_t e0 = 0;
+    for (uint32_t r = 0; r < n; ++r) {
+        const float* f = db.row(r);
+        const uint32_t from = db.start(r);
+        float dealt = 0, taken = 0, ms = 0;
+        uint32_t to = from;
+        for (; to < db.samples() && ms < kWorthMs; ++to) { ms += db.sample(to).dtMs; if (db.sample(to).end) { ++to; break; } }
+        if (db.EventsKnown(from)) {
+            while (e0 < ev.size() && ev[e0].sample < from) ++e0;
+            for (size_t e = e0; e < ev.size() && ev[e].sample < to; ++e)
+                if (ev[e].kind == uint8_t(Ev::Damage)) (ev[e].who == kFoe ? dealt : taken) += std::min(ev[e].a, 100.f) / 100.f;
+        } else {
+            for (uint32_t q = r + 1; q < n && db.start(q) < to; ++q) {
+                const float* g = db.row(q);
+                dealt = std::max(dealt, f[kFoeHealth] - g[kFoeHealth]); taken = std::max(taken, f[kMyHealth] - g[kMyHealth]);
+            }
+        }
+        raw[r] = std::clamp((dealt - taken) / kWorthFull, -1.f, 1.f);
+        const float m = FoeMetres(f), tip = 4 * std::sqrt(f[27] * f[27] + f[28] * f[28] + f[29] * f[29]);
+        const int range = m < 1.5f ? 0 : m < 2.5f ? 1 : m < 4 ? 2 : 3;
+        const Sample& x = db.sample(from);
+        const int does = db.MidSwing(from) ? 0 : x.axes[kGuardR] > .5f || x.axes[kGuardL] > .5f ? 1 : (x.buttons >> kKeyBit & 15u) ? 2 : 3;
+        kind[r] = uint16_t(((db.Group(r) * 4 + range) * 2 + (tip > 3 ? 1 : 0)) * 4 + does);
+    }
+    std::vector<double> sum(kWeaponGroups * 32, 0.0), cnt(kWeaponGroups * 32, 0.0);
+    double all = 0;
+    for (uint32_t r = 0; r < n; ++r) { sum[kind[r]] += raw[r]; cnt[kind[r]] += 1; all += raw[r]; }
+    const double mean = n ? all / n : 0;
+    double spread = 0, kinds = 0;
+    for (size_t k = 0; k < sum.size(); ++k) if (cnt[k] > 0) { const double d = sum[k] / cnt[k] - mean; spread += d * d * cnt[k]; kinds += cnt[k]; }
+    const double sd = kinds > 0 ? std::sqrt(spread / kinds) : 0;
+    std::vector<float> worth(n, 0.f);
+    if (!(sd > 1e-6)) return worth;
+    for (uint32_t r = 0; r < n; ++r) {
+        const double c = cnt[kind[r]], d = sum[kind[r]] / c - mean;
+        worth[r] = float(std::clamp(d / (2 * sd) * (c / (c + kWorthShrink)), -1.0, 1.0));
+    }
+    return worth;
+}
+
+// What a recording says past its rows, worked out once when it loads, for the settings given. A Driver reads it and never
+// changes it, so two Drivers of the same settings share one.
+struct Notes {
+    std::vector<float> mult;   // sharpness: what each row's cost is multiplied by (empty: 1)
+    float widen = 1;           // 1 over the least of them
+    Purposes purposes;         // purpose: each row's (no rows: off)
+    std::vector<uint8_t> move; // sequence: each row's Move, and what each costs after each (empty: off)
+    std::vector<float> after;
+    Phases phases;             // phases: each row's (no rows: off)
+    Habits habits;             // habits: what was found (its mult is folded into mult)
+    FeetNet feetNet;           // feet_net: the net, trained (not on: off)
+    std::vector<uint8_t> footWay;   // arena_edge: each row's footwork (empty: off)
+    Attacks moves;              // clone_intent: the player's attacks (empty: off)
+    Notes() = default;
+    // withMoves: cut the moves even with clone_intent off (blind_ab=clone_intent turns it on and off a life at a time).
+    Notes(const Db& db, const Rework& rw, bool withMoves = false) {
+        if (rw.intent || withMoves) moves = Attacks(db);
+        if (rw.purpose) purposes = Purposes(db);
+        if (rw.feetNet > 0) feetNet = FeetNet(db, rw.feetNet);
+        if (rw.edge > 0) footWay = rw.feetNet > 0 ? feetNet.way : FootWays(db);
+        if (rw.phases > 0) phases = Phases(db, rw.phases);
+        if (rw.sequence > 0 || rw.habits > 0) {
+            Profile p(db);
+            if (rw.habits > 0) habits = Habits(db, p.move, rw.habits);
+            if (rw.sequence > 0) { after = p.Table(rw.sequence); move = std::move(p.move); }
+        }
+        if (rw.sharpness > 0) {
+            const float most = kSharpMost * std::min(rw.sharpness, 1.f);
+            mult = Worth(db);
+            for (float& m : mult) m = 1.f - most * m;
+            widen = 1.f / (1.f - most);
+        }
+        if (!habits.mult.empty()) {
+            if (mult.empty()) mult = habits.mult;
+            else for (size_t r = 0; r < mult.size(); ++r) mult[r] *= habits.mult[r];
+            float least = 1;
+            for (float m : habits.mult) least = std::min(least, m);
+            widen /= least;
+        }
+    }
+};
+
+// What a look of the Driver did, for the look log and the overlay.
+struct DriverLook {
+    uint32_t seq = 0, row = 0, feetRow = 0;
+    float cost = 0;
+    LookWhy why = LookWhy::None;
+    bool byEvent = false, locked = false;
+    Purpose purpose = Purpose::None;
+    Phase phase = Phase::Even;   // with phases: the fight's at this look
+    IntentState intent = IntentState::Off;   // clone_intent: what it was at this look
+    RowKind kind = RowKind::Other;           // the kind of the row playing
+    float idleMs = 0;                        // clone_intent's clock: since the last move ended, in reach
+};
+
+// look_log=1: Fetch.looks.csv has a line for each look of the clone in a fight, so what it did in play can be measured as the
+// lab measures a recording. ms: since the clone came in. side: blind_ab's, -1 with none. A row the recording does not have
+// (the clone is turning, or nothing plays) is -1.
+inline const char* LookLogHeader() { return "ms,life,side,row,feet_row,cost,by_event,locked,facing,foe_m,foe_deg,my_health,foe_health,armed,foe_down,buttons,purpose,intent,row_kind,idle_ms\n"; }
+inline std::string LookLogLine(uint32_t ms, uint32_t life, int side, const DriverLook& l, uint32_t rows, const float* seen, uint32_t buttons) {
+    auto row = [&](uint32_t r) { return r < rows ? long(r) : -1L; };
+    float mine = 0, foes = 0;
+    for (int k = 1; k <= kParts; ++k) { mine += seen[kMyHealth + k]; foes += seen[kFoeHealth + k]; }
+    char b[260];
+    std::snprintf(b, sizeof b, "%u,%u,%d,%ld,%ld,%.3f,%d,%d,%d,%.2f,%.0f,%.2f,%.2f,%d,%d,%u,%s,%s,%d,%.0f\n", ms, life, side, row(l.row), row(l.feetRow), double(l.cost),
+                  l.byEvent ? 1 : 0, l.locked ? 1 : 0, l.why == LookWhy::Facing ? 1 : 0, double(FoeMetres(seen)), double(FoeBearingDeg(seen)), double(mine / kParts), double(foes / kParts),
+                  Armed(seen) ? 1 : 0, FoeDown(seen) ? 1 : 0, buttons, PurposeName(l.purpose), IntentName(l.intent), int(l.kind), double(l.idleMs));
+    return b;
+}
+
+// How a life of the clone went, said in the log when it goes down: something to hold two settings against each other with, next
+// to how it felt. Damage is read off the health the clone sees at each look: a body part's worth is 1.
+struct LifeScore {
+    float ms = 0, lockedMs = 0, dealt = 0, taken = 0, costSum = 0;
+    float armedMs = 0, reachMs = 0;   // with a weapon in hand; with the foe standing within kMoveReachM
+    uint32_t looks = 0;
+    std::array<float, kPurposes> purposeMs{};
+    // At each look. ms: since the look before.
+    void Look(const float* seen, const DriverLook& l, float sinceMs) {
+        float mine = 0, foes = 0;
+        for (int k = 1; k <= kParts; ++k) { mine += seen[kMyHealth + k]; foes += seen[kFoeHealth + k]; }
+        if (looks) { taken += std::max(0.f, mine_ - mine); dealt += std::max(0.f, foes_ - foes); }
+        mine_ = mine; foes_ = foes;
+        ms += sinceMs; ++looks; costSum += l.cost;
+        if (l.locked) lockedMs += sinceMs;
+        if (Armed(seen)) armedMs += sinceMs;
+        if (!FoeDown(seen) && FoeMetres(seen) <= kMoveReachM) reachMs += sinceMs;
+        purposeMs[size_t(l.purpose) < size_t(kPurposes) ? size_t(l.purpose) : 0] += sinceMs;
+    }
+    // moves: Brain::moves of the hands. purposes: whether the clone had one.
+    std::string Line(uint32_t life, uint32_t moves, bool purposes) const {
+        char b[256];
+        const double s = ms / 1000.0;
+        std::snprintf(b, sizeof b, "life %u: %.0f s, %u looks, %u moves begun (%.1f s each), did %.1f body parts' worth of damage and took %.1f, pick cost %.2f on average, "
+                      "camera locked %.0f%% of the time", life, s, looks, moves, moves ? s / moves : 0.0, double(dealt), double(taken), looks ? double(costSum) / looks : 0.0,
+                      ms > 0 ? 100.0 * lockedMs / ms : 0.0);
+        std::string out = b;
+        std::snprintf(b, sizeof b, ", armed %.0f%%, in reach %.0f%%", ms > 0 ? 100.0 * armedMs / ms : 0.0, ms > 0 ? 100.0 * reachMs / ms : 0.0);
+        out += b;
+        if (purposes && ms > 0) {
+            out += "; purpose:";
+            for (int p = 1; p < kPurposes; ++p) {
+                if (purposeMs[size_t(p)] < ms * .005f) continue;
+                std::snprintf(b, sizeof b, " %s %.0f%%", PurposeName(Purpose(p)), 100.0 * purposeMs[size_t(p)] / ms);
+                out += b;
+            }
+            std::snprintf(b, sizeof b, " none %.0f%%", 100.0 * purposeMs[0] / ms);
+            out += b;
+        }
+        return out;
+    }
+private:
+    float mine_ = 0, foes_ = 0;
+};
+
+// The replay clone with the rework's settings: one Brain, or with split two over the same recording, the hands' owning the
+// camera, the mouse, the guards and every button but the feet's.
+class Driver {
+public:
+    // notes: Notes(db, rw), which outlives the Driver.
+    Driver(const Db& db, const Notes& notes, const Rework& rw, bool smoothMouse, float lockStrength = 0)
+        : db_(db), rw_(rw), hands_(db), feet_(db), intent_(db, rw.intent ? &notes.moves : nullptr, rw.intentTune) {
+        if (notes.phases.on()) phases_ = &notes.phases;
+        if (notes.feetNet.on()) feetNet_ = &notes.feetNet;
+        if (rw.edge > 0 && notes.footWay.size() == db.rows()) footWay_ = notes.footWay.data();
+        SetBaseWeights(kWeights);
+        Steer s;
+        s.smoothMouse = smoothMouse;
+        s.holdSwing = rw.holdSwing ? kHoldSwingStay : 1.f;
+        s.stay = StayOf(rw);
+        s.weaponGate = rw.weaponGate; s.leaveOut = rw.leaveOut; s.foeCut = rw.foeCut; s.vote = rw.vote;
+        s.eventMs = rw.eventLooks ? kEventPeekMs : 0.f;
+        s.lock = rw.lock && lockStrength > 0; s.lockStrength = lockStrength;
+        s.keepCost = true;
+        hands_.SetSteer(s);
+        s.lock = false; s.face = false;
+        feet_.SetSteer(s);
+        if (!notes.mult.empty()) { hands_.SetMult(notes.mult.data(), notes.widen); feet_.SetMult(notes.mult.data(), notes.widen); }
+        if (!notes.move.empty()) hands_.SetKinds(notes.move.data(), notes.after.data(), kMoves);   // what follows what is the weapon's
+        if (rw.purpose && !notes.purposes.label.empty()) {
+            hands_.SetLabels(notes.purposes.label.data()); feet_.SetLabels(notes.purposes.label.data());
+            chooser_ = Chooser(&notes.purposes); purposes_ = &notes.purposes;
+        }
+    }
+    Driver(const Driver&) = delete;
+    Driver& operator=(const Driver&) = delete;
+    // What each feature counts before the split and the loose weapon are worked in (kWeights unless the lab says otherwise).
+    void SetBaseWeights(const float* base) {
+        std::copy(base, base + kFeatures, one_.begin());
+        SplitWeights(base, feetW_.data(), handsW_.data());
+        oneBare_ = one_; feetBare_ = feetW_;
+        oneBare_[kLoose] = oneBare_[kLoose + 1] = feetBare_[kLoose] = feetBare_[kLoose + 1] = kLooseWeight;
+        Weigh(false);
+    }
+    const Rework& rework() const { return rw_; }
+    // The game's Lock On Strength for the camera lock (the player's own setting; 0: no lock).
+    void SetLockStrength(float strength) {
+        Steer s = hands_.steer();
+        s.lock = rw_.lock && strength > 0; s.lockStrength = strength;
+        hands_.SetSteer(s);
+    }
+    // Changes how both brains play past the settings (the lab's sweeps): f(Steer&).
+    template <class F> void EachSteer(F&& f) {
+        for (Brain* b : {&hands_, &feet_}) { Steer s = b->steer(); f(s); b->SetSteer(s); }
+    }
+    // seed: for the choices of purpose that are the player's odds (a new one each life).
+    void Reset(float yawDeg, float pitchDeg, uint32_t seed = 1) {
+        hands_.Reset(yawDeg, pitchDeg); feet_.Reset(yawDeg, pitchDeg);
+        out_ = Output{}; out_.yaw = yawDeg; out_.pitch = pitchDeg;
+        look_ = DriverLook{};
+        chooser_.Reset(seed); sinceChooseMs_ = 0;
+        hands_.SetAllow(~0u); feet_.SetAllow(~0u); hands_.SetAim(kFoePlace);
+        grab_.Reset(); intent_.Reset(); hands_.SetSort(kSortIntent, nullptr, nullptr);
+        armed_ = false; seenOnce_ = false; losses_ = 0; lost_.clear(); clockMs_ = 0; letGoSeen_ = 0; letGoAtMs_ = -1;
+    }
+    void SetTrace(bool on) { hands_.SetTrace(on); }
+    bool NeedsLook() const { return hands_.NeedsLook() || (rw_.split && feet_.NeedsLook()); }
+    void Look(const float* seen) {
+        if (rw_.keepWeapon) grab_.See(seen);
+        // The weapon has left its hand: said once (TakeLoss), with what was played just before, so a loss can be traced.
+        const bool armed = Armed(seen);
+        if (seenOnce_ && armed_ && !armed && !MeDown(seen)) {
+            ++losses_;
+            char b[360];
+            int n = std::snprintf(b, sizeof b, "left its hand at %.1f s, playing row %ld, grab presses since it came in: %u played, %u kept back", double(clockMs_ / 1000),
+                                  hands_.playing() ? long(RowOf(hands_.cursor())) : -1L, grab_.played(), grab_.hidden());
+            // keep_weapon: whether the clone let go itself, as the player did, or the weapon was knocked out (no press of its own).
+            if (rw_.keepWeapon && n > 0 && size_t(n) < sizeof b) {
+                if (letGoAtMs_ >= 0 && clockMs_ - letGoAtMs_ < kLetGoMs)
+                    std::snprintf(b + n, sizeof b - size_t(n), "; %.1f s after it played a grab press of the recording with it in hand (the player's throw, drop or sheathe; %u so far)",
+                                  double((clockMs_ - letGoAtMs_) / 1000), grab_.letGo());
+                else
+                    std::snprintf(b + n, sizeof b - size_t(n), "; no grab press of its own with it in hand just before: knocked out of its hand");
+            }
+            lost_ = b;
+        }
+        armed_ = armed; seenOnce_ = true;
+        // Empty hands and a weapon lying near: where it lies counts, for the feet of a split or for the one brain.
+        Weigh((rw_.loose || chooser_.on()) && !Armed(seen) && LooseThere(seen));
+        if (chooser_.on()) {   // what it is for now: moments of another purpose cost more, and going for a weapon it faces the weapon
+            look_.purpose = chooser_.Choose(seen, sinceChooseMs_, [&] {
+                const uint32_t fits = (rw_.split ? feet_ : hands_).Peek(seen);   // where to go is the feet's
+                return fits < db_.rows() ? Purpose(purposes_->label[fits]) : Purpose::None;
+            });
+            sinceChooseMs_ = 0;
+            hands_.SetAllow(chooser_.allow()); feet_.SetAllow(chooser_.allow());
+            hands_.SetAim(chooser_.aim());
+        }
+        if (phases_) {   // the phase of the fight now: moments of another cost more
+            const float* now = phases_->Now(seen);
+            hands_.SetSort(kSortPhase, phases_->of.data(), now); feet_.SetSort(kSortPhase, phases_->of.data(), now);
+            look_.phase = PhaseOf(seen);
+        }
+        if (feetNet_) {   // the way the net expects the feet to go: other footwork costs more, for the brain that moves them
+            feetNet_->Table(seen, footCost_.data());
+            (rw_.split ? feet_ : hands_).SetSort(kSortFeet, feetNet_->way.data(), footCost_.data());
+        }
+        if (footWay_ && clear_.known) {   // arena_edge: footwork towards a wall or a drop near it costs more, for the feet
+            EdgeTable(clear_, rw_.edge, edgeCost_.data());
+            (rw_.split ? feet_ : hands_).SetSort(kSortEdge, footWay_, edgeCost_.data());
+        }
+        const bool both = rw_.split && hands_.NeedsLook() && feet_.NeedsLook() && hands_.playing() && feet_.playing();
+        if (hands_.NeedsLook()) {
+            const uint32_t looks = hands_.looks(), moves = hands_.moves();
+            if (intent_.on()) {   // whole swings and the urge: what each kind of row costs in this look, and whether the move is held
+                hands_.SetCommit(intent_.Before(seen, hands_.playing(), hands_.cursor(), hands_.clipFrom()));
+                hands_.SetSort(kSortIntent, intent_.moves()->kind.data(), intent_.table());
+            }
+            hands_.Look(seen);
+            if (intent_.on()) { intent_.After(hands_.moves() != moves, hands_.playing(), hands_.cursor()); hands_.SetCommit(intent_.held()); }
+            if (hands_.looks() != looks || hands_.facing()) {
+                ++look_.seq;
+                look_.row = hands_.playing() ? RowOf(hands_.cursor()) : db_.rows();
+                look_.cost = hands_.lastCost(); look_.byEvent = hands_.lastLook().byEvent;
+                look_.why = hands_.facing() ? LookWhy::Facing : LookWhy::BestMatch;
+                look_.intent = intent_.on() ? intent_.state() : IntentState::Off;
+                look_.kind = intent_.on() && look_.row < db_.rows() ? intent_.moves()->KindOf(look_.row) : RowKind::Other;
+                look_.idleMs = intent_.idleMs();
+            }
+            // tip_aim: during a swing, the turn that puts the tip where the player's was against their foe's head. Not while
+            // the lock holds the camera.
+            if (rw_.tipAim > 0) tip_.Set(hands_.playing() && !hands_.locked() ? TipTurnFor(seen, db_.row(RowOf(hands_.cursor())), rw_.tipAim) : TipTurn{});
+        }
+        if (!rw_.split) return;
+        if (both) { feet_.Delay(hands_.steer().queryMs / 2); return; }   // the two look in turn from here on
+        if (feet_.NeedsLook()) { feet_.Look(seen); look_.feetRow = feet_.playing() ? RowOf(feet_.cursor()) : db_.rows(); }
+    }
+    Output Step(float dtMs, const LockAim* aim = nullptr) {
+        Output o = hands_.Step(dtMs, aim);
+        if (rw_.split) {
+            const Output f = feet_.Step(dtMs);
+            if (!hands_.facing()) {   // turning to the foe: everything is let go, the feet too
+                o.buttons = (o.buttons & ~kFootBits) | (f.buttons & kFootBits);
+                for (size_t a = 0; a < kAxisCount; ++a) if (IsMoveAxis(Axis(a))) o.axes[a] = f.axes[a];
+            }
+        }
+        if (rw_.keepWeapon) {
+            o.buttons = grab_.Filter(o.buttons, hands_.TakeGrabRises(), dtMs);
+            if (grab_.letGo() != letGoSeen_) { letGoSeen_ = grab_.letGo(); letGoAtMs_ = clockMs_; }
+        }
+        if (intent_.on()) hands_.SetCommit(intent_.Step(dtMs, hands_.playing(), hands_.cursor()));
+        clockMs_ += dtMs;
+        look_.locked = hands_.locked();
+        if (rw_.tipAim > 0) {
+            if (look_.locked || !hands_.playing()) tip_.Set(TipTurn{});
+            tip_.Step(dtMs);
+            o.yaw = std::remainder(o.yaw + tip_.yaw(), 360.f); o.pitch += tip_.pitch();
+        }
+        sinceChooseMs_ += dtMs;
+        out_ = o;
+        return o;
+    }
+    // As Brain's.
+    std::vector<uint16_t> TakeKeys() { return hands_.TakeKeys(); }
+    void ReleaseKeys() { hands_.ReleaseKeys(); grab_.Release(); intent_.Drop(); hands_.SetCommit(false); }
+    // keep_weapon and clone_intent this life (since Reset): what they did.
+    const GrabGuard& grab() const { return grab_; }
+    const Intent& intent() const { return intent_; }
+    // The last time the weapon left the clone's hand, said once ("" when it has not since the last call), and how many times.
+    std::string TakeLoss() { std::string s; s.swap(lost_); return s; }
+    uint32_t losses() const { return losses_; }
+    // What the life line adds for keep_weapon and clone_intent: "" with both off.
+    std::string LifeNote() const {
+        std::string out;
+        char b[260];
+        if (intent_.on()) {
+            const IntentCounts& c = intent_.counts();
+            std::snprintf(b, sizeof b, "; attacks: %u begun at the start (%u held whole, %u cut short, %u forced by the clock, %u finishing), %u entered half way",
+                          c.begun, c.whole, c.dropped, c.forced, c.finishes, c.enteredMid);
+            out += b;
+        }
+        if (rw_.keepWeapon) {
+            std::snprintf(b, sizeof b, "; grab presses: %u kept back, %u played (%u with a weapon in hand: the player's throws, drops, sheathes)",
+                          grab_.hidden(), grab_.played(), grab_.letGo());
+            out += b;
+        }
+        std::snprintf(b, sizeof b, "; weapon left its hand %u times", losses_);
+        return out + b;
+    }
+    float PrevTurn() const { return hands_.PrevTurn(); }
+    float PrevLook() const { return hands_.PrevLook(); }
+    uint32_t buttons() const { return out_.buttons; }
+    float guardR() const { return out_.axes[kGuardR]; }
+    float guardL() const { return out_.axes[kGuardL]; }
+    float yaw() const { return out_.yaw; }
+    float pitch() const { return out_.pitch; }
+    bool playing() const { return hands_.playing(); }
+    uint32_t cursor() const { return hands_.cursor(); }
+    float ClipMs() const { return hands_.ClipMs(); }
+    uint32_t turns() const { return hands_.turns(); }
+    uint32_t hurtMoves() const { return hands_.hurtMoves(); }
+    const LookTrace& lastLook() const { return hands_.lastLook(); }
+    const DriverLook& look() const { return look_; }
+    const Chooser& chooser() const { return chooser_; }
+    // Rows never picked (hsm_clone_veto.h Veto::data, which outlives this), and the moves playing stopped so that the next look
+    // starts others.
+    void SetVeto(const uint8_t* v) { hands_.SetVeto(v); feet_.SetVeto(v); }
+    // arena_edge: how open it is round the clone, ways taken from where its camera faces (the client looks, hsm_clone_edge.h).
+    void SetClearance(const Clearance& c) { clear_ = c; }
+    const Clearance& clearance() const { return clear_; }
+    TipAim& tipAim() { return tip_; }   // tip_aim: what it turned, for Fetch.log
+    void Stop() { hands_.Stop(); feet_.Stop(); intent_.Drop(); }
+    const Brain& hands() const { return hands_; }
+    const Brain& feet() const { return feet_; }
+    // The last row starting at or before a sample.
+    uint32_t RowOf(uint32_t sample) const { return db_.RowAt(sample); }
+private:
+    static bool IsMoveAxis(Axis a) { return a == Axis::MoveForward || a == Axis::MoveRight; }
+    void Weigh(bool bare) {
+        if (rw_.split) { hands_.SetWeights(handsW_.data()); feet_.SetWeights(bare ? feetBare_.data() : feetW_.data()); }
+        else hands_.SetWeights(bare ? oneBare_.data() : one_.data());
+    }
+    const Db& db_;
+    Rework rw_;
+    Brain hands_, feet_;
+    std::array<float, kFeatures> one_{}, oneBare_{}, handsW_{}, feetW_{}, feetBare_{};
+    Output out_;
+    DriverLook look_;
+    Chooser chooser_;
+    const Purposes* purposes_ = nullptr;
+    const Phases* phases_ = nullptr;
+    const FeetNet* feetNet_ = nullptr;
+    std::array<float, kFootWays> footCost_{};
+    const uint8_t* footWay_ = nullptr;
+    Clearance clear_;
+    std::array<float, kFootWays> edgeCost_{};
+    TipAim tip_;
+    float sinceChooseMs_ = 0;
+    GrabGuard grab_;
+    Intent intent_;
+    bool armed_ = false, seenOnce_ = false;
+    uint32_t losses_ = 0;
+    std::string lost_;
+    float clockMs_ = 0;
+    static constexpr float kLetGoMs = 1500.f;   // a loss this soon after a grab press played with the weapon in hand is that press's
+    uint32_t letGoSeen_ = 0;                    // grab_.letGo() at the last Step
+    float letGoAtMs_ = -1;                      // clockMs_ when the last such press began, -1: none
+};
+
+}  // namespace hsm::clone

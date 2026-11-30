@@ -1,0 +1,208 @@
+#include "pilot.h"
+#include "clone/hsm_fetch_menu.h"
+#include "clone_style.h"
+#include "gameplay/camera.h"
+#include "log.h"
+#include "ue/hook.h"
+#include <windows.h>
+#include <cmath>
+#include <vector>
+
+namespace fetch {
+using namespace hsm;
+using namespace hsm::ue;
+using game::Adapter;
+namespace clone = hsm::clone;
+namespace freecam = hsm::freecam;
+
+namespace {
+// What the swallow hooks read (they run on the game thread, inside ProcessEvent).
+bool g_on = false;
+UObject* g_body = nullptr;
+constexpr uint64_t kViewEveryMs = 500;   // the view is set on the camera again this often (the game may take it back)
+constexpr uint64_t kFoeEveryMs = 500;
+
+// Your fighter's keys, all let go: what you held as it was handed over must not stay held under the brain.
+void LetGoAll(Adapter& a, UObject* me) {
+    const game::ClonePress press;
+    for (size_t i = 0; i < kActionCount; ++i) {
+        const Action act = Action(i);
+        if (act != Action::ToggleCameraLock && act != Action::MiddleMouse) a.FireAction(me, act, false);
+    }
+}
+}  // namespace
+
+bool RecordingThere(const std::string& name) {
+    if (name.empty()) return false;
+    const std::wstring base = game::RecordingBase(name);
+    for (const wchar_t* ext : {L".hsmclone", L".hsmpack", L".hsmmodel"}) {
+        const DWORD at = GetFileAttributesW((base + ext).c_str());
+        if (at != INVALID_FILE_ATTRIBUTES && !(at & FILE_ATTRIBUTE_DIRECTORY)) return true;
+    }
+    return false;
+}
+
+Pilot::Pilot() = default;
+Pilot::~Pilot() { if (loader_.joinable()) loader_.detach(); }
+
+std::string Pilot::Describe() const {
+    if (!on_) return "off";
+    if (loading_) return "reading " + name_ + "...";
+    return name_ + " plays you, " + clone::PilotViewName(views_.now()) + (views_.onClone() ? " on the clone" : "");
+}
+
+void Pilot::Hook(Adapter& a, UObject* me) {
+    if (hooked_ || !a.BindInputs(me)) return;
+    hooked_ = true;
+    // Each of your fighter's input functions: dropped while it is on, on your own fighter, unless the brain presses it. Esc and
+    // the game's pause are not among them, so they always work.
+    for (const auto& kv : a.Bindings())
+        HookFunction(kv.first, [](UObject* obj, UFunction*, void*) { return clone::PilotSwallow(g_on, obj && obj == g_body, game::ClonePressing()); });
+    HSM_LOG("pilot: your fighter's %zu input functions are held while Fetch fights for you", a.Bindings().size());
+}
+
+bool Pilot::Start(Adapter& a, const Config& cfg, const std::string& own, const clone::PilotAsk& ask, clone::PilotWhy& why) {
+    (void)a;
+    why = clone::PilotMayStart(ask);
+    if (why != clone::PilotWhy::Ok) return false;
+    if (on_) return true;
+    if (loading_) return false;
+    name_ = cfg.pilotClone.empty() ? own : cfg.pilotClone;
+    Config c = cfg;
+    c.clone = name_;
+    c.blindAb.clear();
+    c.lookLog = false;
+    c.brain = clone::BrainSetting::Auto;
+    on_ = true; readySaid_ = false;
+    loading_ = true;
+    loadDone_.store(false, std::memory_order_relaxed);
+    loader_ = std::thread([this, c] {
+        auto p = std::make_unique<ClonePlayer>(ClonePlayer::Role::Pilot);
+        p->Load(c);
+        loaded_ = std::move(p);
+        loadDone_.store(true, std::memory_order_release);
+    });
+    views_.Start(cfg.pilotView);
+    cam_.Reset();
+    snap_ = true; viewAt_ = 0;
+    HSM_LOG("pilot: on: reading %s to play your fighter (%s gives it back)", name_.c_str(),
+            cfg.pilotKey ? clone::MenuKeyName(cfg.pilotKey).c_str() : "the menu's Fight for me");
+    return true;
+}
+
+void Pilot::Stop(Adapter& a, const char* how) {
+    if (!on_) return;
+    if (player_) player_->Release(a, how);
+    on_ = false; g_on = false;
+    camShown_ = false;
+    camera::EndFollowCamera(a);
+    camera::ResetViewToPawn(a);
+    if (UObject* mine = a.PlayerWillie(0)) { a.KeepAudioListener(mine); LetGoAll(a, mine); }
+    foe_ = nullptr; foeIndex_ = -1;
+    HSM_LOG("pilot: off (%s): your fighter is yours again", how);
+}
+
+// Its foe: the clone while it is in and standing, else the nearest other fighter standing.
+UObject* Pilot::Foe(Adapter& a, UObject* me, UObject* clone) {
+    if (clone && !a.IsDead(clone)) return clone;
+    const uint64_t now = GetTickCount64();
+    if (foe_ && (!a.StillValid(foe_, foeIndex_) || a.IsDead(foe_))) foe_ = nullptr;
+    if (now < foeAt_ && foe_) return foe_;
+    foeAt_ = now + kFoeEveryMs;
+    const FVector at = a.ActorLocation(me);
+    UObject* best = nullptr;
+    double bestD = 0;
+    for (UObject* w : a.AllWillies()) {
+        if (w == me || a.IsDead(w)) continue;
+        const FVector p = a.ActorLocation(w);
+        const double d = (p.x - at.x) * (p.x - at.x) + (p.y - at.y) * (p.y - at.y) + (p.z - at.z) * (p.z - at.z);
+        if (!best || d < bestD) { best = w; bestD = d; }
+    }
+    if (best && best != foe_) HSM_LOG("pilot: its foe is %s", ObjectName(best).c_str());
+    foe_ = best; foeIndex_ = best ? ObjectIndex(best) : -1;
+    return foe_;
+}
+
+void Pilot::EndCamera(Adapter& a, UObject* me) {
+    if (!camShown_) return;
+    camShown_ = false;
+    camera::ResetViewToPawn(a);
+    if (me) a.KeepAudioListener(me);
+}
+
+void Pilot::Camera(Adapter& a, UObject* me, UObject* foe, const PilotKeys& k, float dt) {
+    // Where the free camera may fly: round both fighters.
+    std::vector<freecam::Vec3> pts;
+    for (UObject* w : {me, foe}) if (w) { const FVector p = a.ActorLocation(w); pts.push_back({p.x, p.y, p.z}); }
+    const freecam::Bounds bounds = freecam::MakeBounds(pts.data(), pts.size());
+    if (k.v) {
+        views_.V();
+        HSM_LOG("pilot: view %s", clone::PilotViewName(views_.now()));
+    }
+    if (k.c) { views_.C(); snap_ = true; HSM_LOG("pilot: the camera is on %s", views_.onClone() ? "its foe" : "your fighter"); }
+    if (k.f) {
+        if (cam_.free()) { cam_.Toggle({}, bounds); views_.F(true); }
+        else {
+            freecam::Pose p;
+            if (!camShown_ || !camera::CameraPose(p)) {
+                FVector head{};
+                if (!a.BoneLocation(me, "head", head)) head = a.ActorLocation(me);
+                float yaw = 0, pitch = 0;
+                a.ControlRotation(0, yaw, pitch);
+                p.pos = {head.x, head.y, head.z}; p.yaw = yaw; p.pitch = pitch;
+            }
+            if (cam_.Toggle(p, bounds)) views_.F(true);
+            else HSM_LOG("pilot: no free flight here (nowhere to fly in)");
+        }
+        HSM_LOG("pilot: view %s", clone::PilotViewName(views_.now()));
+    }
+    if (views_.now() != clone::PilotView::Free && cam_.free()) cam_.Toggle({}, bounds);   // V out of free flight
+    if (!views_.camera()) { EndCamera(a, me); return; }
+    camera::MouseDelta m;
+    camera::ReadMouse(a, m);
+    cam_.Mouse(m.dx, m.dy);
+    cam_.Wheel(m.wheel);
+    UObject* target = views_.onClone() && foe ? foe : me;
+    cam_.OrientOnce(a.ActorYaw(target));
+    UObject* c = nullptr;
+    if (cam_.free()) {
+        cam_.Fly(k.fly, k.fast, dt, bounds);
+        c = camera::FreeCamera(a, cam_.pose());
+    } else {
+        c = camera::FollowCamera(a, target, target == me ? foe : me, snap_, dt, cam_.orbit());
+    }
+    if (!c) return;
+    const uint64_t now = GetTickCount64();
+    if (!camShown_ || snap_ || now >= viewAt_) { camera::SetViewTarget(a, c, camShown_ ? 0.f : 0.25f); viewAt_ = now + kViewEveryMs; }
+    camShown_ = true;
+    snap_ = false;
+}
+
+void Pilot::Tick(Adapter& a, UObject* me, UObject* clone, bool offline, bool fightLevel, const PilotKeys& keys, float dt) {
+    if (loading_ && loadDone_.load(std::memory_order_acquire)) {
+        loader_.join();
+        loading_ = false;
+        player_ = std::move(loaded_);
+        player_->SetMind(mind_);
+        if (on_ && !player_->ready()) {
+            HSM_LOG("pilot: %s could not be read (Fetch.log says why); your fighter stays yours", name_.c_str());
+            on_ = false;
+        }
+    }
+    if (!on_) { g_on = false; return; }
+    if (clone::PilotMustStop(on_, offline, fightLevel)) { Stop(a, offline ? "the level ended" : "a Steam lobby"); return; }
+    if (loading_ || !player_ || !me) { g_on = false; return; }
+    Hook(a, me);
+    if (!readySaid_) {
+        readySaid_ = true;
+        LetGoAll(a, me);
+        HSM_LOG("pilot: %s plays your fighter now; V first person or orbit, C its foe or you, F free flight, the wheel zooms", name_.c_str());
+    }
+    g_body = me;
+    g_on = true;
+    UObject* foe = Foe(a, me, clone);
+    player_->TickBody(a, me, foe, dt, watch_);
+    Camera(a, me, foe, keys, dt);
+}
+
+}  // namespace fetch

@@ -14,93 +14,271 @@ namespace clone = hsm::clone;
 namespace {
 constexpr ULONGLONG kScanEveryMs = 1000;
 constexpr int kZOrder = 70;            // over the HUD's own widgets
-constexpr float kWidth = 480;
+constexpr float kWindowW = 920, kValueW = 240;   // the window grows down to fit its lines
+constexpr Rgba kClear{1, 1, 1, 0};     // a button's own look: none (its frame and face are panels)
+constexpr Rgba kShade{0, 0, 0, 0.55f}; // the backdrop over the game
 
-struct Line { Box row; Text label, value; };
+// A button drawn as HSMMod's cards are: a 2 px frame round a face, coloured by hand on hover and when chosen.
+struct Card {
+    Button button;
+    Panel frame, face;
+};
+struct Line {
+    Card card;
+    Text label, help, value;
+    Fixed toggle, valueBox;
+    Panel track, knob;
+};
+struct DropRow {
+    Card card;
+    Text label, hint;
+};
+struct Drop {
+    Panel box;
+    std::array<DropRow, clone::kDropShown> items;
+    Text more;
+};
 struct Widgets {
     UClass* hudClass = nullptr;
     UObject* hud = nullptr; int32_t hudIndex = -1;
     ULONGLONG nextScan = 0, nextLive = 0;
-    bool built = false, ok = false;
+    bool built = false, ok = false;            // the HUD kit (the overlay's)
     Kit kit;
-    Fixed box;
-    std::array<Line, clone::kMenuLines> rows;
-    std::array<Text, kStatusLines> status;
-    Text title, hint;
-    Fixed bannerBox;
-    Text banner;
-    std::string bannerShown;
+    bool menuBuilt = false, menuOk = false;    // the menu's own kit, which takes clicks
+    Kit menuKit;
+    Button backdrop;
+    Fixed window;
+    Text subtitle, note, hint;
+    Panel pill;
+    Button close;
+    std::array<Card, clone::kMenuTabs> tabs;
+    std::array<Text, clone::kMenuTabs> tabText;
+    std::array<Line, clone::kMenuLines> lines;
+    std::array<Drop, clone::kTabRowsMax> drops;
+    std::array<Text, kStatusParts> status;
+    // While the menu is open: the HUD's and its root canvas's visibility, put back on close (-1: left as it was).
+    bool shown = false;
+    int hudVis = -1, rootVis = -1;
+    bool clickLogged = false;
 } w;
 uint32_t g_builds = 0;   // HudKit: one more each time the widgets are made on a HUD
+bool g_visLogged = false;
 
-Text MakeText(Box& column, float size, Rgba color, Margin pad) {
-    Text t = w.kit.MakeText();
+Text MakeText(Kit& kit, float size, Rgba color) {
+    Text t = kit.MakeText();
     if (!t) return t;
-    t.Font(size, 1, {0, 0, 0, 0.9f});
+    t.Font(size, 0);
     t.Color(color);
     t.Align(Justify::Left);
-    column.Add(t).Align(HAlign::Fill, VAlign::Top).Padding(pad);
     return t;
 }
 
-bool Build() {
+bool MakeCard(Kit& kit, Card& c, Margin pad) {
+    c.button = kit.MakeButton();
+    c.frame = kit.MakePanel();
+    c.face = kit.MakePanel();
+    if (!c.button || !c.frame || !c.face) return false;
+    c.button.Background(kClear);
+    c.button.Content(c.frame).Padding({0, 0, 0, 0}).Align(HAlign::Fill, VAlign::Fill);
+    c.frame.Color(kMenuFrame);
+    c.frame.Padding({2, 2, 2, 2});
+    c.frame.Content(c.face).Align(HAlign::Fill, VAlign::Fill);
+    c.face.Color(kMenuCard);
+    c.face.Padding(pad);
+    return true;
+}
+
+void Paint(Card& c, bool chosen, bool hovered) {
+    c.frame.Color(chosen ? kMenuAccent : hovered ? kMenuFrameHover : kMenuFrame);
+    c.face.Color(hovered ? kMenuCardHover : kMenuCard);
+}
+
+// The HUD kit: the overlay and the life card go on it. It takes no clicks.
+bool BuildHud() {
     w.built = true;
     ++g_builds;
-    w.kit = Kit(w.hud, Vis::HitTestInvisible);   // keys only: nothing here takes the mouse
-    Canvas root = w.kit.Root();
-    if (!root) { HSM_LOG("fetch: menu: UI_HUD root is not a CanvasPanel; no menu"); return false; }
+    w.kit = Kit(w.hud, Vis::HitTestInvisible);
+    if (!w.kit.Root()) { HSM_LOG("fetch: menu: UI_HUD root is not a CanvasPanel; no menu"); return false; }
     if (!ProbeFont(w.kit, w.hud)) HSM_LOG("fetch: menu: no font could be copied from the game; the menu uses the engine's own");
-    w.box = w.kit.MakeFixed();
-    w.box.Width(kWidth);
-    root.Add(w.box).Anchor({{0.5, 0.5}, {0.5, 0.5}}, {0.5, 0.5}).AutoSize().Z(kZOrder);
-    Panel frame = w.kit.MakePanel();
-    frame.Color(kMenuAccent);
+    return true;
+}
+
+bool BuildLine(Box& column, Line& l) {
+    Kit& k = w.menuKit;
+    if (!MakeCard(k, l.card, {16, 9, 14, 9})) return false;
+    column.Add(l.card.button).Align(HAlign::Fill, VAlign::Top).Padding({0, 3, 0, 3});
+    Box row = k.MakeRow();
+    Box words = k.MakeColumn();
+    l.label = MakeText(k, 17, kMenuText);
+    l.help = MakeText(k, 12, kMenuDim);
+    l.value = MakeText(k, 15, kMenuText);
+    l.toggle = k.MakeFixed();
+    l.valueBox = k.MakeFixed();
+    l.track = k.MakePanel();
+    l.knob = k.MakePanel();
+    Panel field = k.MakePanel();
+    Fixed knobBox = k.MakeFixed();
+    if (!row || !words || !l.label || !l.help || !l.value || !l.toggle || !l.valueBox || !l.track || !l.knob || !field || !knobBox) return false;
+    l.card.face.Content(row).Align(HAlign::Fill, VAlign::Center);
+    row.Add(words).Fill(1).Align(HAlign::Fill, VAlign::Center);
+    words.Add(l.label).Align(HAlign::Fill, VAlign::Top);
+    words.Add(l.help).Align(HAlign::Fill, VAlign::Top).Padding({0, 2, 0, 0});
+    l.help.Wrap(true);
+    // A toggle: a 44x24 track with an 18 px knob at its left (off) or right (on).
+    l.toggle.Width(44); l.toggle.Height(24);
+    row.Add(l.toggle).Auto().Align(HAlign::Right, VAlign::Center).Padding({16, 0, 0, 0});
+    l.toggle.Content(l.track).Align(HAlign::Fill, VAlign::Fill);
+    l.track.Padding({3, 3, 3, 3});
+    knobBox.Width(18); knobBox.Height(18);
+    l.track.Content(knobBox).Align(HAlign::Left, VAlign::Center);
+    knobBox.Content(l.knob).Align(HAlign::Fill, VAlign::Fill);
+    l.knob.Color(kMenuText);
+    // A choice or a button: its value in a 240 px field.
+    l.valueBox.Width(kValueW);
+    row.Add(l.valueBox).Auto().Align(HAlign::Right, VAlign::Center).Padding({16, 0, 0, 0});
+    l.valueBox.Content(field).Align(HAlign::Fill, VAlign::Fill);
+    field.Color(kMenuPanel);
+    field.Padding({12, 6, 12, 6});
+    field.Content(l.value).Align(HAlign::Fill, VAlign::Center);
+    return true;
+}
+
+bool BuildDrop(Box& column, Drop& d) {
+    Kit& k = w.menuKit;
+    d.box = k.MakePanel();
+    Box list = k.MakeColumn();
+    if (!d.box || !list) return false;
+    column.Add(d.box).Align(HAlign::Fill, VAlign::Top).Padding({kWindowW - 48 - kValueW - 30, 0, 0, 4});
+    d.box.Color(kMenuFrame);
+    d.box.Padding({2, 2, 2, 2});
+    d.box.Content(list).Align(HAlign::Fill, VAlign::Top);
+    for (DropRow& r : d.items) {
+        if (!MakeCard(k, r.card, {12, 5, 12, 5})) return false;
+        list.Add(r.card.button).Align(HAlign::Fill, VAlign::Top);
+        Box row = k.MakeRow();
+        r.label = MakeText(k, 15, kMenuText);
+        r.hint = MakeText(k, 12, kMenuDim);
+        if (!row || !r.label || !r.hint) return false;
+        r.card.face.Content(row).Align(HAlign::Fill, VAlign::Center);
+        row.Add(r.label).Fill(1).Align(HAlign::Fill, VAlign::Center);
+        row.Add(r.hint).Auto().Align(HAlign::Right, VAlign::Center).Padding({10, 0, 0, 0});
+    }
+    d.more = MakeText(k, 12, kMenuDim);
+    if (!d.more) return false;
+    list.Add(d.more).Align(HAlign::Fill, VAlign::Top).Padding({12, 3, 12, 3});
+    d.box.Show(false);
+    return true;
+}
+
+// The menu: built the first time it opens on each HUD, on a kit of its own whose widgets take the mouse.
+bool BuildMenu() {
+    w.menuBuilt = true;
+    w.menuKit = Kit(w.hud, Vis::Visible);
+    Kit& k = w.menuKit;
+    Canvas root = k.Root();
+    if (!root) return false;
+    ProbeFont(k, w.hud);
+    // The backdrop: the whole screen, dimmed; a click on it is a click on none of the menu.
+    w.backdrop = k.MakeButton();
+    Panel shade = k.MakePanel();
+    if (!w.backdrop || !shade) return false;
+    w.backdrop.Background(kClear);
+    root.Add(w.backdrop).Anchor({{0, 0}, {1, 1}}, {0, 0}).Offsets({0, 0, 0, 0}).Z(kZOrder);
+    w.backdrop.Content(shade).Padding({0, 0, 0, 0}).Align(HAlign::Fill, VAlign::Fill);
+    shade.Color(kShade);
+    // The window.
+    w.window = k.MakeFixed();
+    Panel frame = k.MakePanel(), back = k.MakePanel();
+    Box column = k.MakeColumn();
+    if (!w.window || !frame || !back || !column) return false;
+    w.window.Width(kWindowW);
+    root.Add(w.window).Anchor({{0.5, 0.5}, {0.5, 0.5}}, {0.5, 0.5}).AutoSize().Z(kZOrder + 1);
+    w.window.Content(frame).Align(HAlign::Fill, VAlign::Fill);
+    frame.Color(kMenuFrame);
     frame.Padding({2, 2, 2, 2});
-    w.box.Content(frame).Align(HAlign::Fill, VAlign::Top);
-    Panel back = w.kit.MakePanel();
-    back.Color(kMenuBg);
-    back.Padding({18, 12, 18, 14});
     frame.Content(back).Align(HAlign::Fill, VAlign::Fill);
-    Box column = w.kit.MakeColumn();
-    back.Content(column).Align(HAlign::Fill, VAlign::Top);
-    MakeText(column, 24, kMenuAccentInk, {0, 0, 0, 0}).Set("FETCH");
-    w.title = MakeText(column, 13, kMenuDim, {0, 0, 0, 10});
-    if (!w.title) { HSM_LOG("fetch: menu: could not make the widgets"); return false; }
-    for (int r = 0; r < clone::kMenuLines; ++r) {
-        Box row = w.kit.MakeRow();
-        if (!row) { HSM_LOG("fetch: menu: could not make the widgets"); return false; }
-        column.Add(row).Align(HAlign::Fill, VAlign::Top).Padding({0, 3, 0, 3});
-        Line& l = w.rows[size_t(r)];
-        l.row = row;
-        l.label = w.kit.MakeText();
-        l.value = w.kit.MakeText();
-        if (!l.label || !l.value) { HSM_LOG("fetch: menu: could not make the widgets"); return false; }
-        for (Text* t : {&l.label, &l.value}) t->Font(17, 1, {0, 0, 0, 0.9f});
-        l.value.Align(Justify::Right);
-        row.Add(l.label).Fill(1).Align(HAlign::Fill, VAlign::Center);
-        row.Add(l.value).Auto().Align(HAlign::Right, VAlign::Center).Padding({12, 0, 0, 0});
+    back.Color(kMenuBg);
+    back.Padding({24, 16, 24, 14});
+    back.Content(column).Align(HAlign::Fill, VAlign::Fill);
+    // Header: FETCH and a line under it; GAME PAUSED; the close button.
+    Box header = k.MakeRow(), titles = k.MakeColumn();
+    Text name = MakeText(k, 28, kMenuAccentInk);
+    w.subtitle = MakeText(k, 13, kMenuDim);
+    w.pill = k.MakePanel();
+    Text pillText = MakeText(k, 12, kBone);
+    w.close = k.MakeButton();
+    Panel closeFace = k.MakePanel();
+    Text closeText = MakeText(k, 18, kMenuText);
+    if (!header || !titles || !name || !w.subtitle || !w.pill || !pillText || !w.close || !closeFace || !closeText) return false;
+    column.Add(header).Align(HAlign::Fill, VAlign::Top).Padding({0, 0, 0, 12});
+    header.Add(titles).Fill(1).Align(HAlign::Fill, VAlign::Center);
+    titles.Add(name).Align(HAlign::Left, VAlign::Top);
+    name.Set("FETCH");
+    titles.Add(w.subtitle).Align(HAlign::Left, VAlign::Top);
+    header.Add(w.pill).Auto().Align(HAlign::Right, VAlign::Center).Padding({0, 0, 14, 0});
+    w.pill.Color(kMenuAccent);
+    w.pill.Padding({10, 4, 10, 4});
+    w.pill.Content(pillText).Align(HAlign::Center, VAlign::Center);
+    pillText.Set("GAME PAUSED");
+    header.Add(w.close).Auto().Align(HAlign::Right, VAlign::Center);
+    w.close.Background(kClear);
+    w.close.Content(closeFace).Padding({0, 0, 0, 0}).Align(HAlign::Fill, VAlign::Fill);
+    closeFace.Color(kMenuCard);
+    closeFace.Padding({12, 4, 12, 4});
+    closeFace.Content(closeText).Align(HAlign::Center, VAlign::Center);
+    closeText.Set("X");
+    // Tabs.
+    Box tabs = k.MakeRow();
+    if (!tabs) return false;
+    column.Add(tabs).Align(HAlign::Fill, VAlign::Top).Padding({0, 0, 0, 10});
+    for (int t = 0; t < clone::kMenuTabs; ++t) {
+        Card& c = w.tabs[size_t(t)];
+        if (!MakeCard(k, c, {6, 7, 6, 7})) return false;
+        tabs.Add(c.button).Fill(1).Align(HAlign::Fill, VAlign::Fill).Padding({t == 0 ? 0.f : 3.f, 0, t + 1 == clone::kMenuTabs ? 0.f : 3.f, 0});
+        Text& tx = w.tabText[size_t(t)];
+        tx = MakeText(k, 13, kMenuDim);
+        if (!tx) return false;
+        tx.Align(Justify::Center);
+        c.face.Content(tx).Align(HAlign::Center, VAlign::Center);
+        tx.Set(clone::TabName(clone::MenuTab(t)));
     }
-    for (int i = 0; i < kStatusLines; ++i) w.status[size_t(i)] = MakeText(column, 14, kMenuText, {0, i == 0 ? 12.f : 1.f, 0, 1});
-    w.hint = MakeText(column, 13, kMenuDim, {0, 10, 0, 0});
-    if (!w.hint) { HSM_LOG("fetch: menu: could not make the widgets"); return false; }
-    w.box.Show(false);
-    // The banner: a strip at the top centre, over the HUD, under the menu.
-    w.bannerBox = w.kit.MakeFixed();
-    w.bannerBox.Width(720);
-    root.Add(w.bannerBox).Anchor({{0.5, 0.0}, {0.5, 0.0}}, {0.5, 0.0}).Position({0, 24}).AutoSize().Z(kZOrder - 1);
-    Panel strip = w.kit.MakePanel();
-    strip.Color(kMenuBg);
-    strip.Padding({16, 8, 16, 8});
-    w.bannerBox.Content(strip).Align(HAlign::Fill, VAlign::Top);
-    w.banner = w.kit.MakeText();
-    if (w.banner) {
-        w.banner.Font(18, 1, {0, 0, 0, 0.9f});
-        w.banner.Color(kMenuAccentInk);
-        w.banner.Align(Justify::Center);
-        strip.Content(w.banner).Align(HAlign::Fill, VAlign::Center);
+    // The lines; a dropdown under each of the first kTabRowsMax (a tab's rows).
+    Box lines = k.MakeColumn();
+    if (!lines) return false;
+    column.Add(lines).Fill(1).Align(HAlign::Fill, VAlign::Top);
+    for (int i = 0; i < clone::kMenuLines; ++i) {
+        if (!BuildLine(lines, w.lines[size_t(i)])) return false;
+        if (i < clone::kTabRowsMax && !BuildDrop(lines, w.drops[size_t(i)])) return false;
     }
-    w.bannerBox.Show(false);
-    HSM_LOG("fetch: menu: added to UI_HUD");
+    w.note = MakeText(k, 14, kMenuWarn);
+    if (!w.note) return false;
+    column.Add(w.note).Align(HAlign::Fill, VAlign::Top).Padding({2, 4, 0, 4});
+    // Status strip: recording, clone, last life.
+    Panel strip = k.MakePanel();
+    Box parts = k.MakeRow();
+    if (!strip || !parts) return false;
+    column.Add(strip).Align(HAlign::Fill, VAlign::Bottom).Padding({0, 6, 0, 8});
+    strip.Color(kMenuPanel);
+    strip.Padding({14, 8, 14, 8});
+    strip.Content(parts).Align(HAlign::Fill, VAlign::Center);
+    static constexpr const char* kCaptions[kStatusParts] = {"RECORDING", "CLONE", "LAST LIFE"};
+    for (int i = 0; i < kStatusParts; ++i) {
+        Box part = k.MakeColumn();
+        Text cap = MakeText(k, 11, kMenuDim);
+        Text& v = w.status[size_t(i)];
+        v = MakeText(k, 14, kMenuText);
+        if (!part || !cap || !v) return false;
+        parts.Add(part).Fill(1).Align(HAlign::Fill, VAlign::Center).Padding({i ? 12.f : 0.f, 0, 0, 0});
+        part.Add(cap).Align(HAlign::Fill, VAlign::Top);
+        part.Add(v).Align(HAlign::Fill, VAlign::Top);
+        cap.Set(kCaptions[i]);
+    }
+    w.hint = MakeText(k, 12, kMenuDim);
+    if (!w.hint) return false;
+    column.Add(w.hint).Align(HAlign::Fill, VAlign::Bottom);
+    w.backdrop.Show(false);
+    w.window.Show(false);
+    HSM_LOG("fetch: menu: added to UI_HUD (mouse and keys)");
     return true;
 }
 
@@ -131,52 +309,147 @@ bool Attach() {
     }
     return true;
 }
+
+bool Ready() {
+    if (!Attach()) return false;
+    if (!w.built) w.ok = BuildHud();
+    return w.ok;
+}
+
+// A HitTestInvisible HUD or root canvas passes no click to anything under it, the menu's buttons included: while the menu is
+// open they are SelfHitTestInvisible (themselves still take no clicks; their children may).
+int Passable(UObject* widget) {
+    uint8_t* v = widget ? Field<uint8_t>(widget, "Visibility") : nullptr;
+    if (!v) return -2;
+    const int was = *v;
+    if (was == int(Vis::HitTestInvisible)) Call(widget, "SetVisibility").set<uint8_t>("InVisibility", uint8_t(Vis::SelfHitTestInvisible)).invoke();
+    return was;
+}
+void PutBack(UObject* widget, int was) {
+    if (widget && was == int(Vis::HitTestInvisible)) Call(widget, "SetVisibility").set<uint8_t>("InVisibility", uint8_t(was)).invoke();
+}
+
+void Show(bool on) {
+    if (on == w.shown) return;
+    w.shown = on;
+    UObject* root = w.menuKit.Root().get();
+    if (on) {
+        w.hudVis = Passable(w.hud);
+        w.rootVis = Passable(root);
+        if (!g_visLogged) {
+            g_visLogged = true;
+            HSM_LOG("fetch: menu: UI_HUD visibility %d, its root canvas %d (3 = passes no clicks: made 4 while the menu is open; -2 not read)",
+                    w.hudVis, w.rootVis);
+        }
+    } else {
+        PutBack(w.hud, w.hudVis);
+        PutBack(root, w.rootVis);
+        w.hudVis = w.rootVis = -1;
+    }
+    w.backdrop.Show(on);
+    w.window.Show(on);
+}
+
+void Draw(Line& l, const clone::MenuLine& m, bool hovered) {
+    l.label.Set(m.label);
+    l.label.Color(!m.enabled ? kMenuDim : m.chosen ? kBone : kMenuText);
+    l.help.Set(m.help);
+    const bool toggle = m.kind == clone::LineKind::Toggle;
+    l.toggle.Show(toggle);
+    l.valueBox.Show(!toggle && !m.value.empty());
+    if (toggle) {
+        l.track.Color(m.on ? kMenuAccent : kMenuFrame);
+        l.track.ContentAlign(m.on ? HAlign::Right : HAlign::Left, VAlign::Center);
+        l.knob.Color(m.enabled ? kMenuText : kMenuDim);
+    } else {
+        l.value.Set(m.value);
+        l.value.Color(!m.enabled ? kMenuDim : m.armed ? kMenuWarn : m.on ? kMenuOk : m.kind == clone::LineKind::Button ? kMenuAccentInk : kMenuText);
+    }
+    Paint(l.card, m.chosen, hovered && m.enabled);
+}
 }  // namespace
 
 bool MenuCanShow() { return Attach(); }
 
 bool HudKit(Kit*& kit, uint32_t& hud) {
-    if (!Attach()) return false;
-    if (!w.built) w.ok = Build();
-    if (!w.ok) return false;
+    if (!Ready()) return false;
     kit = &w.kit; hud = g_builds;
     return true;
 }
 
 bool HudStill(uint32_t hud) { return Attach() && w.built && w.ok && g_builds == hud; }
 
-void MenuTick(bool open, const MenuView& view) {
-    if (!open) { if (w.box) w.box.Show(false); return; }
-    if (!Attach()) return;
-    if (!w.built) w.ok = Build();
-    if (!w.ok) return;
-    w.box.Show(true);
-    w.title.Set(view.title);
-    for (size_t r = 0; r < w.rows.size(); ++r) {
-        Line& l = w.rows[r];
-        l.row.Show(r < view.lines.size());
-        if (r >= view.lines.size()) continue;
-        const clone::MenuLine& line = view.lines[r];
-        l.label.Set((line.chosen ? "> " : "   ") + line.label);
-        l.label.Color(line.chosen ? kMenuAccentInk : line.on ? kMenuOk : kMenuText);
-        l.value.Set(line.value);
-        l.value.Color(line.on && !view.merge ? kMenuOk : line.chosen ? kBone : kMenuText);
+MenuClick MenuTick(bool open, const MenuView& view) {
+    MenuClick click;
+    if (!open) { if (w.menuOk) Show(false); return click; }
+    if (!Ready()) return click;
+    if (!w.menuBuilt) {
+        w.menuOk = BuildMenu();
+        if (!w.menuOk) HSM_LOG("fetch: menu: could not make the menu's widgets; the keys still work, nothing is drawn");
     }
-    for (int i = 0; i < kStatusLines; ++i) w.status[size_t(i)].Set(view.status[size_t(i)]);
-    w.hint.Set(view.typing  ? std::string("Type a name   Backspace: erase   Enter: keep it   Esc: leave it")
-               : view.merge ? "W/S or arrows: choose   A/D or Enter: pick   Enter: do   Esc: back   " + view.key + ": close"
-                            : "W/S or arrows: choose   A/D: change   Enter: do   " + view.key + " or Esc: close");
-}
-
-void BannerTick(const std::string& text) {
-    if (text.empty()) {
-        if (w.bannerBox && !w.bannerShown.empty()) { w.bannerBox.Show(false); w.bannerShown.clear(); }
-        return;
+    if (!w.menuOk) return click;
+    Show(true);
+    const clone::MenuPage& p = view.page;
+    w.subtitle.Set(p.merge ? p.title : std::string("Settings are kept in Fetch.ini as you change them"));
+    w.pill.Show(view.paused);
+    auto take = [&](MenuClick::Kind kind, int index) {
+        if (click.kind == MenuClick::Kind::None) click = {kind, index};
+    };
+    // Every shown button is read each tick (a click is a press and a release over it); the first click wins.
+    for (int t = 0; t < clone::kMenuTabs; ++t) {
+        Card& c = w.tabs[size_t(t)];
+        if (c.button.Clicked()) take(MenuClick::Kind::Tab, t);
+        const bool on = !p.merge && int(p.tab) == t;
+        Paint(c, on, c.button.Hovered());
+        w.tabText[size_t(t)].Color(on ? kMenuAccentInk : c.button.Hovered() ? kMenuText : kMenuDim);
     }
-    if (!Attach()) return;
-    if (!w.built) w.ok = Build();
-    if (!w.ok || !w.banner) return;
-    if (text != w.bannerShown) { w.banner.Set(text); if (w.bannerShown.empty()) w.bannerBox.Show(true); w.bannerShown = text; }
+    for (size_t i = 0; i < w.lines.size(); ++i) {
+        Line& l = w.lines[i];
+        const bool shown = i < p.lines.size();
+        l.card.button.Show(shown);
+        if (!shown) continue;
+        const clone::MenuLine& m = p.lines[i];
+        if (l.card.button.Clicked()) {
+            if (p.merge) take(MenuClick::Kind::MergeItem, m.item);
+            else take(MenuClick::Kind::Row, int(i));
+        }
+        Draw(l, m, l.card.button.Hovered());
+    }
+    for (size_t r = 0; r < w.drops.size(); ++r) {
+        Drop& d = w.drops[r];
+        const bool shown = p.drop.open && !p.merge && int(r) == p.drop.rowIndex;
+        d.box.Show(shown);
+        if (!shown) continue;
+        for (size_t i = 0; i < d.items.size(); ++i) {
+            DropRow& it = d.items[i];
+            const bool has = i < p.drop.items.size();
+            it.card.button.Show(has);
+            if (!has) continue;
+            const int item = p.drop.first + int(i);
+            if (it.card.button.Clicked()) take(MenuClick::Kind::Item, item);
+            it.label.Set(p.drop.items[i].label);
+            it.label.Color(item == p.drop.current ? kMenuAccentInk : kMenuText);
+            it.hint.Set(p.drop.items[i].hint);
+            Paint(it.card, item == p.drop.cursor, it.card.button.Hovered());
+        }
+        const bool more = p.drop.count > int(p.drop.items.size());
+        d.more.Show(more);
+        if (more) d.more.Set(std::to_string(p.drop.first + 1) + "-" + std::to_string(p.drop.first + int(p.drop.items.size())) + " of " +
+                             std::to_string(p.drop.count) + "   Up/Down for more");
+    }
+    if (w.close.Clicked()) take(MenuClick::Kind::Close, -1);
+    if (w.backdrop.Clicked()) take(MenuClick::Kind::Away, -1);
+    w.note.Set(p.note);
+    for (int i = 0; i < kStatusParts; ++i) w.status[size_t(i)].Set(view.status[size_t(i)]);
+    w.hint.Set(view.typing ? std::string("Type a name   Backspace: erase   Enter: keep it   Esc: leave it")
+               : p.merge   ? "Up/Down: choose   Enter or a click: pick   Esc: back   Tab: next tab   " + view.key + ": close"
+                           : "Tab: next tab   Up/Down: choose a row   Left/Right or Enter: change it   " + view.key +
+                                 " or Esc: close   Or click anything");
+    if (click.kind != MenuClick::Kind::None && !w.clickLogged) {
+        w.clickLogged = true;
+        HSM_LOG("fetch: menu: first click (kind %d, %d): the mouse reaches the menu", int(click.kind), click.index);
+    }
+    return click;
 }
 
 }  // namespace fetch::ui

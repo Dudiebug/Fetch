@@ -484,7 +484,7 @@ public:
     ModelBrain(const Model& m, uint32_t seed) : m_(m), g_(seed), scratch_(m) {}
     void Reset(float yawDeg, float pitchDeg) {
         out_ = Output{}; out_.yaw = yawDeg; out_.pitch = pitchDeg;
-        playing_ = false; cursor_ = last_ = first_ = 0; hideR_ = hideL_ = 0; budgetMs_ = sinceMs_ = fixDeg_ = 0; recent_.clear(); hist_.Reset();
+        playing_ = false; cursor_ = last_ = first_ = 0; hideR_ = hideL_ = 0; budgetMs_ = sinceMs_ = fixDeg_ = givenMs_ = 0; recent_.clear(); hist_.Reset();
         events_.Reset(true);
     }
     // An event of the clone's own fight, from the clone's side (kMe: the clone), as it happens.
@@ -499,6 +499,8 @@ public:
     float pitch() const { return out_.pitch; }
     bool playing() const { return playing_; }
     uint32_t cursor() const { return cursor_; }
+    // Smooth mouse (hsm_clone.h MouseRest): a frame shorter than a recorded sample plays its share of the sample's mouse.
+    void SetSmoothMouse(bool on) { smooth_ = on; }
     // Keeps the odds of each Look (odds()): only the overlay wants them.
     void SetTrace(bool on) { trace_ = on; }
     bool tracing() const { return trace_; }
@@ -524,7 +526,7 @@ public:
         const float x = seen[kFoeX], y = seen[kFoeX + 1];
         const float d = std::hypot(x, y);
         fixDeg_ = std::isfinite(d) && d > .5f ? std::clamp(detail::Wrap((std::atan2(y, x) - clip.bearing) * 57.29578f), -kMaxTurnFixDeg, kMaxTurnFixDeg) : 0.f;
-        cursor_ = clip.first; last_ = clip.first + clip.count; playing_ = true; budgetMs_ = 0;
+        cursor_ = clip.first; last_ = clip.first + clip.count; playing_ = true; budgetMs_ = 0; givenMs_ = 0;
         hideR_ = seen[kMyReach] > 0 ? GrabMask(&m_.sample(clip.first), clip.count, kGrabRight) : 0;
         hideL_ = seen[kMyReach + 1] > 0 || seen[kMyOffhand] > .5f ? GrabMask(&m_.sample(clip.first), clip.count, kGrabLeft) : 0;
         first_ = clip.first;
@@ -541,12 +543,21 @@ public:
         for (uint32_t n = 0; playing_ && n < kMaxStepSamples && budgetMs_ >= m_.sample(cursor_).dtMs; ++n) {
             const Sample& s = m_.sample(cursor_);
             budgetMs_ -= s.dtMs;
-            for (size_t a = 0; a < kAxisCount; ++a) o.axes[a] = IsDeltaAxis(Axis(a)) ? o.axes[a] + s.axes[a] : s.axes[a];
-            o.yaw += s.dyaw; o.pitch += s.dpitch; o.buttons = s.buttons;
+            const float rest = smooth_ ? MouseRest(givenMs_, s.dtMs) : 1.f;
+            givenMs_ = 0;
+            for (size_t a = 0; a < kAxisCount; ++a) o.axes[a] = IsDeltaAxis(Axis(a)) ? o.axes[a] + s.axes[a] * rest : s.axes[a];
+            o.yaw += s.dyaw * rest; o.pitch += s.dpitch * rest; o.buttons = s.buttons;
             if (hideR_ >> (cursor_ - first_) & 1u) o.buttons &= ~(1u << kGrabRight);
             if (hideL_ >> (cursor_ - first_) & 1u) o.buttons &= ~(1u << kGrabLeft);
             if (s.end || ++cursor_ >= last_) playing_ = false;
         }
+        if (smooth_ && playing_) {   // the share of the next sample this frame's time covers
+            const Sample& s = m_.sample(cursor_);
+            const float ahead = MouseAhead(budgetMs_, givenMs_, s.dtMs);
+            for (size_t a = 0; a < kAxisCount; ++a) if (IsDeltaAxis(Axis(a))) o.axes[a] += s.axes[a] * ahead;
+            o.yaw += s.dyaw * ahead; o.pitch += s.dpitch * ahead;
+            givenMs_ = std::max(givenMs_, std::min(budgetMs_, s.dtMs));
+        } else givenMs_ = 0;
         budgetMs_ = std::min(budgetMs_, kMaxDtMs);
         o.yaw = detail::Wrap(o.yaw);
         o.pitch = std::clamp(o.pitch, -80.f, 80.f);
@@ -567,19 +578,23 @@ private:
     Output out_;
     InputHistory hist_;
     EventSense events_{true};
-    bool playing_ = false, trace_ = false;
+    bool playing_ = false, trace_ = false, smooth_ = false;
     uint32_t cursor_ = 0, last_ = 0, first_ = 0, seq_ = 0;
     int lastClip_ = -1;
     std::vector<ModelOdd> odds_;
     uint64_t hideR_ = 0, hideL_ = 0;   // the clip's samples whose grab stays out, GrabMask
     float budgetMs_ = 0, sinceMs_ = 0, fixDeg_ = 0;
+    float givenMs_ = 0;   // smooth mouse: of the sample at cursor_, the time already played
     std::deque<Moved> recent_;
 };
 
-// [clone] brain=. auto takes the better of what there is, as the held-out test found it (training/data/split/RULE.md).
+// [clone] brain=. Replay of a recording is Fetch's standard, and trained models are being phased out (the owner, 0.2.2): auto
+// plays the recording when there is one, and a model only when there is no recording of that name. The model won the one
+// held-out test, narrowly (training/data/split/TEST_RESULT.txt), and auto took it up to 0.2.1; in play the replay clone was the
+// more like its player, and the rework (hsm_clone_rework.h) is for it alone. Every .hsmmodel still loads and plays.
 enum class BrainSetting { Auto, Model, Replay };
 enum class BrainUse { None, Model, Replay };
-constexpr bool kAutoPrefersModel = true;   // it won the one test run, narrowly: training/data/split/TEST_RESULT.txt
+constexpr bool kAutoPrefersModel = false;
 inline BrainSetting ParseBrain(std::string_view s) { return s == "model" ? BrainSetting::Model : s == "replay" ? BrainSetting::Replay : BrainSetting::Auto; }
 inline BrainUse ChooseBrain(BrainSetting s, bool model, bool replay) {
     if (!model && !replay) return BrainUse::None;

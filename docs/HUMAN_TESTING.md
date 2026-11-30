@@ -340,3 +340,638 @@ On the latest game (Steam build 26615445), `record=1`, a clone of your own.
      middle mouse button, which spawns one on this build).
 107. Fight the clone of a recording made on build 26568321, and in a pre15 Fetch fight the clone of one made on this build.
      Expected: both load and play.
+
+### Half Sword build 26820056 (0.2.0) — PENDING — HUMAN TESTING
+
+On the latest game (Steam build 26820056), `record=1`, a clone of your own, Free Mode. Step 106 no longer applies: the game
+took the middle mouse spawn out again.
+
+108. Start the game. Expected in `Fetch.log`: `engine: steam-26568321 to 26820056 (UE 5.4.4 CL-2980), ...`, no `unsupported build
+     key` line, and `adapter: bound N input events` when a fight starts.
+109. Strikes. Hit a bare foe ten times with a weapon, then a foe in plate. Expected: `clone: strike: ... -> bare` lines (and
+     `gap`, `beat` or `held` on the plate) in `Fetch.log`, up to 12 a level, the menu's strike line counting them, and no
+     `clone: strikes: Deal Complex Damage has no Material Density Out to mark` line. pre16 logged none on this build. Blows
+     must hurt as they do without Fetch: with `strikes=0` the same ten hits should do the same.
+110. A weapon on the ground. Drop your weapon, or disarm the foe, and fight on near it for half a minute. Expected: the
+     recording holds a loose weapon for that play (pre16's never did on this build). `Fetch.log` has no line for it yet, so
+     send the recording.
+111. The game's own win, clone duel (`duel=1`). Start a Free Mode fight with a clone set. Expected: no win music and no slow
+     motion before the clone comes in or when it first falls; `fetch: held back the game's own win: this fight's foe is Fetch's`
+     once in `Fetch.log`. Kill the clone twice and let it come back each time: the fight goes on with no win music, and G
+     still gives up. (Superseded by step 214: the win now comes once the clone is first beaten.)
+112. The same in a training session: no win music in the countdown or between two foes, and the session's summary at the end.
+113. `hold_win=0`, clone duel. Expected: the game's win comes (music, a moment of half speed), and no `held back` line.
+114. `duel=0` with a clone, and a career fight with a clone. Expected: no `held back` line; the game wins and loses as it does
+     without Fetch.
+115. Sheathed weapons go with their fighter. Start a clone duel with Free Mode foes that carry a sheathed sidearm, and use a
+     clone whose kit has one. Kill the clone twice and let it come back. Expected: no sheathed weapon is left hanging in the
+     air or lying where a fighter was taken out (Free Mode's own at the start, the clone before each return). pre16 left
+     them on this build.
+116. Old against new. Fight a clone recorded on build 26615445 or before, then one recorded on this build, with the same
+     weapon. Say how the older one swings: the game made held weapons heavier here, and Fetch does not correct for it.
+
+### Smooth clone mouse (`smooth_mouse`) — PENDING — HUMAN TESTING
+
+A clone of your own, offline, Free Mode, `brain=replay` unless a step says otherwise. Uncap the frame rate (or set 144 or more)
+where a step asks for a high one.
+
+117. Start a clone fight. Expected in `Fetch.log`, as the clone loads: `clone: smooth_mouse=1: each frame plays its share of the
+     recorded mouse`. With `smooth_mouse=0` in `Fetch.ini`: `clone: smooth_mouse=0: the mouse plays a whole recorded sample at
+     a time`.
+118. High frame rate. Watch the clone's head and weapon for a minute, with `smooth_mouse=1` and then `smooth_mouse=0`. Expected:
+     with 1 they move on every frame, with no stutter or shiver; with 0 they may jerk in small steps. At 60 frames a second the
+     two should look about the same.
+119. Swings. The same clone, `smooth_mouse=1` against `0`. Expected: its swings are as big and as fast with either, and it hits
+     about as often. Say if one is wilder, weaker or later.
+120. Standing about. Fight it for two minutes and knock it down a few times, with each setting. Expected: with 1 it stands doing
+     nothing (no keys, no mouse) a little less, most of all near a foe on the ground. Say how often it just stands there,
+     against how you fight.
+121. Range. Fight it in the open for two minutes and watch how far off it stands while it fights, against how close you fight.
+     The lab loop put it 0 to 0.3 m from its player once its own error was taken out, so say whether in game it hangs back out
+     of reach, or crowds you, more than you do.
+122. A trained model (`brain=model`, a `.hsmmodel`). Expected: the same `smooth_mouse` line, and steps 118 and 119 hold for it
+     too.
+
+### Armour read from the game's list (0.2.0) — PENDING — HUMAN TESTING
+
+Fetch, offline, Free Mode, `record=1`. Send `Fetch.log` and `Clones/<your name>.hsmclone` after the steps. Up to pre16 every
+`clone: armour:` line said `(0 pieces)`; these check the new reader.
+
+123. Start a Free Mode fight in some armour, against a foe in armour. Expected: within a few seconds `Fetch.log` has
+     `clone: armour: me ... (N pieces)` and `clone: armour: foe ... (N pieces)` with N above 0, and an `adapter: armour <class>
+     slot=... -> ...` line for each kind of piece the first time it is seen. No `engine: map ... not read` or `adapter: armour map
+     ... not read` line. Say any part that reads wrong (mail read as plate, an open helmet read as visored).
+124. Fight naked (take everything off). Expected: `clone: armour: me ...` still lists one piece, the underwear
+     (`BP_Armor_Legs_Panties_C`), read as cloth on the legs.
+125. Take off a piece, or let one be knocked off, mid-fight. Expected: a new `clone: armour:` line within two seconds, one piece
+     fewer. Put one on (pick one up): one more.
+126. Fight a clone recorded before this version. Expected, as it loads: `clone: 100% of the recording says both fighters were
+     bare, which is the armour reader before this version: armour not known there`. It plays as it did. Then record a few
+     minutes, and fight the clone again: the line's figure drops below 100%.
+
+### The clone rework, part 1: seeing what it does (`look_log`, `blind_ab`) — PENDING — HUMAN TESTING
+
+A clone of your own, offline, Free Mode, `brain=replay`. `docs/CLONE.md`, "The rework". Send `Fetch.log` and `Fetch.looks.csv`.
+
+127. Nothing set. Start a clone fight with no rework key in `Fetch.ini`. Expected in `Fetch.log`, as the clone loads:
+     `clone: rework: off`, and a line `clone: of what it copies, N% is going nowhere ... and N% is waiting at a distance;
+     leave_out=1 leaves those out too (now: played)`. The clone fights as it did before this version: say if anything is
+     different.
+128. `look_log=1`. Fight the clone for two minutes. Expected: `clone: look_log=1: each look of the clone goes to Fetch.looks.csv`,
+     and the file next to `Fetch.log` has a header line and about five lines a second of fighting. The game runs as smoothly
+     as without it.
+129. `blind_ab=split`. Expected as the clone loads: `clone: blind_ab=split: each life of the clone has it on or off ...`. Fight
+     six lives of the clone, and after each one write down "more like me" or "less like me" before looking at anything. Then
+     read `Fetch.log`: each `clone: down` is followed by `clone: blind_ab: life N had split ON` or `OFF`, three of each in six
+     lives. Send your notes with the log.
+130. `blind_ab=nonsense`. Expected: `clone: blind_ab=nonsense is not a setting of the rework; no blind test`, and the clone
+     plays as in step 127.
+131. The panel (`=`) with `split=1`. Expected: the "now playing" line ends in `feet: ...` with a move of its own, which changes
+     about as often as the main one.
+
+### The clone rework, part 2: the fixes — PENDING — HUMAN TESTING
+
+A clone of your own, offline, Free Mode, `brain=replay`, the clone-thinking panel on (`=`). One key at a time, the others
+unset, unless a step says otherwise. `docs/CLONE.md`, "The fixes". Each step is also worth a `blind_ab=<key>` run (step 129).
+
+132. `clone_lock=1`. Expected as the clone comes in: `clone: clone_lock=1: with a guard up its camera follows you by the game's
+     lock-on rule, at Lock On Strength N (yours)` (or `the game's default: yours is off`). Walk round the clone while it holds
+     a guard up, 2 to 5 m off. Expected: it keeps facing you, as a player with the camera lock does, and the panel says
+     `camera locked`. With its guard down it turns as before. Say if it spins, shakes, looks at the ground or the sky, or
+     swings wide of you more than without the key.
+133. `clone_lock=1`, you on the ground. Fall over (or get knocked down) in front of it. Expected: `camera locked` goes while you
+     are down, as the game's own lock lets go of a fallen fighter.
+134. `clone_loose=1`. Disarm the clone, or spawn it with a weapon and knock it out of its hands, with the weapon lying a few
+     metres from it. Expected: it goes for the weapon and picks it up more often than without the key. Count tries and
+     pick-ups over ten disarms each way. Without a weapon near, it fights bare-handed as before.
+135. `weapon_gate=1`. Fight a clone whose recording has at least two weapon types (a sword and a polearm, say), with
+     `clone_weapon=` set to one of them, then the other. Expected: its moves are that weapon's (the panel's move names end in
+     that weapon type), and bare-handed it plays bare-handed moves. Say if it stands still or looks lost: that is the gate
+     with too little to play.
+136. `leave_out=1`. Expected as the clone loads: the `going nowhere ... waiting` line ends `(now: left out)`. Fight for five
+     minutes. Expected: it runs off across the map for no reason less often, and stands doing nothing at a distance less
+     often, than without the key. Count both, each way.
+137. `foe_cut=1`. Expected as the clone loads: `clone: the recorder's foe became another fighter N times inside a stretch of
+     play; foe_cut=1 ends the clip there (now: it ends)`. Fight for five minutes. Expected: it turns away from you
+     mid-fight to face nothing less often. This one matters most for a recording made with `duel=0` or in a career.
+138. `hold_swing=1`. Expected: its swings go through more often: fewer that start and stop half way. It still breaks off a
+     swing when you hit it or step right out of reach.
+139. `rework=1`. Expected as the clone loads: `clone: rework: lock, loose, weapon_gate, leave_out, foe_cut, hold_swing, split`.
+     Fight for ten minutes. Say whether it fights more like the player it was recorded from, and anything it does that it
+     did not do before. Then `blind_ab=rework` for six lives (step 129).
+140. Recording. Record a few minutes of a Free Mode fight against two or more of the game's own fighters (`duel=0`, no clone),
+     and kill one while another is near. Expected: the recording loads in this version and in pre16, and the clone made
+     from it fights as one made before.
+
+### The clone rework, part 3: choosing the moment — PENDING — HUMAN TESTING
+
+As part 2. `docs/CLONE.md`, "Choosing the moment". The lab says `split` makes the clone's input more like the player's, and can
+say nothing of how it looks: these steps are what decides whether each stays.
+
+141. `split=1`. Fight for five minutes. Expected: it moves about while it swings and guards more as the player does (it stands
+     still to swing less, and idles less). Watch for the two halves disagreeing: walking away while swinging at you, or
+     stepping in with its guard down every time. Say which you saw, and how often. Then `blind_ab=split`, six lives.
+142. `split=1` and the panel (`=`). Expected: the `feet:` move changes about as often as the main one, and not in the same
+     instant.
+143. `vote=0.5`, alone and then with `split=1`. Expected: steadier, with fewer odd one-off moves. Say if it has gone flat:
+     fewer swings, fewer key presses, or the same move again and again.
+144. `event_looks=1`. Expected: it answers a swing of yours, or being hit, a little sooner (a guard up, a step back). Every half
+     minute `Fetch.log` still says what a look takes: say if the average is over 1 ms or the game stutters.
+145. `sharpness=1`. Expected: it leans to the moves that worked for its player: more of their hits land, and it gets hit a
+     little less. It must still fight like them: say if it only ever does one thing. `blind_ab=sharpness`, six lives.
+
+### The clone rework, part 4: purpose (`clone_purpose`) — PENDING — HUMAN TESTING
+
+A clone of your own, offline, Free Mode, `brain=replay`, `clone_purpose=1`, the panel on (`=`). `docs/CLONE.md`, "Purpose".
+Try it alone first, then with `rework=1`. Send `Fetch.log` and, with `look_log=1`, `Fetch.looks.csv`.
+
+146. As the clone loads. Expected in `Fetch.log`: `clone: rework: purpose`, then `clone: purpose: the recording is N% closing,
+     N% fighting, N% fetching a weapon, N% getting up, N% holding off, N% finishing a downed foe, N% letting one be` and `clone: purpose: with empty
+     hands and a weapon lying near the player went for it N% of the time; far from the foe they were closing N% of the time`.
+     Say whether those figures sound like the player. A line `too little ... in the recording to go by` names a purpose the
+     clone will not choose.
+147. The panel. Expected: the "now playing" line ends in `purpose: closing`, `fighting`, `fetching`, `getting up`,
+     `holding off`, `finishing`, `letting a downed foe be` or `none`, and it matches what the clone is plainly doing. Next to you it says `fighting`;
+     with you on the ground near it, `finishing` or `letting a downed foe be`; with it on the ground, `getting up`.
+148. Far off. Back away to 6 m or more and stand. Expected: it either comes for you (`closing`) and keeps coming until it is
+     in reach, or holds off (`holding off`) for a second or two and then chooses again. It should not start for you and stop
+     after a step, over and over. Count how often it does over two minutes, with the key and without.
+149. Running off. Fight for five minutes. Expected: it does not run across the arena to nothing. If it does, the panel says
+     what purpose it had: write that down.
+150. A weapon on the ground. Knock its weapon out of its hands (or `clone_weapon=` a type and disarm it) with the weapon a few
+     metres off. Expected: about as often as step 146's figure says, the panel says `fetching`, the clone turns to the
+     weapon and goes to it; otherwise it fights on bare-handed. When it goes, count how often it comes back armed. A try
+     that fails ends in `purpose: none` for 8 s, and when it goes down the log says `clone: purpose: it gave up closing or
+     fetching N times this life`.
+151. Getting nowhere. Keep 6 m or more from it by backing off as fast as it comes, for a minute. Expected: `closing`, then
+     `none` after about 3 s of getting no nearer, then it chooses again 8 s later; the give-up count in the log goes up.
+152. `blind_ab=clone_purpose`, six lives, as step 129.
+
+### The clone rework, part 5: what the recorder keeps now — PENDING — HUMAN TESTING
+
+Fetch, offline, Free Mode, `record=1`. `docs/CLONE.md`, "The camera lock, the other fighters, and giving up". Send `Fetch.log`
+and the recording.
+
+153. Start recording a fight. Expected, once: `clone: recording the camera lock too (now set, Lock On Strength N), and the N
+     other fighters in the fight`, with the lock as your game has it (`not set` if you toggled it off) and your own strength.
+     The game runs as smoothly as before.
+154. `duel=0`, several of the game's own fighters. Record two minutes. Expected: the same line says how many others there
+     were. Then fight the clone of that recording (`clone=<name>`): as it loads, `clone: coverage: ... the camera lock and the
+     other fighters in N%` with N above 0, and `where it knows: the camera lock was on in N%, and other fighters were in the
+     fight in N%`. Say whether those two figures sound right for how you played.
+155. The lock off. Toggle the camera lock off in game, record three minutes of fighting with your guard up, then fight that
+     clone with `clone_lock=1`. Expected: `the camera lock was on in 0%` (or close), and the panel never says `camera
+     locked` while it plays those moves. Record three more minutes with the lock on: now it does lock while playing the new
+     ones.
+156. Giving up. Make a foe give up (beat it until it surrenders), and give up yourself once, while recording. Then load the
+     clone. Expected: `clone: coverage: how fights ended, where the events say: ... foes that gave up 1; the player ... gave
+     up 1` (plus what was there before).
+157. An older Fetch. Put a recording made by this version in a pre16 install's `Clones/` and fight its clone there. Expected:
+     it loads and fights as any recording does, with the same `N h of play` in the log as this version says.
+158. The readout. Load a clone of a recording you know well. Expected: the `clone: coverage:` lines name the weapon types you
+     recorded with about the minutes you would guess, and call thin the ones you barely used.
+
+### The clone rework, part 6: style, a downed foe, the order of moves — PENDING — HUMAN TESTING
+
+A clone of your own, offline, Free Mode, `brain=replay`. `docs/CLONE.md`, "Style" and "Purpose".
+
+159. The style lines. Load a clone of a recording you know well. Expected in `Fetch.log`: `clone: style: where its hits
+     landed: head N%, chest N%, ...`, a line on armour, `clone: style: a foe went down near it N times, and it struck the foe
+     on the ground N of them (N%)`, and up to four `after a swing ...: most often ...` lines. Say whether they describe the
+     player: where they aim, whether they finish a fighter on the ground, what they do after a swing.
+160. Armour. Record ten minutes against armoured foes on this version, hitting where the armour is not, then load the clone.
+     Expected: the armour line now reads `of its damage where the foe's armour is known, N% was on a part with armour on`,
+     with a low N. Do the same hitting plate on purpose: a high N.
+161. A downed foe, `clone_purpose=1`. Expected as the clone loads: the purpose line ends `N% finishing a downed foe, N% letting
+     one be`, and the next line ends `with a foe on the ground near they were finishing it N% of the time`. Let the clone
+     knock you down ten times (or fall over in front of it). Expected: the panel says `finishing` or `letting a downed foe
+     be`, the same one until you are up, and about as often each as the log's figure says. When it says `finishing` it comes
+     at you on the ground; when it says the other it does not strike you.
+162. `sequence=1`. Expected as the clone loads: `clone: rework: sequence 1.00`. Fight for five minutes. Expected: its swings
+     come in the player's own order (if they swing left then right, so does it, more often than without the key). Say if it
+     has become predictable, or stops mid-combination. `blind_ab=sequence`, six lives.
+
+### The clone rework, part 7: "that is not me", and a line for each life — PENDING — HUMAN TESTING
+
+A clone of your own, offline, Free Mode, `brain=replay`, `notme_key=F8`. `docs/CLONE.md`, "That is not me".
+
+163. A line for each life. Fight the clone until it goes down. Expected in `Fetch.log`, after `clone: down ...`: `clone: life
+     N: N s, N looks, N moves begun (N s each), did N body parts' worth of damage and took N, pick cost N on average, camera
+     locked N% of the time` (and `; purpose: ...` with `clone_purpose=1`). The seconds match how long it lived, and the
+     damage is about what you saw: it hurt you a lot or a little, and you it.
+164. The key. While the clone does something you would not (a swing at nothing, a walk away), press F8. Expected: it stops
+     that at once and does something else, and `Fetch.log` says `clone: not me: the move it was playing (...) is left out from
+     now on; 1 moves are, N% of what it would play`. A file `Clones/<name>.notme` appears next to the recording.
+165. It lasts. Press F8 on five moves, close the game, start it and fight the clone again. Expected as it loads: `clone: not
+     me: 5 moves are left out (N% of what it would play), from the .notme file beside the recording`. Over five minutes you
+     do not see those moves again.
+166. Taking it back. Delete `Clones/<name>.notme` and load the clone. Expected: no `clone: not me:` line as it loads, and the
+     moves come back.
+167. The recording is untouched. Before step 164 note the size of `Clones/<name>.hsmclone` (with `record=0`); after step 165
+     it is the same, and a pre16 Fetch still loads it.
+168. Nothing to stop. Press F8 with no clone in the fight, with the menu open, and while the clone lies dead. Expected: nothing
+     happens, or a `clone: not me: it is playing no move now` line; no crash.
+169. A bad key. `notme_key=P` (the game's pause key), then `notme_key=;` (the menu's). Expected: `fetch: notme_key=... is not
+     a key Fetch can use here ...; no such key`, and the menu and the pause menu work as before.
+170. A trained model (`brain=model`). Press F8. Expected: nothing happens and nothing is written.
+
+### The clone rework, part 8: fight phases and signature habits — PENDING — HUMAN TESTING
+
+A clone of your own, offline, Free Mode, `brain=replay`. `docs/CLONE.md`, "Fight phases and signature habits".
+
+171. `phases=1`. Expected as the clone loads: `clone: rework: phases 1.00` and `clone: fight phases: fresh N% even N% ahead N%
+     behind N% foe down N%`, a phase with too little marked `(too few, not held to)`. The shares look like your fights (a
+     player who wins most fights has more ahead than behind).
+172. Fight it for five minutes, getting ahead of it (hurt it more than it hurts you) and then behind. Expected: once behind it
+     fights as you do when behind (more careful, or more desperate: whichever you are), and once ahead as you do then. Say
+     whether you could tell. `blind_ab=phases`, six lives: say which lives felt more like you.
+173. `habits=1`. Expected as the clone loads: up to five `clone: signature habit: ...` lines, or `clone: signature habits: none
+     stands out`. Say whether the habits listed are yours (`the foe close, just hurt, it makes a guard 70% of the time` and
+     so on).
+174. Fight it for five minutes and set up the moments those lines name. Expected: it does what the line says, more often than
+     with `habits=0`. Say if it has become predictable. `blind_ab=habits`, six lives.
+175. `phases=1 habits=1 sharpness=1 rework=1`. Expected: the clone loads (both lines above), plays, and the `clone: life N:`
+     lines read as before; nothing stalls. Off again (`phases=0 habits=0`): no phase or habit lines, and the clone as before.
+
+### The clone rework, part 9: a net for the feet — PENDING — HUMAN TESTING
+
+A clone of your own, offline, Free Mode, `brain=replay`. `docs/CLONE.md`, "A net for the feet".
+
+176. `feet_net=1`. Expected as the clone loads: `clone: rework: feet_net 1.00` and `clone: feet net: trained in N ms on N
+     moments; it puts the player's way first N% of the time (always "..." would be N%)`. Say how long the load took against
+     `feet_net=0` (the line's ms is the training alone): a long recording should add a second or two, and the game must not
+     freeze while it trains (loading is on its own thread).
+177. Fight it for five minutes. Expected: its footwork is more like yours: it closes, backs off and circles when you would, and
+     less often walks the wrong way for the moment. Say whether you could tell. `blind_ab=feet_net`, six lives: say which
+     lives felt more like you.
+178. `feet_net=1 split=1`. Expected: as 177, and its feet and hands still go together as before (no sliding while it swings).
+179. A short recording (under two minutes of fighting) with `feet_net=1`. Expected: `clone: feet net: not trained (N moments
+     the clone plays; it wants 2000); the feet pick as without it`, and the clone plays as with `feet_net=0`.
+
+### Training sessions, part 2: disarmed and two-foes stages — PENDING — HUMAN TESTING
+
+Offline Free Mode, no clone needed. `docs/CLONE.md`, "Training sessions".
+
+180. `drill_stages=1 drill_minutes=5`, start a training session. Expected in `Fetch.log`: `drill: planning a 5 min tour from
+     ...'s recording, with disarmed and two-foes stages (drill_stages=1)`, and the plan line with `/disarmed` on the second stage
+     and `/two foes` on the fourth.
+181. The second stage. Expected: the banner says `(your weapon drops as each foe comes)`; as the foe comes, your weapon falls at
+     your feet and `drill: disarmed: 1 weapon dropped at your feet; pick one up`. You can pick it up and fight. After you beat that
+     foe, the next one comes and the weapon drops again. Say whether dropping it ever left you unable to pick it back up.
+182. The fourth stage. Expected: the banner says `, two at once`; two foes come, the second about 1.5 s after the first, to your
+     right, `drill: foe spawned: ... (the second, to your right)`. Each is replaced 3 s after it dies, and no third foe comes.
+     Free Mode's own fighters still leave. Say whether the two attack you together.
+183. After the session, `tools/hsmclone.py info` on your recording: the stages are counted as before. Load the recording in
+     Fetch 0.1.0-pre16 (or any older Fetch): it loads, and nothing is refused.
+184. `drill_stages=0` (the default): a session as before, every stage plain, one foe at a time, your weapon kept in hand.
+
+### Whom the clone fights (clone_target) — PENDING — HUMAN TESTING
+
+A clone of your own, offline, Free Mode with its own fighters in. `docs/CLONE.md`, "Whom it fights".
+
+185. `duel=1 clone_target=nearest`. Expected once the clone is in: `clone: clone_target=nearest does nothing while duel=1 (the
+     other fighters leave); it fights you`, and it fights you as before.
+186. `duel=0 clone_target=nearest`, with two or three of Free Mode's fighters in. Expected: the clone goes for the nearest of
+     them (or you, when you are nearest), with a `clone: target (nearest): now ...` line each time it turns. Walk away from it so
+     another fighter is nearer: it turns to that one within about a second, not back and forth.
+187. `clone_target=threat`. Expected: it goes for the one coming at it armed, rather than one turned away or unarmed. Say
+     whether it turns on whoever attacks it.
+188. `clone_target=weakest`. Expected: it goes for a hurt fighter over a fresh one. When the one it fights goes down and others
+     stand, it turns at once (`... now ...` line), and never to a fighter on the ground while one stands.
+189. `clone_target=player duel=0` (the default rule). Expected: it fights you as before, even with others nearer, and stands
+     off while you are dead, as before. No `target` lines.
+190. `clone_target=strongest` (not a rule). Expected: `fetch: clone_target=strongest is not one Fetch knows (player, nearest,
+     threat, weakest); it fights you`.
+
+### The clone rework, part 10: the arena's edge (arena_edge) — PENDING — HUMAN TESTING
+
+A replay clone of your own, offline, in an arena with a fence or wall you can lead it to. `docs/CLONE.md`, "The arena's edge".
+
+191. `arena_edge=1`. Expected as the clone loads: `clone: arena_edge 1.00: it looks round twice a second; ...`, and once it
+     is in, `clone: edge: open 3.0 m round it; ...` in the middle of the arena.
+192. Lead the clone to a wall or fence so it stands with it behind it, then press it. Expected: `clone: edge: a wall 0.x m
+     back` (or `back left`, `back right`), and it steps aside or forward rather than backing into the wall as often as with
+     `arena_edge=0`. Say which you saw, and whether it ever stuck facing the wall.
+193. Somewhere with a drop (a ledge, a pit, the edge of a raised floor), if a level has one. Expected: `clone: edge: a drop ...`
+     when it is near the edge, and it steps off less than with `arena_edge=0`.
+194. Fight a minute in the open with `arena_edge=1` and with `arena_edge=0`. Expected: no difference you can tell, and no
+     `edge: a wall` lines with nothing near (another fighter, a weapon on the floor or a body counts as nothing). Say if a
+     line names a wall that is not there.
+195. `blind_ab=arena_edge`, five lives or more near a wall. Expected: the life lines say `blind: on` or `off`; say which lives
+     felt like they kept off the wall before reading them.
+
+### The clone rework, part 11: finding its way (clone_path) — PENDING — HUMAN TESTING
+
+A replay clone of your own, offline, in a level with a wall, fence or building you can put between you and it. `docs/CLONE.md`,
+"Finding its way".
+
+196. `clone_path=1`. Stand behind a wall from the clone, more than 3 m off, so it cannot see you. Expected: `clone: path: the
+     foe is ... m off and out of sight; it goes round by the game's navigation, ...`, and it comes round the wall to you instead
+     of walking into it. Say whether its walk round looked like your own.
+197. Once it is round and sees you. Expected within about 2 s: `clone: path: the foe is in sight (or near); it goes straight
+     at it, as recorded`, and it fights as before.
+198. The same with `clone_path=0`. Expected: no `path` lines; it walks at the wall as before. Say how much better 196 was.
+199. In the open, a minute's fighting with `clone_path=1`. Expected: no `path` lines (or only when a body or a fence is between
+     you), and no difference you can tell.
+200. If `Fetch.log` says `nav: FindPathToLocationSynchronously is not as expected in this build; no paths` or `nav: a path has
+     no PathPoints in this build; no paths`, send the log: the clone goes as without it.
+
+### The clone rework, part 12: aiming the tip (tip_aim) — PENDING — HUMAN TESTING
+
+A replay clone of your own, armed, offline. `docs/CLONE.md`, "Aiming the tip".
+
+201. `tip_aim=1`, `clone_lock=0`. Load the clone. Expected: `clone: tip_aim 1.00: during a swing in reach its camera turns up to
+     8 degrees ...` once.
+202. Fight it for two minutes, crouching and stepping aside now and then. Expected every 30 s: `clone: tip aim: N swings aimed,
+     the camera turned X degrees on average`, with N above 0 and X under 8. Say whether its blows found you more often than with
+     `tip_aim=0`, and whether its camera ever looked like it jerked.
+203. Stand off more than 2.5 m, or fight an unarmed clone. Expected: `tip aim: no swings in reach to aim`.
+204. `tip_aim=1` with `clone_lock=1`. Expected: while the lock holds its camera, its swings look exactly as with `tip_aim=0`.
+205. `blind_ab=tip_aim`: two rounds, one with it on. Say which round's clone hit you more, and which felt more like the player,
+     before reading which was which.
+
+### Packed recordings (pack) — PENDING — HUMAN TESTING
+
+Your own recordings in `Clones/`. Keep a copy of `Clones/` first. `docs/CLONE.md`, "Packed recordings".
+
+206. `pack=1`. Start the game. Expected within a few seconds: `fetch: pack: Clones/<name>.hsmclone (... MB) packed into
+     <name>.hsmpack (... MB) ...` for each recording, about a third of the size, then `fetch: pack=1: N recordings packed, 0
+     already packed`. Each `.hsmclone` is the same size, with the same date, as before.
+207. Start the game again with no fight between. Expected: `fetch: pack=1: 0 recordings packed, N already packed`.
+208. Record a fight into a recording, quit, start again. Expected: that one recording packed again, the others already packed.
+209. `record=0`. Move a `.hsmclone` out of `Clones/` and leave its `.hsmpack`. Pick that clone in the menu and fight it. Expected: `clone: no
+     .hsmclone; Clones/<name>.hsmpack unpacked (... MB from ... MB)`, and it fights as the `.hsmclone` did. Move the `.hsmclone`
+     back after.
+210. Copy a `.hsmpack` to `Damaged.hsmpack`, cut its end off (or change a few bytes in the middle) and pick `Damaged`. Expected:
+     `clone: Clones/Damaged.hsmpack was refused: damaged`, no clone, and no crash. Delete it after.
+211. With `pack=0` (the default): no `pack` lines, and nothing new in `Clones/`.
+212. `pack=1`, `record=1`, a name of your own (`name=PackTest`). Fight a little, quit, start (it packs `PackTest`), quit. Move
+     `PackTest.hsmclone` out, fight a little more (a new, smaller one is made), quit and start. Expected: `fetch: pack:
+     Clones/PackTest.hsmpack holds more than PackTest.hsmclone, or other play; it is kept, ...`, and the `.hsmpack` is the size it
+     was. Delete the `PackTest` files after.
+
+### A fighter the game has not dressed yet (0.2.0) — PENDING — HUMAN TESTING
+
+The first 0.2.0 build crashed here: the next foe of a Free Mode fight comes in with no armour listed for a moment.
+
+213. `record=1`, no clone, Free Mode. Kill the foe and let the next one come in, three times. Expected: no crash, and for each
+     new foe a `rig: bound ...` line followed within two seconds by `clone: armour: foe ... (N pieces)`. Then the same with a
+     clone set (`clone=1`, `duel=1`): kill the clone twice and let it come back.
+
+### After the first playtest of 0.2.0 — PENDING — HUMAN TESTING
+
+Three things the first 0.2.0 playtest found. A clone of your own, offline, Free Mode, `clone=<name>`, `duel=1`.
+
+214. (From 0.5.2: steps 244 to 246 replace this one.) The win. Kill the clone. Expected: before the clone first falls, no win music (`fetch: held back the game's own win ...`);
+     within two seconds of its fall, `fetch: Fetch's foe is beaten: the game's own win is let through from here in this level`,
+     the game's win music and a moment of half speed, once. The clone still comes back and fights. Walk out of the arena, or
+     hold the give-up key: the game does not say you lost. The same in a training session, at the first foe beaten.
+215. A kit with no weapon. With `clone_weapon=kit` and a recording made in Free Mode where the game hands you your weapon.
+     Expected about 1.5 s after the clone comes in: `clone: weapon: its kit put nothing in its hands, so it is given a <type>,
+     the type its recording has the most play with ...`, and the clone holds a weapon of that type and swings it. A clone
+     whose kit does arm it: no such line, and the kit's weapon as before.
+216. A smaller recording at a high frame rate. At 120 frames a second or more, record ten minutes. Expected: the file grows by
+     about 9 MB (it was about 18), and `tools/hsmclone.py info` gives about 20 rows a second of play (rows / (hours x 3600)).
+     At 60 frames a second: as before, about 9 MB. The clone of such a recording loads in this Fetch and in pre16.
+
+### Replay is the standard (0.2.2) — PENDING — HUMAN TESTING
+
+`Clones/` with a recording and a model of the same name (`Ana.hsmclone` and `Ana.hsmmodel`), `clone=Ana`.
+
+217. `brain=auto`. Expected: `clone: Ana: replay, ...`, the rework's lines as it loads, and no `trained model` line. Up to 0.2.1
+     this played the model.
+218. `brain=model`. Expected: `clone: this is a trained model (.hsmmodel), as brain=model asks. Trained models are being phased
+     out: ...`, then `clone: Ana: model, ...`, and it fights as a model did before.
+219. Move `Ana.hsmclone` out, `brain=auto`. Expected: `clone: this is a trained model (.hsmmodel), for there is no recording of
+     that name. ...`, and the model plays. Move the recording back after.
+
+### The clone's body and "You lost" (0.3.0) — PENDING — HUMAN TESTING
+
+A clone of your own, recorded at Free Mode's build 2.0 (or any Weight over 1), offline, Free Mode, `clone=<name>`, `duel=1`.
+
+220. `clone_build` not set. As each clone comes in: `adapter: Willie_BP_C_... build kept as its player's (Weight 2.000, mass x1.50,
+     grip x2.00)` (your own Weight there), and no `build clamped` line for it. Fight ten minutes. Expected: the clone keeps its
+     weapon through binds and hits that took it from 0.2.1's clone, and its `clone: life N:` lines show damage done above 0.0
+     in most lives. Send `Fetch.log` and `Fetch.looks.csv`.
+221. `clone_build=cut`. Expected: `adapter: Willie_BP_C_... build clamped (Weight 2.000 -> 1.000, mass x1.25, grip x1.50)`, as in
+     0.2.1. `clone_build=nonsense`: `fetch: clone_build=nonsense is not one Fetch knows (player, cut); ...`, and the line of 220.
+222. The first clone of a level, before the game's win has come. Knock it out, or let it lie down a while, or hold your blade to
+     its throat. Expected: no "You lost", the game not paused, and `fetch: the clone is out of the fight: the game's own "You
+     lost" for it is stopped (N this level)` once for that clone, N counting the clones. Say what the knocked-out clone does
+     then: the game no longer marks it as given up, so it may get up and fight on. Kill it: within two seconds `fetch: Fetch's
+     foe is beaten: ...` and the game's win, once. The next clone comes and fights.
+223. Let the clone beat you. Expected: the game's own "You lost" (or its death screen), as before, and no `the clone is out`
+     line for you.
+224. A training session (`drill_minutes=5`). Knock a foe out and kill it. Expected: it counts as beaten, the next foe comes, and
+     no `the clone is out` line: a session's foes are the game's own.
+
+### Two log lines (after 0.3.0) — PENDING — HUMAN TESTING
+
+225. Fight three clones. Expected in `Fetch.log`: `adapter: hair of Willie_BP_C_... simulation off, destroyed` as each one goes,
+     and no `call: SetEnableSimulation has no param bEnable` (0.2.1's playtest log has it 60 times). `rig: Willie has no field
+     'Bend Over Extreme' (said once)` comes at most once a game start, not once a clone (285 times in 0.2.1's playtest log).
+
+### How long the clone keeps to a move (stay, 0.3.1) — PENDING — HUMAN TESTING
+
+226. `stay=0.5` with `rework=1`. Expected as the clone loads: `clone: rework: lock, loose, weapon_gate, leave_out, foe_cut,
+     hold_swing, split, stay 0.50`. Fight five lives. Expected: its `clone: life N:` lines say `moves begun (0.5 s each)` or
+     longer (0.2.1: 0.3 to 0.4 s), and its swings are played out more often. Say whether it hits harder, and whether it still
+     moves like you. `stay=nonsense` or no `stay` line: no `stay` in the rework line, and the clone plays as in 0.3.0.
+227. `blind_ab=stay`, no `stay` line. Fight ten lives without reading the log, and write down which felt harder and more like
+     you. Then read `clone: blind_ab: life N had stay ON` / `OFF` (ON is 0.5, OFF 0.75) and each life's damage done and move
+     length. Send `Fetch.log` and `Fetch.looks.csv`.
+
+### Recordings packed as they are written, and Pack old recordings (compress, 0.4.0) — PENDING — HUMAN TESTING
+
+228. Keep a copy of `Clones/` first. Start the game with a fresh `Fetch.ini` (or `compress=1`) and `record=1`. Expected:
+     `fetch: compress=1: recordings are packed as they are written`. Fight for ten minutes, with no hitches you did not have in
+     0.3.1. Expected: the recording grows by about 3 to 4 MB, not about 9, and no `clone: writing to Clones/ failed`. Fight a clone
+     of that recording: it plays as in 0.3.1.
+229. Open the menu (`;`). Expected: a "Pack old recordings" row reading `Enter: pack N to a third (originals to Clones/unpacked)`,
+     N being the recordings made before 0.4.0. Nothing in `Clones/` has changed yet. Press Enter while recording keeps play (a foe near): `Pack: not in the middle of a
+     recorded fight`. Then with no foe near, or recording off. Expected: the row
+     reads `packing X...`, then a note says what was packed; in `Fetch.log`, one `fetch: pack old: Clones/<name>.hsmclone A MB -> B MB;
+     the original is Clones/unpacked/<name>.hsmclone` per recording (about a third) and a `fetch: pack old: N packed` total.
+     `Clones/unpacked/` holds the originals, and the row then reads `all packed`. Fight each packed clone: each plays as before.
+230. Rename one packed recording in the menu and merge two packed ones. Expected: both work, and the merged clone plays. Then
+     run `python tools/hsmpack.py unblock Clones/<name>.hsmclone` on one: it writes `<name>-unpacked.hsmclone`, the same size as
+     the original in `Clones/unpacked/`. Send `Fetch.log`.
+
+### Read again between lives (reload) — PENDING — HUMAN TESTING
+
+231. `record=1`, `record_clones=1`, and `clone=` your own recording (`reload=1`, the default). Fight it, and kill it. Expected in
+     `Fetch.log` while its body lies there: `clone: reload: its recording is A MB now, B MB when it was read; reading it again
+     while the next one waits`, then `clone: reload: read again (...); the next clone plays it` and `fetch: clone now ...`. The next
+     clone comes in at most a few seconds later than in 0.3.1, and its `clone: life N:` line counts on from the one before (not 1
+     again). Say whether there is a hitch as the clone goes down, and how long the next one takes to come on this machine.
+232. Fight a clone of another player's recording (one you do not record into), and kill it twice. Expected: no `clone: reload:`
+     lines, and the next clone comes as in 0.3.1. Then `reload=0` with your own: no `clone: reload:` lines. Send `Fetch.log`.
+
+### The clone keeps its own weapon in Free Mode — PENDING — HUMAN TESTING
+
+233. Free Mode against bots (some with polearms), `clone_weapon=kit` (the default), the clone of a recording whose kit holds a
+     weapon (your own). Let several rounds restart. Expected: each clone comes in holding its kit's weapon (yours, not a bot's
+     or a generated one), and `Fetch.log` has no `its kit put nothing in its hands` line. Where the game was slow to arm it, a
+     line `clone: weapon: waited N s for its kit (...); its hands hold its kit's weapon`. Say whether the clone is ever unarmed
+     for more than a moment as it comes in.
+234. `clone_weapon=random` in the same fight. Expected: each clone holds the weapon Fetch gave it (`clone: weapon: <type> (random)`),
+     and the game does not swap it for its kit's a moment later. Send `Fetch.log`.
+
+### The clone keeps its weapon, and whole swings on the player's clock (keep_weapon, clone_intent, 0.5.0) — PENDING — HUMAN TESTING
+
+Offline, Free Mode, a clone of your own recording, `duel=1`, `brain=replay`, `rework=1`, `look_log=1`.
+
+235. `clone_intent=1`. As the clone comes in, `Fetch.log` has `clone: rework: ...` with `keep_weapon, clone_intent` in it, then
+     `clone: moves: N attacks (M on a foe down), L ms long at the median; waits between two in reach W ms at the median, X ms at
+     the 90th percentile (K waits); first attack F ms after coming into reach (J times); attacks begun within R m`, with N in the
+     hundreds, W and X under 1500, and `clone: keep_weapon: a grab key plays only as the player pressed it whole, from an empty
+     hand; it never drops or sheathes its own weapon`. A weapon type held in the recording for under 50 attacks has its own line:
+     `clone: moves: N attacks with <type>, fewer than 50: with it in hand clone_intent leaves the clone as it was`.
+236. Fight 15 minutes as you like (`keep_weapon` is on unless set to 0). Count the times the clone's weapon leaves its hands
+     without you knocking it out of them. Expected: few or none. Each `clone: life N: ...` line says `armed` 90% or more (34 to
+     85% in 0.4.0's playtest) and, in most lives, `weapon left its hand 0 times`. Each time it does leave, a line `clone: weapon:
+     left its hand at N s, playing row R, grab presses since it came in: P played, K kept back`: send those. (From 0.5.1 the
+     clone throws as the player did, so this step is replaced by 241.)
+237. `blind_ab=clone_intent`, eight lives. As it loads: `clone: blind_ab=clone_intent: ...`. Before reading the log, write down
+     for each life whether it attacked more on its own, whether its swings landed harder, and whether it felt more like you.
+     Then read each `clone: blind_ab: life N had clone_intent ON` (or `OFF`). Expected: the ON lives rated better. The ON lives'
+     lines end `; attacks: N begun at the start (H held whole, C cut short, F forced by the clock, K finishing), E entered half
+     way`, with N well above E; OFF lives have no `attacks:`. Damage done over damage taken (`did X body parts' worth of damage
+     and took Y`) at 0.4 or more in the ON lives (0.1 to 0.2 in 0.4.0's playtest). Send `Fetch.log` and `Fetch.looks.csv`
+     (its last three columns, `intent,row_kind,idle_ms`, say what the director did at each look).
+238. `clone_intent=1`. Let the clone knock you down a few times, and stay down. Expected: once it is within about 2.5 m of you it
+     strikes rather than standing by, and its life line counts `K finishing` above 0. (It walks to you no more than before.)
+     Then `clone_finish=player`: `clone: rework:` says `clone_intent (no finishing)`, it finishes as often as the recording
+     happens to, and `K finishing` is 0. (From 0.5.1 the push is as strong as the player's own habit: see 243.)
+239. Go down to the clone once and let the round end; another time leave the level with the clone standing. Expected: `clone:
+     you went down; life N of the clone goes on`, then a single `clone: life N: ...` line for that life, ending `(it went down,
+     after you did)` or `(you went down, then the fight ended)`; leaving with it standing, one line ending `(the fight ended with
+     it standing)`. Never two lines for one life, and none missing.
+240. `keep_weapon=0 clone_intent=0` with `rework=1`. Expected: no `clone: keep_weapon:` or `clone: moves:` lines, neither name in
+     `clone: rework:`, life lines with no `attacks:` or `grab presses:` (they end `weapon left its hand N times`), and the clone
+     fights as 0.4.0's did. Send `Fetch.log`.
+
+### The clone throws and drops as you did, and only then (keep_weapon, 0.5.1) — PENDING — HUMAN TESTING
+
+0.5.0's `keep_weapon` kept back every grab press begun with a weapon in hand, so the clone never threw its weapon even where its
+player did. From 0.5.1 it plays those whole; it still never plays a cut-off piece of a press, nor a pick-up of the player's with
+a weapon in its own hand. Offline, Free Mode, `duel=1`, `brain=replay`, `rework=1`, a clone of a recording in which the player
+throws their weapon now and then (your own, if you throw).
+
+241. Fight 15 minutes as you like. As it loads, `clone: keep_weapon: a grab key plays only as the player pressed it whole, and
+     with a weapon in hand only where theirs held one: ...`. Expected: the clone throws (or drops, or sheathes) its weapon now
+     and then, about as often as the recording's player did and at the same kind of moment, and not at full health with you
+     far off and nothing going on. Each time its weapon leaves its hand, `clone: weapon: left its hand at N s, ...` ends either
+     `; T s after it played a grab press of the recording with it in hand (the player's throw, drop or sheathe; L so far)` or
+     `; no grab press of its own with it in hand just before: knocked out of its hand`. Note for a few of them what you saw (a
+     throw, a drop, you knocked it out) and check it matches the line. Each `clone: life N:` line has `grab presses: K kept back,
+     P played (L with a weapon in hand: ...)`, with L above 0 in some lives if the player threw. Send `Fetch.log`.
+242. Knock the clone's weapon out of its hands a few times. Expected: each such loss says `knocked out of its hand`, and the
+     clone picks one up as often as 0.5.0's did when it is near one (its pick-ups play once its hand reads empty; it still does
+     not go and fetch one). Send `Fetch.log`.
+
+### Finishing as keen as the player was (clone_intent, 0.5.1) — PENDING — HUMAN TESTING
+
+243. `clone_intent=1`. As it loads, `clone: moves: N attacks (M on a foe down, at S% of the rate on a standing foe in reach)`.
+     Let the clone knock you down a few times and stay down. Expected: the higher S, the more often it strikes you on the
+     ground once it is within about 2.5 m, and its life lines count `K finishing` above 0; with M at 0 (S 0%) it never goes
+     for you on the ground, as its player never did. It never looks forced: no strike where the recording has nothing that
+     fits. Try a second recording (another player's, or one where you finished more or less) if you have one, and compare.
+     Send `Fetch.log`.
+
+### The win in a clone duel: quiet, and never before the clone (hold_win, 0.5.2) — PENDING — HUMAN TESTING
+
+These replace step 214. A clone of your own, offline, Free Mode, `clone=<name>`, `duel=1`, `hold_win=1` (the default).
+
+244. Kill the clone. Expected:
+     - Before it first falls, `fetch: held back the game's own win ...`.
+     - Within two seconds of its fall, `fetch: Fetch's foe is beaten: ...`, then `fetch: the clone is beaten: the level counts
+       as won, quietly (no win screen, music or slow motion ...)`.
+     - No win music and no slow motion at any time.
+     - The clone still comes back and fights.
+     - Walk out of the arena: the next fight is offered. Hold the give-up key: the game does not say you lost.
+     - The same in a training session, at the first foe beaten.
+     Send `Fetch.log`.
+245. The start. Use your largest recording (it takes longest to read). Start the game and go straight into a Free Mode fight,
+     then start a few more fights and levels. Expected: the game never says you won before the clone is in, and no
+     `fetch: the game's own win goes through (...)` line comes before the clone's first fall. If the game ever does call it won
+     early, send `Fetch.log`: that line names the cause.
+246. `hold_win=game`. Kill the clone. Expected: the game's own win screen, music and a moment of half speed, as in 0.5.1, and
+     `fetch: the game's own win goes through (hold_win=game, ...)` once. The level counts as won.
+
+### Fetch fights for you (pilot_key, 0.6.0) — PENDING — HUMAN TESTING
+
+Offline, Free Mode, a clone of your own recording, `duel=1`, everything else as it comes in a new `Fetch.ini`.
+
+247. Press F8 in the fight. Expected: `pilot: on: reading <name> to play your fighter`, then `pilot: <name> plays your fighter now;
+     ...`. Your keys and mouse no longer move your fighter; it fights the clone; the view orbits your fighter from outside.
+248. While it is on: V (first person, then orbit again), C (the orbit on the clone, then on you), F (free flight: W A S D, Space,
+     Ctrl, Shift; it stops about 10 m past the fighters; F again goes back), the mouse turns the orbit, the wheel zooms. Each gives a
+     `pilot: view ...` or `pilot: the camera is on ...` line. The sound follows the camera.
+249. F8 again. Expected: `pilot: off (...): your fighter is yours again`; the view is your own first person, your mouse turns
+     exactly as fast as before, and your keys answer at once with nothing held.
+250. Esc and the game's pause menu while it is on: both open as ever. Close them: Fetch still fights.
+251. Record with `record=1`, piloted for a minute, then fight yourself for a minute. Expected: `tools/hsmclone.py info` on your
+     recording shows only your own minute added.
+252. Let your fighter die while piloted. Expected: the game's own death and respawn; once you stand in a fight again it plays on.
+     Then a level change while piloted: `pilot: off (the level changed)`.
+253. The menu's FETCH VS FETCH tab: Fight for me on, then close the menu: it starts. Plays you set to another recording in `Clones/`:
+     that one plays you next time. `pilot_view=first`: it starts in your fighter's head. In a Steam lobby: the row reads "offline
+     only" and F8 gives `pilot: cannot start (its key): offline only`.
+254. Each life of the clone and of your piloted fighter gives a life line in `Fetch.log` (`clone:` and `pilot:`), and the life card
+     at the bottom left for 8 s. `life_card=0`: no card.
+
+### Hire your Fetch (hire_fetch, 0.6.0) — PENDING — HUMAN TESTING
+
+Progression, offline, with a recording of your own in `Clones/`.
+
+255. Go to the Fencer, Hire muscle. Expected: one of the mercenaries is named Fetch, and `hire: offered "Fetch" (was ..., id ...)`.
+     Close and open the list again, and go to the next day: still only one Fetch, never two.
+256. Hire Fetch. Expected: the game's price is paid. Quit the game and start it again: Fetch is still hired, no second one is
+     offered, and the Fencer's list has no Fetch while yours is hired.
+257. Assign it and start a fight. Expected: it comes in on your side, `hire: Fetch is in the fight (..., id ...); <name> plays it`,
+     and it fights like your recording against the enemies, never you. `hire: foe now ...` as its foe changes.
+258. Let it be knocked out or give up. Expected: no "You lost" screen and no slow motion, and `hire: Fetch gave up; the game's lose
+     screen is kept off (it is not you)`. Your own loss still works as ever.
+259. Let it die. Expected: the game removes it as any mercenary; a later visit to the Fencer offers a new Fetch.
+260. `hire_fetch=0`: the Fencer's offers are the game's own, with no Fetch in them. The menu's HIRE tab shows each change.
+
+### The menu remade, and the pause (menu_pause, 0.6.0) — PENDING — HUMAN TESTING
+
+Offline, Free Mode, a clone in the fight.
+
+261. Press `;`. Expected: the menu with its six tabs and a pointer; the game stops (the clone and you stand still) and
+     `fetch: menu open (...); the game is paused while it is open`. Close it: the game goes on, and the clone carries on from where it
+     was (no jump), with `fetch: menu closed; the game plays on`.
+262. Clicks: each tab, a switch, a dropdown and an item in it, a button, the X. Keys: Tab and Shift+Tab, W/S, A/D, Enter, Esc. Every
+     change shows at once and is in `Fetch.ini`.
+263. With the menu open: kill yourself (or let the clone), leave the level, and open the game's pause menu, each in turn. Expected:
+     the menu closes with `fetch: menu closes: ...`, and the game is not left paused and the pointer not left on screen.
+264. In a Steam lobby (with HSMMod 0.8.0-pre44 or newer): the menu opens and the game does not pause. `menu_pause=0` offline: the
+     game plays on while the menu is open.
+265. Training sessions are gone: the menu has no Training session row, and an old `Fetch.ini` with `drill=` lines loads as ever.
+
+### Your mouse after Fight for me, the pilot key, and the new clone-thinking panel (0.6.1) — PENDING — HUMAN TESTING
+
+Offline, Free Mode, a clone of your own recording, `duel=1`.
+
+266. Turn Fight for me on and off three times (F8, or the menu's row), with a death of your fighter while piloted in between.
+     Expected: after each hand-back your mouse aims as fast as your game setting, never not at all, and `Fetch.log` says
+     `pilot: your fighter's mouse sensitivity <yours> (the game's setting) and lock-on strength <yours> (the game's setting) are back`.
+     The camera lock turns as it did before.
+267. Put `notme_key=F8` (or `mind_key=F8`) in `Fetch.ini` with `pilot_key=F8`. Expected: `fetch: pilot_key=F8 is notme_key's key too;
+     Fight for me has no key (the menu's row still starts it)`, and the menu's Fight for me row says the same under it. With
+     different keys, F8 hands over again.
+268. Press `=` in a fight. Expected: the panel at the top right, as the 0.6.0 UI mock's Thinking screen. It has a red THE CLONE
+     THINKING title and `= hides`, then `Plays <name>, <time> in` with the move under it, then the purpose, the foe's distance and
+     side, and why. Below come the half disc with the 2 m and 4 m rings, the white square, and the red foe dot moving as the foe
+     moves, then up to eight moment rows (time, bar, cost) with the playing one red, and the footer. `fetch: mind: the overlay is on
+     UI_HUD (top right, mind_style=new)`. While Fetch fights for you, it shows the brain in your body.
+269. `mind_style=old`: the 0.5.x panel on the left, with the match map, as before.
+
+### The rework, event looks and whole swings on by default (0.6.2) — PENDING — HUMAN TESTING
+
+270. Delete `Fetch.ini` and start the game. Expected: the new `Fetch.ini` says `rework=1`, and as a clone loads `Fetch.log` says
+     `clone: rework: lock, loose, weapon_gate, leave_out, foe_cut, hold_swing, split, event_looks, keep_weapon, clone_intent`.
+     With `rework=0`, `event_looks=0` and `clone_intent=0` it says `clone: rework: keep_weapon`, and the clone fights as in 0.6.1's
+     defaults.

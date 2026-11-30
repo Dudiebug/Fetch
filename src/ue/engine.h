@@ -23,7 +23,7 @@ static_assert(sizeof(FTransform) == 0x60, "UE 5.4 FTransform (double, SIMD-align
 
 // Lifecycle ---------------------------------------------------------------
 bool Init();                       // build gate + engine globals; false = unsupported, stay vanilla
-uint32_t SteamBuild();             // the game's Steam build number (24185754, or 26568321 for 26568321 and 26615445, which share an exe); 0 before Init
+uint32_t SteamBuild();             // the game's Steam build number (24185754, or 26568321 for 26568321 and every build up to 26820056, which share an exe); 0 before Init
 bool SelfTest();                   // reflection layout checks; call once Kismet classes are loaded
 uint64_t BuildKey();               // PE TimeDateStamp << 32 | SizeOfImage
 void* ProcessEventAddress();
@@ -97,6 +97,13 @@ bool SetBool(UObject* obj, const std::string& property, bool value);   // handle
 // A BoolProperty's value at its value address (container + offset), bitfield bools included. False for other types.
 bool GetBoolValue(const FProperty* p, const void* value, bool& out);
 bool SetBoolValue(const FProperty* p, void* value, bool v);
+// A StructProperty's UScriptStruct (FStructProperty::Struct), or nullptr for any other property.
+UObject* PropertyStruct(const FProperty* p);
+// A map field's pairs (key and value memory each, valid until the game changes the map) and its key and value properties.
+// False, with out empty, when it is not a map, its layout does not add up for this build, or its memory looks wrong; the
+// reason is logged once per property name. True with out empty for an empty map; the properties are given then too.
+struct MapPair { const uint8_t* key; const uint8_t* value; };
+bool MapPairs(UObject* obj, const std::string& property, std::vector<MapPair>& out, FProperty** keyProp = nullptr, FProperty** valueProp = nullptr);
 
 // Parameter buffer for ProcessEvent, laid out by the function's reflected properties.
 class Call {

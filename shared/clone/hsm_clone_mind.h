@@ -29,6 +29,71 @@ inline MapPoint MapOf(float metres, float deg) {
 // Where a recorded row's fight was: how far the foe was from the player, and which way.
 inline MapPoint MapOfRow(const float* row) { return MapOf(FoeMetres(row), FoeBearingDeg(row)); }
 
+// 0.6.1's overlay: the foe on a half disc in front of the clone, out to kMapMetres. across -1 (left edge) .. 1 (right), ahead
+// 0 (level with the clone) .. 1 (kMapMetres straight ahead). behind: it is behind the clone, drawn on the base line; beyond:
+// further than kMapMetres, drawn on the edge. Not a number: straight ahead at the clone.
+struct RadarPoint { float across = 0, ahead = 0; bool behind = false, beyond = false; };
+inline RadarPoint RadarOf(float metres, float deg) {
+    RadarPoint p;
+    if (!std::isfinite(metres) || metres < 0) metres = 0;
+    if (!std::isfinite(deg)) deg = 0;
+    p.beyond = metres > kMapMetres;
+    const float r = std::min(metres, kMapMetres) / kMapMetres;
+    const float a = deg * 3.14159265f / 180.f;
+    p.across = std::clamp(r * std::sin(a), -1.f, 1.f);
+    const float ahead = r * std::cos(a);
+    p.behind = ahead < -1e-4f;   // cos(90) in float is a hair under 0
+    p.ahead = std::clamp(ahead, 0.f, 1.f);
+    return p;
+}
+
+// "ahead and left", as the overlay says which way the foe is (deg: + to the right).
+inline const char* BearingText(float deg) {
+    if (!std::isfinite(deg)) return "ahead";
+    const float d = std::fabs(std::remainder(deg, 360.f));
+    const bool right = std::remainder(deg, 360.f) > 0;
+    if (d <= 20) return "ahead";
+    if (d <= 70) return right ? "ahead and right" : "ahead and left";
+    if (d <= 110) return right ? "to the right" : "to the left";
+    if (d <= 160) return right ? "behind and right" : "behind and left";
+    return "behind";
+}
+
+// How long a moment's fit bar is drawn (0.6.1): the cheapest weighed over this one's cost, so the cheapest is the whole bar and a
+// longer bar fits better. Never under kFitMin, so a dear one still shows.
+constexpr float kFitMin = .06f;
+inline float FitOf(float cost, float cheapest) {
+    if (!std::isfinite(cost) || cost <= 0) return 1;
+    if (!std::isfinite(cheapest) || cheapest <= 0) cheapest = 0;
+    return std::clamp(cheapest / cost, kFitMin, 1.f);
+}
+
+// Where a sample is in its recording, in ms, for "Plays Ana, 14:02 in": a running total every kPlayClockStep samples, so a look
+// adds up at most that many. dt(i): sample i's length in ms.
+constexpr uint32_t kPlayClockStep = 256;
+template <class Dt> std::vector<double> PlayClockTable(uint32_t samples, Dt dt) {
+    std::vector<double> t;
+    t.reserve(samples / kPlayClockStep + 1);
+    double ms = 0;
+    for (uint32_t i = 0; i < samples; ++i) {
+        if (i % kPlayClockStep == 0) t.push_back(ms);
+        const double d = dt(i);
+        if (std::isfinite(d) && d > 0) ms += d;
+    }
+    return t;
+}
+template <class Dt> double PlayClockMs(const std::vector<double>& table, uint32_t samples, uint32_t sample, Dt dt) {
+    if (table.empty()) return 0;
+    sample = std::min(sample, samples);
+    const size_t b = std::min(size_t(sample / kPlayClockStep), table.size() - 1);
+    double ms = table[b];
+    for (uint32_t i = uint32_t(b * kPlayClockStep); i < sample && i < uint32_t((b + 1) * kPlayClockStep); ++i) {
+        const double d = dt(i);
+        if (std::isfinite(d) && d > 0) ms += d;
+    }
+    return ms;
+}
+
 inline const char* ReasonText(LookWhy w) {
     switch (w) {
         case LookWhy::BestMatch: return "best match";

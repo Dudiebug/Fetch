@@ -3,6 +3,7 @@
 #include "util/hsm_names.h"
 #include "hsm_chat.h"
 #include <windows.h>
+#include <algorithm>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
@@ -19,12 +20,12 @@ struct ScriptVm {
     uintptr_t frameStep;           // FFrame::Step(UObject* Context, RESULT_DECL): evaluates the next bytecode expression
 };
 struct BuildInfo { uint64_t key; uint32_t steam; const char* label; uintptr_t gobjects, appendString; uint32_t processEventIndex; ScriptVm vm; };
-// key = PE TimeDateStamp << 32 | SizeOfImage. Unknown key => mod disables itself. Steam build 26615445 ships 26568321's exe
-// unchanged (same key) with new Blueprints and content, so the first entry is both.
-// The two builds share every native address here: the newer one changed the game's Blueprints and content only. Code that
-// reads a Blueprint name tries the newer build's name first and the older one's after it.
+// key = PE TimeDateStamp << 32 | SizeOfImage. Unknown key => mod disables itself. Steam builds 26615445, 26641406, 26737211
+// and 26820056 ship 26568321's exe unchanged (same key) with new Blueprints and content, so the first entry is all of them.
+// They share every native address here: each changed the game's Blueprints and content only. Code that reads a Blueprint
+// name tries the newer builds' name first and the older ones' after it.
 constexpr BuildInfo kBuilds[] = {
-    {0xA54B1DAD09712000ull, 26568321, "steam-26568321/26615445 (UE 5.4.4 CL-2980)", 0x08BFD240, 0x012C1CB0, 0x4D,
+    {0xA54B1DAD09712000ull, 26568321, "steam-26568321 to 26820056 (UE 5.4.4 CL-2980)", 0x08BFD240, 0x012C1CB0, 0x4D,
      {0x014A4850, 0x014A4950, 0x6C, 0x036AF990, 0x014A4EF0}},
     {0x8EFA122909712000ull, 24185754, "steam-24185754 (UE 5.4.4 CL-2705)", 0x08BFD240, 0x012C1CB0, 0x4D,
      {0x014A4850, 0x014A4950, 0x6C, 0x036AF990, 0x014A4EF0}},
@@ -465,6 +466,63 @@ bool SetBoolValue(const FProperty* p, void* value, bool v) {
     uint8_t mask = Read<uint8_t>(p, kBoolByteMask);
     uint8_t* byte = static_cast<uint8_t*>(value) + Read<uint8_t>(p, kBoolByteOffset);
     *byte = v ? uint8_t(*byte | mask) : uint8_t(*byte & ~mask);
+    return true;
+}
+
+// ---- TMap: FMapProperty and FScriptMap, UE 5.4. A property's own data starts after FProperty (0x70): FStructProperty::Struct,
+// FMapProperty::KeyProp, ValueProp, then its FScriptMapLayout {ValueOffset; FScriptSetLayout {HashNextIdOffset, HashIndexOffset,
+// Size, ...}}. The map is a TSet of {pair, hash next id, hash index} in a TSparseArray: Data {ptr, Num, Max}, then AllocationFlags
+// (a TBitArray: 4 inline words, a heap pointer, NumBits, MaxBits), FirstFreeIndex, NumFreeIndices; then the hash. 0x50 in all.
+constexpr size_t kPropOwnData = 0x70, kMapValueProp = 0x78, kMapLayout = 0x80;
+constexpr int32_t kScriptMapSize = 0x50, kMaxMapSlots = 4096;
+
+UObject* PropertyStruct(const FProperty* p) { return p && PropertyType(p) == "StructProperty" ? Read<UObject*>(p, kPropOwnData) : nullptr; }
+
+bool MapPairs(UObject* obj, const std::string& property, std::vector<MapPair>& out, FProperty** keyProp, FProperty** valueProp) {
+    out.clear();
+    FProperty* p = obj ? FindProperty(ClassOf(obj), property) : nullptr;
+    if (!p) return false;
+    static std::mutex m;
+    static std::unordered_map<std::string, bool> told;
+    auto fail = [&](const char* why, long long a, long long b) {
+        std::lock_guard<std::mutex> lock(m);
+        if (told.size() < 64 && told.emplace(property, true).second) HSM_LOG("engine: map %s not read: %s (%lld, %lld)", property.c_str(), why, a, b);
+        out.clear();
+        return false;
+    };
+    if (PropertyType(p) != "MapProperty" || PropertySize(p) != kScriptMapSize) return fail("not a map of this engine's size", PropertySize(p), kScriptMapSize);
+    const FProperty* k = Read<const FProperty*>(p, kPropOwnData);
+    const FProperty* v = Read<const FProperty*>(p, kMapValueProp);
+    if (!k || !v || IsBadReadPtr(k, kPropOwnData) || IsBadReadPtr(v, kPropOwnData)) return fail("no key or value property", k != nullptr, v != nullptr);
+    const int32_t keySize = PropertySize(k), valueSize = PropertySize(v);
+    const int32_t valueOffset = Read<int32_t>(p, kMapLayout), hashNext = Read<int32_t>(p, kMapLayout + 4),
+                  hashIndex = Read<int32_t>(p, kMapLayout + 8), element = Read<int32_t>(p, kMapLayout + 12),
+                  stride = Read<int32_t>(p, kMapLayout + 20);   // SparseArrayLayout.Size: the element, at least a free-list link (8)
+    // What the engine builds the layout from (FScriptMap::GetScriptLayout): the value after the key, aligned; the two hash ints
+    // after the pair; the element padded to its alignment. An alignment is at most 16.
+    if (keySize <= 0 || valueSize <= 0 || valueOffset < keySize || valueOffset >= keySize + 16) return fail("value offset", valueOffset, keySize);
+    if (hashNext < valueOffset + valueSize || hashNext >= valueOffset + valueSize + 16 || hashIndex != hashNext + 4)
+        return fail("hash offsets", hashNext, hashIndex);
+    if (element < hashIndex + 4 || element >= hashIndex + 4 + 16 || element % 4) return fail("element size", element, hashIndex);
+    if (stride != std::max(element, 8)) return fail("sparse element size", stride, element);
+    const uint8_t* map = reinterpret_cast<const uint8_t*>(obj) + PropertyOffset(p);
+    const auto* data = Read<const uint8_t*>(map, 0);
+    const int32_t num = Read<int32_t>(map, 8), max = Read<int32_t>(map, 12);
+    const auto* heapBits = Read<const uint32_t*>(map, 32);
+    const int32_t numBits = Read<int32_t>(map, 40), maxBits = Read<int32_t>(map, 44), numFree = Read<int32_t>(map, 52);
+    if (num < 0 || num > max || num > kMaxMapSlots || numBits != num || maxBits < numBits || numFree < 0 || numFree > num)
+        return fail("counts", num, numFree);
+    // Before the empty map's return: a caller reads the layout off these whatever the map holds. An empty map that left them
+    // null crashed ReadArmour on a fighter the game had not dressed yet (0.2.0, the next foe of a Free Mode fight).
+    if (keyProp) *keyProp = const_cast<FProperty*>(k);
+    if (valueProp) *valueProp = const_cast<FProperty*>(v);
+    if (num == 0) return true;
+    if (!data || IsBadReadPtr(data, size_t(num) * size_t(stride))) return fail("elements unreadable", num, stride);
+    const uint32_t* bits = heapBits ? heapBits : reinterpret_cast<const uint32_t*>(map + 16);
+    if (heapBits ? IsBadReadPtr(heapBits, size_t(num + 31) / 32 * 4) : num > 128) return fail("allocation bits", num, heapBits != nullptr);
+    for (int32_t i = 0; i < num; ++i)
+        if (bits[i / 32] >> (i % 32) & 1u) out.push_back({data + size_t(i) * size_t(stride), data + size_t(i) * size_t(stride) + valueOffset});
+    if (int32_t(out.size()) != num - numFree) return fail("allocated count", int32_t(out.size()), num - numFree);
     return true;
 }
 
