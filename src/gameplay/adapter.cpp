@@ -3047,4 +3047,79 @@ uint8_t Adapter::HeldWeaponType(UObject* willie) {
     return t[0] ? t[0] : t[1];
 }
 
+namespace {
+bool AnyOnScreen(const char* cls) {
+    for (UObject* w : FindInstances(cls)) if (InViewportNow(w)) return true;
+    return false;
+}
+constexpr const char* kNextFightClick = "BndEvt__UI_NextFIght_Button_K2Node_ComponentBoundEvent_4_OnButtonClickedEvent__DelegateSignature";
+}  // namespace
+
+// Match Won is the level's game mode's (BP_HalfSwordGameMode); the screens are the game's own widgets (Willie_BP's Talk:
+// UI_WIN or UI_GiveUp; then UI_Lose and UI_NextFIght). The button's label is worked out as UI_NextFIght's GetText_0 does.
+std::vector<std::pair<std::string, std::string>> Adapter::GameKeys() {
+    std::vector<std::pair<std::string, std::string>> out;
+    UObject* cls = FindObject("InputSettings", "Class");
+    UObject* cdo = cls ? DefaultObject(reinterpret_cast<UClass*>(cls)) : nullptr;   // GetInputSettings() is the CDO
+    FProperty* keyName = StructMember(FindStruct("Key"), "KeyName");
+    if (!cdo || !keyName) return out;
+    struct Mapping { const char* array; const char* st; const char* name; };
+    for (const Mapping& m : {Mapping{"ActionMappings", "InputActionKeyMapping", "ActionName"}, Mapping{"AxisMappings", "InputAxisKeyMapping", "AxisName"}}) {
+        UObject* st = FindStruct(m.st);
+        FProperty* name = StructMember(st, m.name);
+        FProperty* key = StructMember(st, "Key");
+        struct Array { const uint8_t* data; int32_t num, max; };
+        const auto* arr = static_cast<const Array*>(FieldPtr(cdo, m.array));
+        if (!name || !key || !arr) continue;
+        const int32_t stride = (ParamsSize(reinterpret_cast<const UFunction*>(st)) + 7) & ~7;   // the struct's size, 8-aligned
+        const int32_t keyAt = PropertyOffset(key) + PropertyOffset(keyName);
+        if (stride <= 0 || stride > 256 || keyAt + int32_t(sizeof(FName)) > stride || arr->num < 0 || arr->num > 2048 || (arr->num && !arr->data)) continue;
+        for (int32_t i = 0; i < arr->num; ++i) {
+            const uint8_t* e = arr->data + size_t(i) * size_t(stride);
+            FName a{}, k{};
+            std::memcpy(&a, e + PropertyOffset(name), sizeof a);
+            std::memcpy(&k, e + keyAt, sizeof k);
+            out.emplace_back(NameToString(a), NameToString(k));
+        }
+    }
+    return out;
+}
+
+void Adapter::ReadRound(UObject* gameMode, UObject* me, bool screens, hsm::clone::RoundSeen& out) {
+    out = {};
+    bool w = false;
+    out.won = gameMode && GetBool(gameMode, "Match Won", w) && w;   // the live level's only: an old level's may linger
+    if (me) {
+        bool b = false;
+        out.youDead = GetBool(me, "DED", b) && b;
+        const bool fallen = GetBool(me, "Fallen", b) && b;
+        const double* c = Field<double>(me, "Consciousness");
+        out.youStanding = !out.youDead && !fallen && !(c && *c <= 0.0);
+    }
+    if (!screens) return;
+    out.winScreen = AnyOnScreen("UI_WIN_C");
+    out.giveUpScreen = AnyOnScreen("UI_GiveUp_C");
+    out.loseScreen = AnyOnScreen("UI_Lose_C");
+    out.nextMenu = AnyOnScreen("UI_NextFIght_C");
+    if (out.nextMenu) {
+        UObject* gi = GameInstance();
+        const int32_t* won = gi ? Field<int32_t>(gi, "Rounds Won") : nullptr;
+        const int32_t* need = gi ? Field<int32_t>(gi, "Rounds to WIn") : nullptr;
+        out.nextIsNext = won && need && hsm::clone::NextFightSaysNext(FreeModeActive(), CareerGameMode(), *won, *need);
+    }
+}
+
+bool Adapter::ClickNextFight(std::string& how) {
+    for (UObject* w : FindInstances("UI_NextFIght_C")) {
+        if (!InViewportNow(w)) continue;
+        UFunction* fn = FindFunction(ClassOf(w), kNextFightClick);
+        if (!fn) { how = "UI_NextFIght has no Next Fight click event on this build"; return false; }
+        if (!Call(w, fn).invoke()) { how = "the Next Fight click event did not run"; return false; }
+        how = "UI_NextFIght's Next Fight";
+        return true;
+    }
+    how = "no next-fight menu on screen";
+    return false;
+}
+
 }  // namespace hsm::game

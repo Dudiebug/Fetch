@@ -43,8 +43,10 @@ The first start writes `Fetch.ini` next to the exe and logs to `Fetch.log`. This
 | `mind_key==` | The key that shows or hides it in game: `=` by default, or a letter, a digit, F1 to F12 or `;`. `0`: no key. |
 | `mind_style=new` | The clone-thinking panel top right, with the foe on a half disc (0.6.1). `old`: 0.5.x's panel on the left, with the match map. |
 | `pilot_key=F8` | Offline, in a fight: Fetch fights for you, and the same key gives your fighter back ([Fetch fights for you](#fetch-fights-for-you-f8), 0.6.0). A letter, a digit, F1 to F12 or `;`; not P, the menu's key, `mind_key` or `notme_key`. A key it cannot use is named in `Fetch.log` with the key it clashes with, and on the menu's Fight for me row. `0`: no key (the menu's Fight for me still works). |
+| `pilot_view_key=V`, `pilot_target_key=C`, `pilot_free_key=` (X) | The camera's keys while Fetch fights for you (0.7.1-beta2): first person or the orbit, on its foe or on you, free flight. Free flight was on F before, which is the game's slow-motion key. The same kinds of keys as `pilot_key`; `0`: no key. If `pilot_free_key` is empty or not in `Fetch.ini` and X turns out to be one of the game's keys, free flight moves to the first of Z, J, L, O, I, U that is free, and `Fetch.log` says so. The menu's KEYS tab sets all of these. |
 | `pilot_clone=` | The recording that fights in your body, a name in `Clones/`. Empty: your own. |
 | `pilot_view=orbit` | The view as Fetch takes over: `orbit` watches from outside, `first` stays in your fighter's head. |
+| `pilot_rounds=off` | While Fetch fights for you, what happens as a round ends ([Rounds](#rounds-while-fetch-fights-for-you), 0.7.1): `off`, you hold G yourself; `next`, Fetch ends the round and starts the next one; `menu`, Fetch ends the round and leaves the next-fight menu up for you. |
 | `hire_fetch=1` | Offline, the Fencer's Hire muscle lists a mercenary for each recording in `Clones/`, under its name, and once hired it fights at your side with that recording ([Hire your Fetches](#hire-your-fetches), 0.6.3). `0`: the game's own offers, untouched. |
 | `life_card=1` | For 8 s after a life of the clone (or of Fetch fighting for you, or of the hired Fetch) ends, a card with its figures ([The life card](#the-life-card)). `0`: none. |
 | `menu_pause=1` | Offline, the game pauses while the Fetch menu is open (0.6.0). `0`: it plays on, as before. |
@@ -55,16 +57,17 @@ In a fight, press `;` (the key right of L on a US keyboard). A panel opens in th
 it. While it is open, your keys and mouse go to it, not to your fighter. Offline, the game pauses until it closes (`menu_pause=1`,
 the default, 0.6.0; below).
 
-The rows are in six tabs:
+The rows are in these tabs:
 
 | Tab | Rows |
 |---|---|
 | FIGHT | **Clone to fight**: the clones in `Clones/` (and none); the new one is read in the background, then replaces the one in the fight. **Clone brain**: `auto`, `model` or `replay`, as `brain=` (`auto` and `replay` play the recording, `model` a trained model, being phased out). **Clone's weapon**: as `clone_weapon=`, taken by the next clone that comes in. **One on one**: as `duel=`. **Bring the clone back**: the clone leaves the fight, and a new one comes about 3 s later. |
-| FETCH VS FETCH | **Fight for me**: on hands your fighter to a recording, against the clone, as `pilot_key` does (below). **Plays you**: as `pilot_clone=`. **View at hand-over**: as `pilot_view=`. |
+| FETCH VS FETCH | **Fight for me**: on hands your fighter to a recording, against the clone, as `pilot_key` does (below). **Plays you**: as `pilot_clone=`. **View at hand-over**: as `pilot_view=`. **Rounds**: as `pilot_rounds=`. |
 | HIRE | **Offer your recordings at the Fencer**: as `hire_fetch=`. Under it, which recordings are for hire or hired now ([Hire your Fetches](#hire-your-fetches)). |
 | RECORD | **Record my fighting**: on or off (off writes what was kept first). **Record to**: your own recording (your Steam name), each recording in `Clones/`, or New..., which types a name. The next fight goes into the one chosen. **Rename this recording**: types a new name for the one chosen in Record to. |
 | RECORDINGS | **Merge recordings**: a page that merges recordings into one new clone (below). **Pack old recordings**: packs each recording in `Clones/` made before 0.4.0 (or with `compress=0`) to about a third of its size, the originals kept in `Clones/unpacked/` ([Packed recordings](#packed-recordings)). |
 | SHOW | **Show the clone thinking**: as `show_mind=` (`=` does the same outside the menu). **Life results**: as `life_card=`. **Pause the game while this is open**: as `menu_pause=`. |
+| KEYS | Every Fetch key (0.7.1-beta2): **Menu**, **Thinking overlay**, **Not me**, **Fight for me**, **Camera view**, **Camera on foe or you**, **Free camera**. Enter (or a click) on a row waits for a key: a letter, a digit, F1 to F12, `;` or `=`. Esc leaves it as it was; Backspace sets no key (not for the menu, so it can always be opened again). A key that is already another Fetch key, P, W A S D, or one of the game's own keys (read from the game, with your rebinds) is refused, and the reason is shown, for example `Free camera: F is the game's SloMo key`. Otherwise it applies at once and is written to `Fetch.ini`. |
 
 A setting that is on or off is a switch, one with a list of choices has a dropdown, and one that does something once is a button.
 Under the tab each row says what it does.
@@ -194,10 +197,10 @@ recording is your own; `pilot_clone=` (the menu's Plays you) picks any one in `C
   is there.
 - **The camera.** It starts as `pilot_view=` says: `orbit` (the default) circles your fighter from outside, `first` stays in its
   head. While it is on:
-  - **V** switches between first person and orbit;
-  - **C** turns the orbit on the foe, or back on your fighter;
-  - **F** flies the camera freely (W A S D, Space up, Ctrl down, Shift faster), within about 10 m of the two fighters; F again goes
-    back to the view before it;
+  - **V** (`pilot_view_key`) switches between first person and orbit;
+  - **C** (`pilot_target_key`) turns the orbit on the foe, or back on your fighter;
+  - **X** (`pilot_free_key`; F before 0.7.1-beta2) flies the camera freely (W A S D, Space up, Ctrl down, Shift faster), within
+    about 10 m of the two fighters; X again goes back to the view before it. F is the game's slow motion again;
   - the mouse turns the orbit and the wheel zooms it.
   The game's sound follows the camera. At the hand-back the view is your fighter's own again, and your mouse is as it was.
 - **Your mouse at the hand-back** (0.6.1). Your fighter's mouse sensitivity, invert, and lock-on strength are set from the game's own
@@ -210,10 +213,26 @@ recording is your own; `pilot_clone=` (the menu's Plays you) picks any one in `C
 - It starts only offline, in a fight level, with the menu closed, and with you standing. When it cannot, `Fetch.log` says why:
   `pilot: cannot start (its key): offline only`, `only in a fight level`, `not while you are down`, or `no recording to play you: record
   a fight first, or choose one in Plays you`. Set from the menu, it starts as the menu closes.
+- **Holding G is yours** (0.7.1): the game's Talk key still declares the win or gives up while Fetch fights for you.
+
+### Rounds while Fetch fights for you
+
+`pilot_rounds=` (the menu's Rounds, on FETCH VS FETCH) ends each round the game's own way, by holding G for you:
+
+- **After a win**, standing or down (so long as you are alive), it waits 2 s and then holds G. The win screen comes up, then the next-fight menu.
+- **Down for 10 s** but alive, so the brain cannot fight on: it holds G, and the give-up screen fills. When you die, the game
+  ends the round itself.
+- **`menu`** stops there: the next-fight menu is yours to pick from.
+- **`next`** also clicks Next Fight. At the end of a run the menu offers the reward or the tavern instead, and that stays yours.
+- **Either way**, once the next round's level is in, Fetch fights for you again. A level that is not a fight (the tavern) gives
+  your fighter back. F8 stops it as usual.
+
+G is let go once a screen shows, or after 6 s if none does. `Fetch.log` says each step, for example
+`pilot: rounds: declared the win for you: holding G` or `pilot: rounds: clicked UI_NextFIght's Next Fight: on to the next round`.
 - It stops by itself when the level changes, the fight level ends, or you join a Steam lobby. If you die while it is on, the game's
   own death goes as ever; once you are back on your feet in a fight it plays on.
 - `Fetch.log`: `pilot: on: reading ... to play your fighter`, `pilot: ... plays your fighter now; V first person or orbit, C its
-  foe or you, F free flight, the wheel zooms`, `pilot: its foe is ...`, `pilot: view ...`, and `pilot: off (...): your fighter is
+  foe or you, X free flight, the wheel zooms` (with your keys), `pilot: its foe is ...`, `pilot: view ...`, and `pilot: off (...): your fighter is
   yours again`. Its lives get life lines as the clone's do, starting `pilot:` rather than `clone:`.
 - `pilot_key=0`: no key; the menu's row still turns it on. A key it cannot use is named with the reason, for example `fetch:
   pilot_key=F8 is notme_key's key too; Fight for me has no key (the menu's row still starts it)`. The reason is also shown under

@@ -57,8 +57,13 @@ struct Config {
     bool lifeCard = true;     // life_card=: a card with each clone life's figures, for a few seconds after it ends
     int pilotKey = 0x77;      // pilot_key=: Fetch fights in your body against the clone (F8); 0: no key
     std::string pilotNoKey;   // why pilot_key= was refused, for the menu ("F8 (notme_key's key too)"); empty: it was not
+    int viewKey = 'V';        // pilot_view_key=: first person or the orbit while it fights for you; 0: no key
+    int targetKey = 'C';      // pilot_target_key=: the camera on its foe or on you; 0: no key
+    int freeKey = 'X';        // pilot_free_key=: free flight (F until 0.7.1-beta1, the game's SloMo key); 0: no key
+    bool freeKeySet = false;  // pilot_free_key= is in Fetch.ini: a clash with the game's keys is said, not moved
     std::string pilotClone;   // pilot_clone=: the recording that plays your body; empty: your own
     uint8_t pilotView = 0;    // pilot_view=: the view at hand-over (hsm_fetch_menu.h kPilotViews: orbit, first)
+    uint8_t pilotRounds = 0;  // pilot_rounds=: what it does as a round ends (hsm_pilot.h PilotRounds: off, next, menu)
     bool hireFetch = true;    // hire_fetch=: one of the Fencer's mercenaries for hire is Fetch
     bool onlineDb = true;     // online_db=: the menu's ONLINE tab (fetch.dudiebug.net)
     std::string onlineDbUrl;  // online_db_url=: another server, for testing; empty: https://fetch.dudiebug.net

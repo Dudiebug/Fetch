@@ -100,13 +100,23 @@ constexpr char kDefaultIni[] =
     "; mind_key== shows or hides it in game (the = key): a letter, a digit, F1 to F12, ; or =. 0: no key.\r\n"
     "mind_key==\r\n"
     "; pilot_key=F8: Fetch fights for you: offline, a recording plays your own fighter against the clone, and a camera watches\r\n"
-    "; (V: first person or the orbit, C: on its foe or on you, F: free flight with W A S D, Space and Ctrl, the wheel zooms).\r\n"
-    "; The key again gives your fighter back. 0: no key.\r\n"
+    "; (its keys below). The key again gives your fighter back. 0: no key.\r\n"
     "pilot_key=F8\r\n"
+    "; The camera's keys while it fights for you: pilot_view_key first person or the orbit, pilot_target_key on its foe or on you,\r\n"
+    "; pilot_free_key free flight with W A S D, Space and Ctrl (the wheel zooms). A letter, a digit, F1 to F12, ; or =. 0: no key.\r\n"
+    "; pilot_free_key empty: X, or if X is one of the game's keys the first of Z J L O I U that is not. The menu's KEYS tab sets\r\n"
+    "; these and every other Fetch key, and says when one is already the game's.\r\n"
+    "pilot_view_key=V\r\n"
+    "pilot_target_key=C\r\n"
+    "pilot_free_key=\r\n"
     "; pilot_clone= the recording that plays you, a name in Clones/. Empty: your own.\r\n"
     "pilot_clone=\r\n"
     "; pilot_view=orbit: the view as it starts. first: your fighter's own view.\r\n"
     "pilot_view=orbit\r\n"
+    "; pilot_rounds=off: while Fetch fights for you, you end each round yourself (hold G: the win, or giving up). next: it holds G\r\n"
+    "; for you 2 s after a win, or after 10 s down, and starts the next round, fighting on. menu: the same, but the next-fight menu\r\n"
+    "; stays up for you to pick. At the end of a run (the reward or the tavern) the menu is always yours.\r\n"
+    "pilot_rounds=off\r\n"
     "; hire_fetch=1: offline, the Fencer's mercenaries for hire (Hire muscle) list one for each recording in Clones/, under\r\n"
     "; its name; hired, it fights at your side played by that recording. 0: the game's offers as they are.\r\n"
     "hire_fetch=1\r\n"
@@ -295,6 +305,13 @@ public:
         for (int vk = VK_NUMPAD0; vk <= VK_NUMPAD9; ++vk) Watch(vk);
         for (int vk : {VK_BACK, VK_OEM_MINUS, VK_SUBTRACT, VK_SHIFT, VK_TAB, VK_CONTROL}) Watch(vk);
     }
+    // The KEYS tab waits for a key: the first pressed this tick that Fetch can name (hsm_fetch_menu.h MenuKeyName), Esc or
+    // Backspace. 0: none.
+    int Captured() const {
+        for (int vk = 1; vk < 256; ++vk)
+            if (Pressed(vk) && (vk == VK_ESCAPE || vk == VK_BACK || clone::MenuKeyName(vk) != "?")) return vk;
+        return 0;
+    }
     void Poll() {
         DWORD pid = 0;
         HWND fg = GetForegroundWindow();
@@ -343,6 +360,25 @@ private:
     std::array<bool, 256> now_{}, was_{}, tapped_{};
     ULONGLONG backAt_ = 0;
 };
+
+// Config's keys in the KEYS tab's order (hsm_fetch_menu.h KeySlot).
+int& KeyRef(Config& c, clone::KeySlot s) {
+    switch (s) {
+        case clone::KeySlot::Menu: return c.menuKey;
+        case clone::KeySlot::Mind: return c.mindKey;
+        case clone::KeySlot::NotMe: return c.notMeKey;
+        case clone::KeySlot::Pilot: return c.pilotKey;
+        case clone::KeySlot::View: return c.viewKey;
+        case clone::KeySlot::Target: return c.targetKey;
+        case clone::KeySlot::Free: break;
+    }
+    return c.freeKey;
+}
+clone::KeySet KeysOf(Config c) {
+    clone::KeySet k{};
+    for (int i = 0; i < clone::kKeySlots; ++i) k[size_t(i)] = KeyRef(c, clone::KeySlot(i));
+    return k;
+}
 
 Config LoadConfig() {
     const std::wstring ini = ModFilePath(L"Fetch.ini");
@@ -414,9 +450,30 @@ Config LoadConfig() {
         c.pilotKey = 0;
         c.pilotNoKey = pilot + " (" + why + ")";
     }
+    {   // the camera's keys (0.7.1-beta2): Fetch's other keys are checked here, the game's once they are known (Mod::GameKeysRead)
+        clone::KeySet taken = KeysOf(c);
+        for (const clone::KeySlot s : {clone::KeySlot::View, clone::KeySlot::Target, clone::KeySlot::Free}) taken[size_t(s)] = 0;   // read in turn
+        for (const clone::KeySlot s : {clone::KeySlot::View, clone::KeySlot::Target, clone::KeySlot::Free}) {
+            const std::string ini_key = clone::KeyIni(s);
+            const std::string v = ReadIni(ini, std::wstring(ini_key.begin(), ini_key.end()).c_str(), L"");
+            if (s == clone::KeySlot::Free) c.freeKeySet = !v.empty();
+            const int vk = v.empty() ? KeyRef(c, s) : clone::ParseMenuKey(v);
+            if (const std::string why = clone::KeyClash(vk, s, taken, {}); !why.empty()) {
+                HSM_LOG("fetch: %s=%s is %s; %s has no key (the menu's KEYS tab sets one)", ini_key.c_str(),
+                        v.empty() ? clone::MenuKeyName(vk).c_str() : v.c_str(), why.c_str(), clone::KeyLabel(s));
+                KeyRef(c, s) = 0;
+            } else KeyRef(c, s) = vk;
+            taken[size_t(s)] = KeyRef(c, s);
+        }
+    }
     c.pilotClone = ReadIni(ini, L"pilot_clone", L"");
     if (c.pilotClone == "0") c.pilotClone.clear();
     c.pilotView = clone::Lower(ReadIni(ini, L"pilot_view", L"orbit")) == "first" ? 1 : 0;
+    {
+        const std::string r = clone::Lower(ReadIni(ini, L"pilot_rounds", L"off"));
+        c.pilotRounds = 0;
+        for (uint8_t i = 0; i < clone::kPilotRoundsCount; ++i) if (r == clone::kPilotRounds[i]) c.pilotRounds = i;
+    }
     c.hireFetch = ReadIni(ini, L"hire_fetch", L"1") != "0";
     c.lifeCard = ReadIni(ini, L"life_card", L"1") != "0";
     c.menuPause = ReadIni(ini, L"menu_pause", L"1") != "0";
@@ -440,7 +497,9 @@ class Mod {
 public:
     explicit Mod(const Config& c) : cfg_(c) {
         keys_.Watch(cfg_.menuKey); keys_.Watch(cfg_.mindKey); keys_.Watch(cfg_.notMeKey); keys_.Watch(cfg_.pilotKey);
-        for (int vk : {'V', 'C', 'F'}) keys_.Watch(vk);
+        keys_.Watch(cfg_.viewKey); keys_.Watch(cfg_.targetKey); keys_.Watch(cfg_.freeKey);
+        for (int vk = VK_F1; vk <= VK_F12; ++vk) keys_.Watch(vk);   // the KEYS tab may take any key Fetch can name
+        keys_.Watch(clone::kMenuKeyDefault); keys_.Watch(clone::kMindKeyDefault);
         hire_.Hook(adapter_);
         style_.SetRecordClones(cfg_.recordClones);
         style_.SetPack(cfg_.compress);
@@ -475,7 +534,12 @@ public:
             foeBeaten_ = false;
             HSM_LOG("fetch: level %s%s", level_.c_str(), fightLevel_ ? ", a fight level" : "");
             if (menu_.open()) CloseMenu();
-            pilot_.Stop(adapter_, "the level changed");
+            // pilot_rounds=: the round ended while it fought for you, so it fights the next one, if this level is a fight.
+            pilotBack_ = pilot_.roundOver() && fightLevel_;
+            pilotBackUntil_ = GetTickCount64() + kPilotBackMs;
+            if (pilot_.roundOver() && !fightLevel_) HSM_LOG("pilot: rounds: no fight in this level: your fighter is yours");
+            pilot_.Stop(adapter_, pilotBack_ ? "the next round's level" : "the level changed");
+            if (fightLevel_) GameKeysRead();
             hire_.LevelChanged(adapter_);
             if (clone::IsMenuLevel(level_)) adapter_.MenuInputBack();   // the menus' cursor, if the Fetch menu ever held the keys
         }
@@ -549,7 +613,44 @@ private:
     static constexpr ULONGLONG kMenuTailMs = 300;
     interop::FetchState LinkState() const { return {menu_.open() || GetTickCount64() < menuTailUntil_, Typing()}; }
     bool OnWeb() const { return db_ && menu_.open() && menu_.tab() == clone::MenuTab::Online; }
-    bool Typing() const { return menu_.typing() || (OnWeb() && web_.typing()); }
+    bool Typing() const { return menu_.typing() || menu_.capturing() || (OnWeb() && web_.typing()); }
+
+    // The game's own keys (Adapter::GameKeys), read once they are there: the KEYS tab refuses them, and a Fetch key that is one
+    // of them is said in the log. The free camera's default (X) moves to a key the game leaves free, if it is one of them.
+    void GameKeysRead() {
+        if (gameKeysRead_) return;
+        std::string list;
+        for (const auto& [action, key] : adapter_.GameKeys()) {
+            const int vk = clone::GameKeyVk(key);
+            if (!vk) continue;
+            bool have = false;
+            for (const clone::GameKey& g : gameKeys_) have = have || (g.vk == vk && g.action == action);
+            if (have) continue;
+            gameKeys_.push_back({action, vk});
+            list += (list.empty() ? "" : ", ") + action + " " + clone::MenuKeyName(vk);
+        }
+        if (gameKeys_.empty()) return;   // not loaded yet: the next fight level or the menu tries again
+        gameKeysRead_ = true;
+        HSM_LOG("fetch: keys: the game's: %s", list.c_str());
+        clone::KeySet keys = KeysOf(cfg_);
+        for (int i = 0; i < clone::kKeySlots; ++i) {
+            const auto s = clone::KeySlot(i);
+            const std::string why = clone::KeyClash(keys[size_t(i)], s, keys, gameKeys_);
+            if (why.rfind("the game's", 0) != 0) continue;
+            if (s == clone::KeySlot::Free && !cfg_.freeKeySet) {
+                for (int vk : clone::kFreeKeyFallbacks)
+                    if (clone::KeyClash(vk, s, keys, gameKeys_).empty()) { keys[size_t(i)] = vk; break; }
+                if (keys[size_t(i)] == cfg_.freeKey) keys[size_t(i)] = 0;
+                HSM_LOG("fetch: keys: %s is %s; free flight is on %s", clone::MenuKeyName(cfg_.freeKey).c_str(), why.c_str(),
+                        keys[size_t(i)] ? clone::MenuKeyName(keys[size_t(i)]).c_str() : "no key (the KEYS tab sets one)");
+                cfg_.freeKey = keys[size_t(i)];
+                keys_.Watch(cfg_.freeKey);
+                continue;
+            }
+            HSM_LOG("fetch: keys: %s=%s is also %s: one press does both. The menu's KEYS tab changes it", clone::KeyIni(s),
+                    clone::MenuKeyName(keys[size_t(i)]).c_str(), why.c_str());
+        }
+    }
 
     // The link page with HSMMod (mod_link.h): Fetch's half out and HSMMod's in, every tick, before anything else (a level that
     // will not resolve too, so the beat goes on). dt is real time: the game's own is slowed down with the fight.
@@ -609,6 +710,9 @@ private:
         settings_.pilot = pilot_.on();
         settings_.pilotClone = cfg_.pilotClone;
         settings_.pilotView = cfg_.pilotView;
+        settings_.pilotRounds = cfg_.pilotRounds;
+        GameKeysRead();
+        settings_.keys = KeysOf(cfg_);
         settings_.hireFetch = cfg_.hireFetch;
         settings_.hireStatus = hire_.Status();
         settings_.lifeCard = cfg_.lifeCard;
@@ -665,18 +769,28 @@ private:
     }
 
     void PilotTick(bool offline, float dt) {
+        if (pilotBack_ && !pilot_.on()) {   // pilot_rounds=: the next round, once your fighter is in
+            UObject* me = adapter_.PlayerWillie(0);
+            if (!offline || !fightLevel_ || GetTickCount64() > pilotBackUntil_) {
+                pilotBack_ = false;
+                HSM_LOG("pilot: rounds: the next round did not come in time: your fighter is yours");
+            } else if (me && !adapter_.IsDead(me) && !menu_.open()) {
+                pilotBack_ = false;
+                StartPilot(offline, "the next round");
+            }
+        }
         PilotKeys k;
         if (pilot_.on() && !menu_.open()) {
-            k.v = keys_.Pressed('V');
-            k.c = keys_.Pressed('C');
-            k.f = keys_.Pressed('F');
+            k.v = keys_.Pressed(cfg_.viewKey);
+            k.c = keys_.Pressed(cfg_.targetKey);
+            k.f = keys_.Pressed(cfg_.freeKey);
             auto axis = [&](int plus, int minus) { return double(keys_.Held(plus)) - double(keys_.Held(minus)); };
             k.fly.fwd = axis('W', 'S');
             k.fly.right = axis('D', 'A');
             k.fly.up = axis(VK_SPACE, VK_CONTROL);
             k.fast = keys_.Held(VK_SHIFT);
         }
-        pilot_.Tick(adapter_, adapter_.PlayerWillie(0), player_->fighter(), offline, fightLevel_, k, dt);
+        pilot_.Tick(adapter_, lastMode_, adapter_.PlayerWillie(0), player_->fighter(), offline, fightLevel_, k, dt);
         settings_.pilot = pilot_.on() || pilotWanted_;
     }
 
@@ -731,8 +845,13 @@ private:
     void MenuTick(bool offline) {
         if (!cfg_.menuKey && !cfg_.mindKey && !cfg_.notMeKey && !cfg_.pilotKey) return;
         keys_.Poll();
+        if (menu_.capturing()) {   // the KEYS tab waits for a key: it has the keyboard
+            if (const int vk = keys_.Captured()) Apply(menu_.Captured(vk, settings_, gameKeys_));
+            return;
+        }
         // Fetch fights for you, or gives your fighter back: not with the menu open (its row does it there).
         if (cfg_.pilotKey && !menu_.open() && !Typing() && keys_.Pressed(cfg_.pilotKey)) {
+            pilotBack_ = false;
             if (pilot_.on()) pilot_.Stop(adapter_, "its key");
             else StartPilot(offline, "its key");
         }
@@ -972,7 +1091,7 @@ private:
             case clone::MenuChange::ShowMind: SetShowMind(settings_.showMind, nullptr); break;
             case clone::MenuChange::PackOld: StartPackOld(); break;
             case clone::MenuChange::Pilot:
-                if (!settings_.pilot) { pilotWanted_ = false; pilot_.Stop(adapter_, "the menu"); }
+                if (!settings_.pilot) { pilotWanted_ = false; pilotBack_ = false; pilot_.Stop(adapter_, "the menu"); }
                 else if (!pilot_.on()) { pilotWanted_ = true; menu_.Say("Fight for me starts when the menu closes"); }
                 settings_.pilot = pilot_.on() || pilotWanted_;
                 break;
@@ -983,6 +1102,24 @@ private:
             case clone::MenuChange::PilotView:
                 cfg_.pilotView = uint8_t(settings_.pilotView % 2);
                 WriteIni(L"pilot_view", clone::kPilotViews[cfg_.pilotView]);
+                break;
+            case clone::MenuChange::KeySet: {
+                if (settings_.keySet < 0 || settings_.keySet >= clone::kKeySlots) break;
+                const auto s = clone::KeySlot(settings_.keySet);
+                const int vk = settings_.keys[size_t(s)];
+                KeyRef(cfg_, s) = vk;
+                keys_.Watch(vk);
+                if (s == clone::KeySlot::Free) cfg_.freeKeySet = true;
+                if (s == clone::KeySlot::Pilot) cfg_.pilotNoKey.clear();
+                const std::string ini_key = clone::KeyIni(s);
+                WriteIni(std::wstring(ini_key.begin(), ini_key.end()).c_str(), vk ? clone::MenuKeyName(vk) : "0");
+                HSM_LOG("fetch: keys: %s is on %s now", clone::KeyLabel(s), vk ? clone::MenuKeyName(vk).c_str() : "no key");
+                break;
+            }
+            case clone::MenuChange::PilotRounds:
+                cfg_.pilotRounds = uint8_t(settings_.pilotRounds % clone::kPilotRoundsCount);
+                pilot_.SetRounds(cfg_.pilotRounds);
+                WriteIni(L"pilot_rounds", clone::kPilotRounds[cfg_.pilotRounds]);
                 break;
             case clone::MenuChange::HireFetch:
                 cfg_.hireFetch = settings_.hireFetch;
@@ -1288,6 +1425,11 @@ private:
     Pilot pilot_;
     Hire hire_;
     bool pilotWanted_ = false;          // the menu's Fight for me: it starts as the menu closes
+    std::vector<clone::GameKey> gameKeys_;   // the game's own keys (GameKeysRead), for the KEYS tab
+    bool gameKeysRead_ = false;
+    bool pilotBack_ = false;            // pilot_rounds=: it starts again once the next round's fighter is in
+    uint64_t pilotBackUntil_ = 0;
+    static constexpr uint64_t kPilotBackMs = 120000;   // ...or not at all, if no fighter comes in this long after the level
     bool menuPaused_ = false;           // Fetch paused the game as the menu opened (menu_pause=)
     ULONGLONG gameTickAt_ = 0, pausedTickAt_ = 0;
     static constexpr ULONGLONG kCardMs = 8000;

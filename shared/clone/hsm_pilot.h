@@ -39,12 +39,91 @@ inline const char* PilotWhyText(PilotWhy w) {
 }
 
 // Whether a call of one of your fighter's input functions is dropped: only while it is on, only on your own fighter, and never
-// the brain's own presses (it plays through the same functions).
-inline bool PilotSwallow(bool on, bool onYourFighter, bool brainPressing) { return on && onYourFighter && !brainPressing; }
+// the brain's own presses (it plays through the same functions). passThrough: an action that stays yours (Talk: holding G
+// declares the win or gives up, which ends the round; the brain never presses it, kPlayable).
+inline bool PilotSwallow(bool on, bool onYourFighter, bool brainPressing, bool passThrough = false) {
+    return on && onYourFighter && !brainPressing && !passThrough;
+}
 
 // Whether the brain plays this tick: your body standing and its foe (the clone) in and standing. Else it lets go of every key
 // and waits.
 inline bool PilotPlays(bool on, bool youAlive, bool foeIn, bool foeAlive) { return on && youAlive && foeIn && foeAlive; }
+
+// Rounds while it fights for you (pilot_rounds=, 0.7.1): what ends a round, done the game's own way. Holding Talk (G) after a
+// win (standing or down, so long as you are alive) declares it (UI_WIN, then the next-fight menu, UI_NextFIght); holding it otherwise gives up (UI_GiveUp fills in 2 s while
+// held, then UI_Lose and the menu). Off: nothing. Menu: the round is ended, the menu stays for you. Next: the menu's Next Fight
+// is clicked too, but only while it says Next Fight (at the end of a run it offers the reward or the tavern: that stays yours).
+enum class PilotRounds : uint8_t { Off, Next, Menu };
+inline constexpr const char* kPilotRounds[] = {"off", "next", "menu"};
+inline constexpr const char* kPilotRoundsShown[] = {"off", "next round", "next-fight menu"};
+inline constexpr uint8_t kPilotRoundsCount = 3;
+
+// What the game shows this tick.
+struct RoundSeen {
+    bool won = false;            // GI_Settings' Match Won
+    bool youStanding = false;    // your fighter up (not fallen, not KO)
+    bool youDead = false;        // your fighter dead: the game ends the round itself
+    bool winScreen = false;      // UI_WIN on screen
+    bool giveUpScreen = false;   // UI_GiveUp on screen (G is being held: by you, or by this)
+    bool loseScreen = false;     // UI_Lose on screen
+    bool nextMenu = false;       // UI_NextFIght on screen
+    bool nextIsNext = false;     // its button says Next Fight (not the reward or the tavern)
+};
+enum class RoundDo : uint8_t { Wait, Press, Release, ClickNext };
+
+inline constexpr float kRoundWinWait = 2.f;    // after the win, so it is seen (and hold_win has settled) before it is declared
+inline constexpr float kRoundDownWait = 10.f;  // down this long and alive: the brain cannot play on, so it gives up
+inline constexpr float kRoundHoldMax = 6.f;    // Talk is let go after this even if no screen came (UI_GiveUp needs 2 s)
+
+class PilotRoundSteps {
+public:
+    // A new level: a new round.
+    void Reset() { *this = PilotRoundSteps{}; }
+    bool holding() const { return holding_; }
+    bool gaveUp() const { return gaveUp_; }
+    // The round has ended under it (G held and let go, or the next-fight menu seen): the next level is the next round.
+    bool over() const { return done_; }
+    RoundDo Step(PilotRounds mode, const RoundSeen& s, float dt) {
+        if (holding_) {
+            holdFor_ += dt;
+            if (s.winScreen || s.loseScreen || s.nextMenu || holdFor_ >= kRoundHoldMax) { holding_ = false; done_ = true; return RoundDo::Release; }
+            return RoundDo::Wait;
+        }
+        if (mode == PilotRounds::Off) { sinceWon_ = downFor_ = 0; return RoundDo::Wait; }
+        if (s.nextMenu) {
+            done_ = true;
+            if (mode == PilotRounds::Next && s.nextIsNext && !clicked_) { clicked_ = true; return RoundDo::ClickNext; }
+            return RoundDo::Wait;
+        }
+        if (done_ || s.youDead || s.winScreen || s.giveUpScreen || s.loseScreen) { sinceWon_ = downFor_ = 0; return RoundDo::Wait; }
+        if (s.won) {   // standing or down: the game's Talk only asks that you are alive
+            downFor_ = 0;
+            sinceWon_ += dt;
+            if (sinceWon_ < kRoundWinWait) return RoundDo::Wait;
+            return Hold(false);
+        }
+        sinceWon_ = 0;
+        if (!s.won && !s.youStanding) {
+            downFor_ += dt;
+            if (downFor_ < kRoundDownWait) return RoundDo::Wait;
+            return Hold(true);
+        }
+        downFor_ = 0;
+        return RoundDo::Wait;
+    }
+private:
+    RoundDo Hold(bool giveUp) { holding_ = true; gaveUp_ = giveUp; holdFor_ = 0; return RoundDo::Press; }
+    bool holding_ = false, done_ = false, clicked_ = false, gaveUp_ = false;
+    float sinceWon_ = 0, downFor_ = 0, holdFor_ = 0;
+};
+
+// The next-fight button's label, as UI_NextFIght's GetText_0 works it out from GI_Settings: Next Fight in free mode or game mode
+// 4, else the reward or the tavern once the run's rounds are won or in game mode 3, else Next Fight.
+inline bool NextFightSaysNext(bool freeMode, int gameMode, int roundsWon, int roundsToWin) {
+    if (freeMode || gameMode == 4) return true;
+    if (roundsWon >= roundsToWin || gameMode == 3) return false;
+    return true;
+}
 
 // When it stops by itself: the level ends, a Steam lobby is joined.
 inline bool PilotMustStop(bool on, bool offline, bool fightLevel) { return on && (!offline || !fightLevel); }

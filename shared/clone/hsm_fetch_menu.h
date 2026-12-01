@@ -3,6 +3,7 @@
 // and reads the keys and the mouse; everything they do is here, so the keys and the mouse do the same. docs/CLONE.md.
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -13,23 +14,85 @@
 namespace hsm::clone {
 
 enum class MenuKey : uint8_t { None, Up, Down, Left, Right, Enter, Close, NextTab, PrevTab };
-enum class MenuTab : uint8_t { Fight, Vs, Hire, Record, Files, Show, Online };
-constexpr int kMenuTabs = 7;   // ONLINE (online_db=1) has no rows: hsm_online_menu.h is its page
+enum class MenuTab : uint8_t { Fight, Vs, Hire, Record, Files, Show, Keys, Online };
+constexpr int kMenuTabs = 8;   // ONLINE (online_db=1) has no rows: hsm_online_menu.h is its page
 enum class MenuRow : uint8_t {
     Clone, Brain, CloneWeapon, Duel, Respawn,   // FIGHT
-    Pilot, PilotClone, PilotView,               // FETCH VS FETCH
+    Pilot, PilotClone, PilotView, PilotRounds,  // FETCH VS FETCH
     HireFetch,                                  // HIRE
     Record, RecordTo, Rename,                   // RECORD
     Merge, PackOld,                             // RECORDINGS
     ShowMind, LifeCard, MenuPause,              // SHOW
+    KeyMenu, KeyMind, KeyNotMe, KeyPilot, KeyView, KeyTarget, KeyFree,   // KEYS
 };
-constexpr int kMenuRows = 17;
-constexpr int kTabRowsMax = 5;    // the most rows a tab has
+constexpr int kMenuRows = 25;
+constexpr int kTabRowsMax = 7;    // the most rows a tab has
 constexpr int kMenuLines = 10;    // the Merge page's lines at most (its list of recordings scrolls)
 constexpr int kDropShown = 8;     // a dropdown's items shown at once (it scrolls round its cursor)
 enum class LineKind : uint8_t { Choice, Toggle, Button };
 constexpr const char* kBrainNames[3] = {"auto", "model", "replay"};   // BrainSetting order (hsm_model.h)
 constexpr const char* kPilotViews[2] = {"orbit", "first"};            // pilot_view=
+constexpr const char* kPilotRoundNames[3] = {"off", "next", "menu"};  // pilot_rounds= (hsm_pilot.h PilotRounds)
+
+// Fetch's keys (0.7.1), as the KEYS tab lists them and Fetch.ini names them. Each is one key ParseMenuKey knows; 0 is none.
+enum class KeySlot : uint8_t { Menu, Mind, NotMe, Pilot, View, Target, Free };
+constexpr int kKeySlots = 7;
+using KeySet = std::array<int, kKeySlots>;
+inline const char* KeyIni(KeySlot k) {
+    constexpr const char* kIni[kKeySlots] = {"menu_key", "mind_key", "notme_key", "pilot_key", "pilot_view_key", "pilot_target_key", "pilot_free_key"};
+    return uint8_t(k) < kKeySlots ? kIni[uint8_t(k)] : "";
+}
+inline const char* KeyLabel(KeySlot k) {
+    constexpr const char* kLabel[kKeySlots] = {"Menu", "Thinking overlay", "Not me", "Fight for me", "Camera view", "Camera on foe or you", "Free camera"};
+    return uint8_t(k) < kKeySlots ? kLabel[uint8_t(k)] : "";
+}
+inline const char* KeyHelp(KeySlot k) {
+    switch (k) {
+        case KeySlot::Menu: return "Opens and shuts this menu (it always has a key)";
+        case KeySlot::Mind: return "Shows or hides the clone thinking";
+        case KeySlot::NotMe: return "The move the clone is playing is left out from then on";
+        case KeySlot::Pilot: return "Fetch fights for you, and gives your fighter back";
+        case KeySlot::View: return "While Fetch fights for you: first person or the orbit";
+        case KeySlot::Target: return "While Fetch fights for you: the camera on its foe, or on you";
+        case KeySlot::Free: return "While Fetch fights for you: the free camera (W A S D, Space, Ctrl)";
+    }
+    return "";
+}
+constexpr int kViewKeyDefault = 'V', kTargetKeyDefault = 'C', kFreeKeyDefault = 'X';
+// The free camera's key when X is the game's own (its key mappings, read in game): the first of these free.
+constexpr int kFreeKeyFallbacks[] = {'X', 'Z', 'J', 'L', 'O', 'I', 'U'};
+
+// One of the game's own keys (InputSettings' action and axis mappings, as the player has them): what it does, and the key as
+// Fetch names keys (GameKeyVk; 0 for one Fetch cannot use anyway, a mouse button, Space, the arrows).
+struct GameKey { std::string action; int vk = 0; };
+// A key's UE name (FKey::KeyName) as a key ParseMenuKey gives, or 0.
+inline int GameKeyVk(const std::string& n) {
+    if (n.size() == 1 && n[0] >= 'A' && n[0] <= 'Z') return n[0];
+    constexpr const char* kDigits[10] = {"Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"};
+    for (int i = 1; i < 10; ++i) if (n == kDigits[i]) return '0' + i;
+    if (n == "Semicolon") return 0xBA;
+    if (n == "Equals") return 0xBB;
+    if (n.size() >= 2 && n.size() <= 3 && n[0] == 'F') {
+        int f = 0;
+        for (size_t i = 1; i < n.size(); ++i) { if (n[i] < '0' || n[i] > '9') return 0; f = f * 10 + (n[i] - '0'); }
+        if (f >= 1 && f <= 12) return 0x70 + f - 1;
+    }
+    return 0;
+}
+inline const char* MenuKeyClash(int vk);
+inline std::string MenuKeyName(int vk);
+// Why `vk` cannot be slot's key (empty: it can). keys: every slot's key now; game: the game's own keys. Every slot is checked
+// the same way: not a key Fetch knows, the game's pause key or one the menu and the free camera move with, another of Fetch's
+// keys, or one of the game's. Only the menu cannot be left without a key.
+inline std::string KeyClash(int vk, KeySlot slot, const KeySet& keys, const std::vector<GameKey>& game) {
+    if (vk < 0) return "not a key Fetch knows";
+    if (!vk) return slot == KeySlot::Menu ? "no key: the menu could not be opened again" : "";
+    if (const char* why = MenuKeyClash(vk)) return why;
+    for (int i = 0; i < kKeySlots; ++i)
+        if (i != int(slot) && keys[size_t(i)] == vk) return std::string(KeyLabel(KeySlot(i))) + "'s key already";
+    for (const GameKey& g : game) if (g.vk == vk) return "the game's " + g.action + " key";
+    return "";
+}
 
 // What Fetch.ini holds, as the menu changes it. clone: a name in Clones/, "1" the first there, empty none. pilotClone:
 // a name in Clones/, empty for the player's own recording.
@@ -42,6 +105,9 @@ struct MenuSettings {
     bool pilot = false;                // Fetch fights for you now (the row turns it on and off, as pilot_key does)
     std::string pilotClone;            // pilot_clone=
     uint8_t pilotView = 0;             // pilot_view=: kPilotViews
+    uint8_t pilotRounds = 0;           // pilot_rounds=: kPilotRoundNames
+    KeySet keys{};                     // the KEYS tab: each KeySlot's key (0 none)
+    int keySet = -1;                   // MenuChange::KeySet: the KeySlot just set
     bool hireFetch = true;             // hire_fetch=
     std::string hireStatus;            // shown under the HIRE rows: whether a Fetch is offered or hired now
     // The recording play goes into (Fetch.ini name=): empty for the player's Steam name, which is `mine` (empty: not known yet).
@@ -75,6 +141,7 @@ inline const char* TabName(MenuTab t) {
         case MenuTab::Record: return "RECORD";
         case MenuTab::Files: return "RECORDINGS";
         case MenuTab::Show: return "SHOW";
+        case MenuTab::Keys: return "KEYS";
         case MenuTab::Online: return "ONLINE";
     }
     return "";
@@ -84,11 +151,12 @@ inline std::vector<MenuRow> TabRows(MenuTab t) {
     using R = MenuRow;
     switch (t) {
         case MenuTab::Fight: return {R::Clone, R::Brain, R::CloneWeapon, R::Duel, R::Respawn};
-        case MenuTab::Vs: return {R::Pilot, R::PilotClone, R::PilotView};
+        case MenuTab::Vs: return {R::Pilot, R::PilotClone, R::PilotView, R::PilotRounds};
         case MenuTab::Hire: return {R::HireFetch};
         case MenuTab::Record: return {R::Record, R::RecordTo, R::Rename};
         case MenuTab::Files: return {R::Merge, R::PackOld};
         case MenuTab::Show: return {R::ShowMind, R::LifeCard, R::MenuPause};
+        case MenuTab::Keys: return {R::KeyMenu, R::KeyMind, R::KeyNotMe, R::KeyPilot, R::KeyView, R::KeyTarget, R::KeyFree};
         case MenuTab::Online: return {};
     }
     return {};
@@ -97,10 +165,19 @@ inline std::vector<MenuRow> TabRows(MenuTab t) {
 inline LineKind KindOf(MenuRow r) {
     switch (r) {
         case MenuRow::Clone: case MenuRow::Brain: case MenuRow::CloneWeapon: case MenuRow::PilotClone: case MenuRow::PilotView:
+        case MenuRow::PilotRounds:
         case MenuRow::RecordTo: return LineKind::Choice;
         case MenuRow::Respawn: case MenuRow::Rename: case MenuRow::Merge: case MenuRow::PackOld: return LineKind::Button;
+        case MenuRow::KeyMenu: case MenuRow::KeyMind: case MenuRow::KeyNotMe: case MenuRow::KeyPilot: case MenuRow::KeyView:
+        case MenuRow::KeyTarget: case MenuRow::KeyFree: return LineKind::Button;
         default: return LineKind::Toggle;
     }
+}
+
+// A KEYS row's slot (KeyMenu is Menu, and so on in order).
+inline KeySlot KeySlotOf(MenuRow r) {
+    const int i = int(r) - int(MenuRow::KeyMenu);
+    return KeySlot(i >= 0 && i < kKeySlots ? i : 0);
 }
 
 // The rows of what only happens offline: the clone, Fetch fighting for you, the hired Fetch, and what is shown in the fight. In
@@ -110,6 +187,8 @@ inline bool OfflineOnly(MenuRow r) {
     switch (r) {
         case MenuRow::Record: case MenuRow::RecordTo: case MenuRow::Rename: case MenuRow::Merge: case MenuRow::PackOld:
         case MenuRow::MenuPause: return false;
+        case MenuRow::KeyMenu: case MenuRow::KeyMind: case MenuRow::KeyNotMe: case MenuRow::KeyPilot: case MenuRow::KeyView:
+        case MenuRow::KeyTarget: case MenuRow::KeyFree: return false;
         default: return true;
     }
 }
@@ -117,7 +196,7 @@ constexpr const char* kOfflineOnly = "offline only";
 
 enum class MenuChange : uint8_t {
     None, Record, Clone, Brain, CloneWeapon, Duel, Respawn, Closed, RecordTo, Rename, MergeMake, ShowMind, PackOld,
-    Pilot, PilotClone, PilotView, HireFetch, LifeCard, MenuPause,
+    Pilot, PilotClone, PilotView, HireFetch, LifeCard, MenuPause, PilotRounds, KeySet,
 };
 
 inline bool SameName(const std::string& a, const std::string& b) {
@@ -265,6 +344,7 @@ inline const char* MenuLabel(MenuRow r) {
         case MenuRow::Pilot: return "Fight for me";
         case MenuRow::PilotClone: return "Plays you";
         case MenuRow::PilotView: return "View at hand-over";
+        case MenuRow::PilotRounds: return "Rounds";
         case MenuRow::HireFetch: return "Offer your recordings at the Fencer";
         case MenuRow::Record: return "Record my fighting";
         case MenuRow::RecordTo: return "Record to";
@@ -274,6 +354,8 @@ inline const char* MenuLabel(MenuRow r) {
         case MenuRow::ShowMind: return "Show the clone thinking";
         case MenuRow::LifeCard: return "Life results";
         case MenuRow::MenuPause: return "Pause the game while this is open";
+        case MenuRow::KeyMenu: case MenuRow::KeyMind: case MenuRow::KeyNotMe: case MenuRow::KeyPilot: case MenuRow::KeyView:
+        case MenuRow::KeyTarget: case MenuRow::KeyFree: return KeyLabel(KeySlotOf(r));
     }
     return "";
 }
@@ -293,6 +375,9 @@ inline std::string MenuHelp(MenuRow r, const MenuSettings& s, const std::string&
                                     : "A Fetch brain fights in your body against the clone. " + pilotKey + " does the same in the fight.";
         case MenuRow::PilotClone: return "The recording that fights in your body";
         case MenuRow::PilotView: return "Orbit watches from outside; first person stays in your head";
+        case MenuRow::PilotRounds: return "After a win, or down too long, it holds G for you: the next round starts, or the menu comes up";
+        case MenuRow::KeyMenu: case MenuRow::KeyMind: case MenuRow::KeyNotMe: case MenuRow::KeyPilot: case MenuRow::KeyView:
+        case MenuRow::KeyTarget: case MenuRow::KeyFree: return KeyHelp(KeySlotOf(r));
         case MenuRow::HireFetch: return "Hire muscle lists a mercenary for each recording, under its name. Off: the game's own offers.";
         case MenuRow::Record: return "Every fight you play adds to the recording below";
         case MenuRow::RecordTo: return "The recording in Clones/ that grows";
@@ -333,6 +418,12 @@ inline std::string MenuValue(MenuRow r, const MenuSettings& s) {
         case MenuRow::Respawn: return "Bring back";
         case MenuRow::PilotClone: return s.pilotClone.empty() ? OwnRecording(s) : s.pilotClone;
         case MenuRow::PilotView: return s.pilotView == 1 ? "first person" : "orbit";
+        case MenuRow::PilotRounds: return s.pilotRounds == 1 ? "next round" : s.pilotRounds == 2 ? "next-fight menu" : "off";
+        case MenuRow::KeyMenu: case MenuRow::KeyMind: case MenuRow::KeyNotMe: case MenuRow::KeyPilot: case MenuRow::KeyView:
+        case MenuRow::KeyTarget: case MenuRow::KeyFree: {
+            const int vk = s.keys[size_t(KeySlotOf(r))];
+            return vk ? MenuKeyName(vk) : "none";
+        }
         case MenuRow::RecordTo: return s.recordTo.empty() ? OwnRecording(s) : s.recordTo;
         case MenuRow::Rename: return s.targetThere ? "Rename" : "nothing yet";
         case MenuRow::Merge: return s.merging ? "merging..." : "Merge...";
@@ -391,6 +482,11 @@ inline ChoiceList Choices(MenuRow r, const MenuSettings& s, const MenuLists& lis
             c.items = {{"orbit", "watch from outside"}, {"first person", "stay in your head"}};
             c.current = s.pilotView == 1 ? 1 : 0;
             break;
+        case MenuRow::PilotRounds:
+            c.items = {{"off", "you end each round (hold G)"}, {"next round", "the next round starts by itself"},
+                       {"next-fight menu", "the menu comes up for you to pick"}};
+            c.current = s.pilotRounds < 3 ? s.pilotRounds : 0;
+            break;
         case MenuRow::RecordTo:
             recordingsOf(lists.recordings, s.recordTo);
             if (c.current < 0 && !s.recordTo.empty()) {   // typed, not fought into yet: it is still the one play goes into
@@ -411,7 +507,7 @@ class Menu {
 public:
     bool open() const { return open_; }
     void Open() { open_ = true; }
-    void Close() { open_ = false; entry_.Cancel(); note_.clear(); merge_ = false; drop_ = false; armed_ = mergeArmed_ = false; }
+    void Close() { open_ = false; entry_.Cancel(); note_.clear(); merge_ = false; drop_ = false; armed_ = mergeArmed_ = false; capture_ = -1; }
     MenuTab tab() const { return tab_; }
     MenuRow row() const { const std::vector<MenuRow> r = Rows(); return r.empty() ? MenuRow::Clone : r[size_t(row_)]; }
     // ONLINE is shown only with online_db=1: without it, Tab passes over it and a click on it does nothing.
@@ -426,6 +522,26 @@ public:
     const std::vector<std::string>& picks() const { return picks_; }
     const std::string& mergeName() const { return mergeName_; }
     bool typing() const { return entry_.on(); }
+    // The KEYS tab waits for a key for one of Fetch's keys (Enter on its row): the game side hands it the next key pressed.
+    bool capturing() const { return capture_ >= 0; }
+    // The key pressed while capturing: Esc (0x1B) leaves it as it was, Backspace (0x08) sets none; any other is checked with
+    // KeyClash and, if it can be used, set (MenuChange::KeySet, s.keySet the slot). A clash says why in the note and keeps the old.
+    MenuChange Captured(int vk, MenuSettings& s, const std::vector<GameKey>& game) {
+        if (!open_ || capture_ < 0) return MenuChange::None;
+        const KeySlot slot = KeySlot(capture_);
+        capture_ = -1;
+        note_.clear();
+        if (vk == 0x1B) return MenuChange::None;
+        if (vk == 0x08) vk = 0;
+        if (vk == s.keys[size_t(slot)]) return MenuChange::None;
+        if (const std::string why = KeyClash(vk, slot, s.keys, game); !why.empty()) {
+            note_ = std::string(KeyLabel(slot)) + ": " + (vk > 0 ? MenuKeyName(vk) + " is " : std::string()) + why;
+            return MenuChange::None;
+        }
+        s.keys[size_t(slot)] = vk;
+        s.keySet = int(slot);
+        return MenuChange::KeySet;
+    }
     const std::string& typed() const { return entry_.text(); }
     // Why the last thing asked could not be done; cleared by the next key or click. Say: the game side's own (Fight for me could
     // not start, say).
@@ -436,6 +552,7 @@ public:
     // The row's value as shown: what is being typed, on the row it is typed for; a button's second press.
     std::string Value(MenuRow r, const MenuSettings& s) const {
         if (entry_.on() && !merge_ && r == row()) return entry_.text() + "_";
+        if (capture_ >= 0 && r == row()) return "press a key";
         if (r == MenuRow::PackOld && armed_ && !s.packing) return "Press again to pack";
         return MenuValue(r, s);
     }
@@ -480,6 +597,7 @@ public:
     // on left, right or Enter; a choice steps on left and right, and Enter opens its dropdown (up and down there, Enter takes one,
     // Esc shuts it); a button runs on Enter. Esc closes the menu.
     MenuChange Key(MenuKey k, MenuSettings& s, const MenuLists& lists) {
+        if (capture_ >= 0 && k != MenuKey::None) { capture_ = -1; note_.clear(); return MenuChange::None; }   // as a click: leaves it
         if (!open_ || k == MenuKey::None || entry_.on()) return MenuChange::None;
         note_.clear();
         const bool wasArmed = armed_, wasMergeArmed = mergeArmed_;
@@ -519,7 +637,7 @@ public:
         note_.clear();
         const bool wasArmed = armed_ && i == row_;
         armed_ = mergeArmed_ = false;
-        if (entry_.on() || drop_) { entry_.Cancel(); drop_ = false; return MenuChange::None; }
+        if (entry_.on() || drop_ || capture_ >= 0) { entry_.Cancel(); drop_ = false; capture_ = -1; return MenuChange::None; }
         row_ = i;
         return Act(MenuKey::Enter, s, lists, wasArmed);
     }
@@ -550,6 +668,7 @@ public:
         note_.clear(); armed_ = mergeArmed_ = false;
         drop_ = false;
         entry_.Cancel();
+        capture_ = -1;
     }
 
     // What to draw: the tab's rows, or the Merge page's lines (a window of the recordings round the cursor, then Name, Make and
@@ -563,6 +682,8 @@ private:
         tab_ = t;
         drop_ = false; merge_ = false;
         entry_.Cancel();
+        if (capture_ >= 0) note_.clear();
+        capture_ = -1;
     }
     // Left, right or Enter on the row the cursor is on.
     MenuChange Act(MenuKey k, MenuSettings& s, const MenuLists& lists, bool wasArmed) {
@@ -590,6 +711,11 @@ private:
         if (k != MenuKey::Enter) return MenuChange::None;
         switch (r) {
             case MenuRow::Respawn: return MenuChange::Respawn;
+            case MenuRow::KeyMenu: case MenuRow::KeyMind: case MenuRow::KeyNotMe: case MenuRow::KeyPilot: case MenuRow::KeyView:
+            case MenuRow::KeyTarget: case MenuRow::KeyFree:
+                capture_ = int(KeySlotOf(r));
+                note_ = std::string(KeyLabel(KeySlotOf(r))) + ": press its new key. Esc: as it was. Backspace: no key";
+                return MenuChange::None;
             case MenuRow::Rename:
                 if (!s.targetThere) { note_ = "Nothing to rename yet: a recording is made by its first fight"; return MenuChange::None; }
                 entry_.Begin(Target(s));
@@ -653,6 +779,7 @@ private:
             case MenuRow::CloneWeapon: s.cloneWeapon = uint8_t(at); return MenuChange::CloneWeapon;
             case MenuRow::PilotClone: s.pilotClone = name; return MenuChange::PilotClone;
             case MenuRow::PilotView: s.pilotView = uint8_t(at); return MenuChange::PilotView;
+            case MenuRow::PilotRounds: s.pilotRounds = uint8_t(at); return MenuChange::PilotRounds;
             case MenuRow::RecordTo: s.recordTo = name; return MenuChange::RecordTo;
             default: return MenuChange::None;
         }
@@ -688,6 +815,7 @@ private:
         return MenuChange::MergeMake;
     }
     bool open_ = false;
+    int capture_ = -1;                 // capturing(): the KeySlot waiting for its key
     MenuTab tab_ = MenuTab::Fight;
     int row_ = 0;           // in the tab
     bool drop_ = false;     // the row's dropdown is open

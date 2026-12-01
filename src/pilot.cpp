@@ -55,10 +55,18 @@ void Pilot::Hook(Adapter& a, UObject* me) {
     if (hooked_ || !a.BindInputs(me)) return;
     hooked_ = true;
     // Each of your fighter's input functions: dropped while it is on, on your own fighter, unless the brain presses it. Esc and
-    // the game's pause are not among them, so they always work.
-    for (const auto& kv : a.Bindings())
-        HookFunction(kv.first, [](UObject* obj, UFunction*, void*) { return clone::PilotSwallow(g_on, obj && obj == g_body, game::ClonePressing()); });
-    HSM_LOG("pilot: your fighter's %zu input functions are held while Fetch fights for you", a.Bindings().size());
+    // the game's pause are not among them, so they always work. Talk stays yours: holding G declares the win or gives up.
+    size_t kept = 0;
+    for (const auto& kv : a.Bindings()) {
+        const bool talk = !kv.second.isAxis && kv.second.index == size_t(Action::Talk);
+        kept += talk;
+        if (talk)
+            HookFunction(kv.first, [](UObject* obj, UFunction*, void*) { return clone::PilotSwallow(g_on, obj && obj == g_body, game::ClonePressing(), true); });
+        else
+            HookFunction(kv.first, [](UObject* obj, UFunction*, void*) { return clone::PilotSwallow(g_on, obj && obj == g_body, game::ClonePressing()); });
+    }
+    HSM_LOG("pilot: your fighter's %zu input functions are held while Fetch fights for you; %zu (Talk, hold G) stay yours",
+            a.Bindings().size() - kept, kept);
 }
 
 bool Pilot::Start(Adapter& a, const Config& cfg, const std::string& own, const clone::PilotAsk& ask, clone::PilotWhy& why) {
@@ -83,6 +91,13 @@ bool Pilot::Start(Adapter& a, const Config& cfg, const std::string& own, const c
         loadDone_.store(true, std::memory_order_release);
     });
     views_.Start(cfg.pilotView);
+    SetRounds(cfg.pilotRounds);
+    steps_.Reset();
+    roundsDt_ = 0; menuSaid_ = false;
+    camKeys_.clear();
+    for (const auto& [vk, what] : {std::pair<int, const char*>{cfg.viewKey, "first person or orbit"}, {cfg.targetKey, "its foe or you"},
+                                   {cfg.freeKey, "free flight"}})
+        if (vk) camKeys_ += (camKeys_.empty() ? "" : ", ") + clone::MenuKeyName(vk) + " " + what;
     cam_.Reset();
     snap_ = true; viewAt_ = 0;
     HSM_LOG("pilot: on: reading %s to play your fighter (%s gives it back)", name_.c_str(),
@@ -178,7 +193,7 @@ void Pilot::Camera(Adapter& a, UObject* me, UObject* foe, const PilotKeys& k, fl
     snap_ = false;
 }
 
-void Pilot::Tick(Adapter& a, UObject* me, UObject* clone, bool offline, bool fightLevel, const PilotKeys& keys, float dt) {
+void Pilot::Tick(Adapter& a, UObject* gameMode, UObject* me, UObject* clone, bool offline, bool fightLevel, const PilotKeys& keys, float dt) {
     if (loading_ && loadDone_.load(std::memory_order_acquire)) {
         loader_.join();
         loading_ = false;
@@ -196,13 +211,58 @@ void Pilot::Tick(Adapter& a, UObject* me, UObject* clone, bool offline, bool fig
     if (!readySaid_) {
         readySaid_ = true;
         LetGoAll(a, me);
-        HSM_LOG("pilot: %s plays your fighter now; V first person or orbit, C its foe or you, F free flight, the wheel zooms", name_.c_str());
+        HSM_LOG("pilot: %s plays your fighter now; %s%sthe wheel zooms", name_.c_str(), camKeys_.c_str(), camKeys_.empty() ? "" : ", ");
     }
     g_body = me;
     g_on = true;
     UObject* foe = Foe(a, me, clone);
     player_->TickBody(a, me, foe, dt, watch_);
     Camera(a, me, foe, keys, dt);
+    Rounds(a, gameMode, me, dt);
+}
+
+void Pilot::TalkKey(Adapter& a, UObject* me, bool down) {
+    const game::ClonePress press;   // the brain's own press, as its moves are
+    a.FireAction(me, Action::Talk, down);
+}
+
+// pilot_rounds=: the round is ended the game's own way, by holding G (hsm_pilot.h PilotRoundSteps). Looked at four times a second;
+// the game's screens only once the round may be ending (won, you down or dead, or G held), not through the fight.
+void Pilot::Rounds(Adapter& a, UObject* gameMode, UObject* me, float dt) {
+    roundsDt_ += dt;
+    if (roundsDt_ < 0.25f) return;
+    const float step = roundsDt_;
+    roundsDt_ = 0;
+    if (rounds_ == clone::PilotRounds::Off && !steps_.holding()) return;
+    clone::RoundSeen seen;
+    a.ReadRound(gameMode, me, false, seen);
+    if (steps_.holding() || seen.won || seen.youDead || !seen.youStanding) a.ReadRound(gameMode, me, true, seen);
+    switch (steps_.Step(rounds_, seen, step)) {
+        case clone::RoundDo::Press:
+            TalkKey(a, me, true);
+            if (steps_.gaveUp()) HSM_LOG("pilot: rounds: gave up for you (down %.0f s): holding G", double(clone::kRoundDownWait));
+            else HSM_LOG("pilot: rounds: declared the win for you: holding G");
+            break;
+        case clone::RoundDo::Release:
+            TalkKey(a, me, false);
+            HSM_LOG("pilot: rounds: let go of G (%s)", seen.winScreen ? "the win screen is up" : seen.loseScreen ? "the lose screen is up"
+                    : seen.nextMenu ? "the next-fight menu is up" : "no screen came: this game mode may not end a round with G");
+            break;
+        case clone::RoundDo::ClickNext: {
+            std::string how;
+            menuSaid_ = true;
+            if (a.ClickNextFight(how)) HSM_LOG("pilot: rounds: clicked %s: on to the next round", how.c_str());
+            else HSM_LOG("pilot: rounds: could not go on (%s): the menu stays for you", how.c_str());
+            break;
+        }
+        case clone::RoundDo::Wait:
+            if (seen.nextMenu && !menuSaid_ && rounds_ != clone::PilotRounds::Off) {
+                menuSaid_ = true;
+                if (rounds_ == clone::PilotRounds::Menu) HSM_LOG("pilot: rounds: the next-fight menu is up for you");
+                else if (!seen.nextIsNext) HSM_LOG("pilot: rounds: the run is over (the menu offers the reward or the tavern): that stays yours");
+            }
+            break;
+    }
 }
 
 }  // namespace fetch

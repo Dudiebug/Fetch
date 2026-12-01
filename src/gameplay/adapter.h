@@ -2,6 +2,7 @@
 // names. Translates between protocol types (hsm_protocol.h) and the running game. Game thread only.
 #pragma once
 #include "clone/hsm_clone_armor.h"
+#include "clone/hsm_pilot.h"
 #include "match/hsm_class.h"
 #include "hsm_drivelean.h"
 #include "hsm_protocol.h"
@@ -378,6 +379,14 @@ public:
     bool WriteCareerRank(const hsm::CareerChange& change);    // and on a Tourney won: nemeses cleared, board, merchant and people renewed
     int CareerGameMode();                                     // GI "Current Game Mode enum", -1 unreadable
     int CareerCombatMode();                                   // GI "Current Combat Mode", -1 unreadable
+    // Rounds while Fetch fights for you (pilot_rounds=, hsm_pilot.h): what the game shows now, for your fighter `me`, from the
+    // live level's game mode. screens: the game's round screens are looked for too (each a walk of every object).
+    void ReadRound(ue::UObject* gameMode, ue::UObject* me, bool screens, hsm::clone::RoundSeen& out);
+    // Clicks Next Fight on the next-fight menu on screen (UI_NextFIght's main button). `how` says what was clicked, or why not.
+    bool ClickNextFight(std::string& how);
+    // The game's own key mappings (Project Settings' Input, your rebinds in: GI_Settings writes them in as the game loads), as
+    // {action or axis, key name} pairs, keyboard and mouse alike. Empty: not there yet.
+    std::vector<std::pair<std::string, std::string>> GameKeys();
     bool SkipTimeStep();                                      // GI "Skip Time Event" at no price: the time of day one step on
     int CareerArrayNum(const char* field);                    // the length of a GI array (e.g. "Available Combatants"), -1 unreadable
     // A Tourney's final round: the level's game manager generates the champion into Available Combatants (UI_NextFIght NF:97).

@@ -1025,3 +1025,48 @@ https://fetch.dudiebug.net:443` as the game starts.
 284. A recording made with armour or weapons from a mod. Expected: its card says `Modded:` and the mod's name (as the folder the
      mod puts its items in, e.g. CustomArmour); a recording in the game's own kit says nothing.
 285. Unplug the network and Get or Share. Expected: a plain note that the server cannot be reached; the game goes on.
+
+### Hold G while Fetch fights for you (0.7.1-beta2) — PENDING — HUMAN TESTING
+
+Offline, in a fight level, with Fight for me on (F8).
+
+286. Let Fetch win a round, then hold G. Expected: the game's win screen, then the next-fight menu, as without Fetch. Before
+     this, G did nothing while Fetch fought. `Fetch.log` at the start says `pilot: your fighter's N input functions are held
+     while Fetch fights for you; 2 (Talk, hold G) stay yours`.
+287. In a round nobody has won, hold G. Expected: the give-up screen fills while G is held (let go early and it goes away); held
+     to the end, the round is lost and the next-fight menu comes up. Fetch's fighting is otherwise unchanged: your other keys
+     still do nothing to your fighter.
+
+### Rounds while Fetch fights for you (0.7.1-beta2) — PENDING — HUMAN TESTING
+
+Offline, in a Progression fight (not free mode), with Fight for me on (F8). Set the menu's Rounds (FETCH VS FETCH) for each step.
+
+288. Rounds `off` (the default). Expected: nothing changes; a won round waits for you to hold G.
+289. Rounds `next round`, and let Fetch win a round. Expected: about 2 s after the win, the win screen, then the next-fight menu,
+     then the next round starts by itself and Fetch fights on in it. `Fetch.log`: `pilot: rounds: declared the win for you`,
+     `pilot: rounds: clicked UI_NextFIght's Next Fight`, then `pilot: on: reading ...` with `(the next round)`.
+290. Rounds `next-fight menu`, and let Fetch win a round. Expected: the win screen, then the next-fight menu stays up for you.
+     Pick Next Fight: Fetch fights for you in the next round too. Pick the tavern instead: your fighter is yours.
+291. Rounds `next round`, and get Fetch knocked down (not killed) for 10 s. Expected: the give-up screen fills, then the lose
+     screen and the menu. `Fetch.log`: `pilot: rounds: gave up for you (down 10 s)`.
+292. Rounds `next round`, on the last round of a run. Expected: the menu offers the reward or the tavern and stays up;
+     `pilot: rounds: the run is over`.
+293. Rounds `next round` in free mode. Expected: say what happens. The game may not end a round with G there; `Fetch.log` then says
+     `no screen came` and nothing else happens.
+
+### Fetch's keys and the KEYS tab (0.7.1-beta2) — PENDING — HUMAN TESTING
+
+Offline, in a fight level. Keep an older `Fetch.ini` (without `pilot_free_key`) for step 294.
+
+294. Start the game with the older `Fetch.ini`. Expected: `Fetch.log` has `fetch: keys: the game's: ...` once a fight level is in,
+     listing SloMo F and Talk G among others. Post the line.
+295. F8, then X. Expected: free flight, X again goes back. F slows the game down as it does without Fetch, and does not touch the
+     camera. V and C work as before.
+296. Open the menu (`;`), go to KEYS, Enter on Free camera, press F. Expected: `Free camera: F is the game's SloMo key`, and Free
+     camera stays X. Again, press Z. Expected: Free camera shows Z; `Fetch.log`: `fetch: keys: Free camera is on Z now`;
+     `Fetch.ini` has `pilot_free_key=Z`. F8: Z flies the camera.
+297. KEYS, Enter on Camera view, press C. Expected: `Camera view: C is Camera on foe or you's key already`, unchanged. Esc while it
+     waits: unchanged. Backspace: none, and V does nothing while Fetch fights for you.
+298. KEYS, Enter on Menu, Backspace. Expected: refused (the menu needs a key). Set Menu to `=` while the overlay is on `=`:
+     refused. Set the overlay to none first, then Menu to `=`: the menu now opens on `=`.
+299. Restart the game. Expected: every key set in 296-298 is kept.

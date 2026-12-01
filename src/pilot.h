@@ -14,7 +14,8 @@
 
 namespace fetch {
 
-// The keys the camera reads while it is on: V, C and F pressed this tick; W/S, D/A and Space/Ctrl held, and Shift.
+// The keys the camera reads while it is on: pilot_view_key, pilot_target_key and pilot_free_key (V, C, X) pressed this tick;
+// W/S, D/A and Space/Ctrl held, and Shift.
 struct PilotKeys {
     bool v = false, c = false, f = false;
     hsm::freecam::FreeInput fly;
@@ -35,13 +36,21 @@ public:
     void Stop(hsm::game::Adapter& a, const char* how);
     // Per tick. me: your fighter; clone: the clone's fighter (null: none in). keys: the camera's, read by the caller only while
     // no menu is open.
-    void Tick(hsm::game::Adapter& a, hsm::ue::UObject* me, hsm::ue::UObject* clone, bool offline, bool fightLevel, const PilotKeys& keys, float dt);
+    // gameMode: the live level's (pilot_rounds= reads its Match Won).
+    void Tick(hsm::game::Adapter& a, hsm::ue::UObject* gameMode, hsm::ue::UObject* me, hsm::ue::UObject* clone, bool offline, bool fightLevel,
+              const PilotKeys& keys, float dt);
     // The brain in your body, for the clone-thinking overlay while the camera is on your fighter (null: none).
     const ClonePlayer* brain() const { return on_ && player_ && player_->ready() && !views_.onClone() ? player_.get() : nullptr; }
     void SetMind(bool on) { mind_ = on; if (player_) player_->SetMind(on); }
     const LifeResult* lastLife() const { return player_ ? &player_->lastLife() : nullptr; }
     std::string Describe() const;
+    // pilot_rounds= (hsm_pilot.h PilotRounds), changed from the menu while it is on.
+    void SetRounds(uint8_t mode) { rounds_ = hsm::clone::PilotRounds(mode < hsm::clone::kPilotRoundsCount ? mode : 0); }
+    // The round ended while it fought for you, with pilot_rounds= on: it fights the next level's round too.
+    bool roundOver() const { return on_ && rounds_ != hsm::clone::PilotRounds::Off && steps_.over(); }
 private:
+    void Rounds(hsm::game::Adapter& a, hsm::ue::UObject* gameMode, hsm::ue::UObject* me, float dt);
+    void TalkKey(hsm::game::Adapter& a, hsm::ue::UObject* me, bool down);
     void Hook(hsm::game::Adapter& a, hsm::ue::UObject* me);
     void Camera(hsm::game::Adapter& a, hsm::ue::UObject* me, hsm::ue::UObject* foe, const PilotKeys& keys, float dt);
     void EndCamera(hsm::game::Adapter& a, hsm::ue::UObject* me);
@@ -61,6 +70,11 @@ private:
     uint64_t viewAt_ = 0, foeAt_ = 0;
     hsm::ue::UObject* foe_ = nullptr;
     int32_t foeIndex_ = -1;
+    hsm::clone::PilotRounds rounds_ = hsm::clone::PilotRounds::Off;
+    hsm::clone::PilotRoundSteps steps_;
+    std::string camKeys_;   // the camera's keys, for the log ("V first person or orbit, C its foe or you, X free flight")
+    float roundsDt_ = 0;
+    bool menuSaid_ = false;
 };
 
 // The recording a name plays (Clones/<name>.hsmclone, .hsmpack or .hsmmodel) is there.
