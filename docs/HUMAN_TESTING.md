@@ -988,3 +988,40 @@ Offline, Free Mode, a clone of your own recording, `duel=1`.
      with its own recording.
 273. With `Clones/` empty: the game's own offers, and the log says `hire: the hire list opened (...): no recording in Clones/
      yet (record a fight first)`. With `hire_fetch=0`: the game's own offers, and the log says `off`.
+274. Start `HalfswordUE5.exe` directly with Steam closed (0.6.4). Expected: after about 15 s `Fetch.log` says `fetch: Steam did not
+     start (...); Fetch works offline only` and, in the first level, `fetch: no Steam: your play is recorded as "<name>"`. In a Free
+     Mode fight `;` opens the menu (`fetch: menu open`), F8 starts Fetch fighting for you, and a clone chosen in Clone to fight comes
+     in. With Record my fighting on, the fight goes into `Clones/<name>.hsmclone`. Up to 0.6.3 every key did nothing here.
+
+### The ONLINE tab: get and share recordings (0.7.1-beta1) — PENDING — HUMAN TESTING
+
+The database is `https://fetch.dudiebug.net` (no `online_db_url` line needed). `Fetch.log` says `online: the database is
+https://fetch.dudiebug.net:443` as the game starts.
+
+275. Open the menu and press Tab to ONLINE. Expected: a toolbar (Sort, Share one of mine, What I shared, Sign in with Steam), the
+     tiles of what is shared (or "Nothing shared yet") and the strip `Not signed in: browsing and getting need no sign-in`. Arrows
+     move between the toolbar and the tiles; Esc closes the menu. With `online_db=0` there is no ONLINE tab and the log says
+     `fetch: online_db=0: no ONLINE tab`.
+276. Sign in with Steam. Expected: Steam's sign-in page opens in the browser (`online: sign-in: Steam's page opened in the browser;
+     waiting`) and the menu says to come back. After signing in, the strip says `Signed in as <your Steam name>   0.0 of 5 GB
+     used` and the log says `online: signed in`. Restart the game: still signed in.
+277. Share one of mine: pick a recording, type a name (up to 32) and a description (up to 200), choose up to 3 tags, then Take
+     photo. Expected: the menu goes away; Enter takes the photo (`online: photo: taken (... bytes)`), Esc keeps the last one. Then
+     Share it. Expected: `online: sharing <file> as "<name>" (...)` then `online: shared <file> as <id>`, and the tile shows your
+     photo, the weapon, minutes, K/D and hits a minute.
+278. A recording over 100 MB (or `Clones/Dudiebug.hsmclone` if it is): Share it. Expected: "Share a shorter copy?" naming how many
+     old plays are left out; yes gives `online: sharing <file> without its N oldest of M plays (...)`. The file in `Clones/` is not
+     changed. An unpacked recording that packs to under 100 MB is shared whole without the question (`online: sharing <file>
+     packed to fit, all M plays (...)`).
+279. Share the same recording again under another name. Expected: "you already shared this as ...; update that one?" and Update
+     it replaces the listing (no second tile).
+280. Open someone else's tile (or have a second Steam account share one) and Get it. Expected: `online: got <id> as
+     Clones\<name>.hsmclone`, the note `"<name>" is in your clones now`, and it is in Clone to fight. Fight it.
+281. Like it (the count goes up; again takes it back) and Report... with a reason. Expected: "Thanks: the report went in".
+282. Keep it updated on one of yours (its card or the Share form). Record more fighting into that recording, then restart the
+     game. Expected within a minute of the first level: `online: keep it updated: <file> has grown (... -> ... bytes); sharing it
+     again over <id>`.
+283. What I shared: your listings and storage used. Remove one (press it twice). Expected: `online: removed <id>`; its tile goes.
+284. A recording made with armour or weapons from a mod. Expected: its card says `Modded:` and the mod's name (as the folder the
+     mod puts its items in, e.g. CustomArmour); a recording in the game's own kit says nothing.
+285. Unplug the network and Get or Share. Expected: a plain note that the server cannot be reached; the game goes on.

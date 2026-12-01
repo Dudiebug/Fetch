@@ -8,10 +8,13 @@
 #include "clone/hsm_clone_reload.h"
 #include "clone/hsm_clone_rules.h"
 #include "clone/hsm_fetch_menu.h"
+#include "clone/hsm_online_menu.h"
+#include "clone/hsm_online_photo.h"
 #include "clone/hsm_pilot.h"
 #include "hire.h"
 #include "log.h"
 #include "mod_link.h"
+#include "online.h"
 #include "paths.h"
 #include "pilot.h"
 #include "steam_lobby.h"
@@ -26,6 +29,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -111,6 +115,9 @@ constexpr char kDefaultIni[] =
     "life_card=1\r\n"
     "; menu_pause=1: offline, the game pauses while the Fetch menu is open. 0: it plays on.\r\n"
     "menu_pause=1\r\n"
+    "; online_db=1: the menu's ONLINE tab: other players' recordings to get, and yours to share (fetch.dudiebug.net). 0: no tab,\r\n"
+    "; and Fetch never goes online for it.\r\n"
+    "online_db=1\r\n"
     "; look_log=1 writes each look of the replay clone to Fetch.looks.csv next to Fetch.log: what it saw and what it picked.\r\n"
     "look_log=0\r\n"
     "; blind_ab=<a setting of the rework, such as split>: each life of the clone has that setting on or off, as often one as the\r\n"
@@ -229,6 +236,48 @@ std::vector<std::string> ListRecordings() {
     FindClose(h);
     std::sort(out.begin(), out.end());
     return out;
+}
+
+// The game's screenshots (HighResShot): Saved/Screenshots/<platform>/ beside the game, or under %LOCALAPPDATA%.
+std::vector<std::wstring> ShotDirs() {
+    std::vector<std::wstring> bases = {ModFilePath(L"..\\..\\Saved\\Screenshots\\")};
+    wchar_t local[MAX_PATH];
+    if (DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH); n && n < MAX_PATH) bases.push_back(std::wstring(local) + L"\\HalfSwordUE5\\Saved\\Screenshots\\");
+    std::vector<std::wstring> dirs;
+    for (const std::wstring& b : bases) {
+        dirs.push_back(b);
+        WIN32_FIND_DATAW d;
+        HANDLE h = FindFirstFileW((b + L"*").c_str(), &d);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            if ((d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && d.cFileName[0] != L'.') dirs.push_back(b + d.cFileName + L"\\");
+        } while (FindNextFileW(h, &d));
+        FindClose(h);
+    }
+    return dirs;
+}
+// The newest .png written after `after` in those, and its size; empty: none yet.
+std::wstring NewestShot(ULONGLONG after, uint64_t& size) {
+    std::wstring best;
+    ULONGLONG bestAt = after;
+    for (const std::wstring& dir : ShotDirs()) {
+        WIN32_FIND_DATAW d;
+        HANDLE h = FindFirstFileW((dir + L"*.png").c_str(), &d);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            const ULONGLONG at = ULONGLONG(d.ftLastWriteTime.dwHighDateTime) << 32 | d.ftLastWriteTime.dwLowDateTime;
+            if (!(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && at > bestAt) {
+                bestAt = at; best = dir + d.cFileName; size = uint64_t(d.nFileSizeHigh) << 32 | d.nFileSizeLow;
+            }
+        } while (FindNextFileW(h, &d));
+        FindClose(h);
+    }
+    return best;
+}
+ULONGLONG FileTimeNow() {
+    FILETIME f;
+    GetSystemTimeAsFileTime(&f);
+    return ULONGLONG(f.dwHighDateTime) << 32 | f.dwLowDateTime;
 }
 
 bool FileThere(const std::wstring& path) {
@@ -371,6 +420,8 @@ Config LoadConfig() {
     c.hireFetch = ReadIni(ini, L"hire_fetch", L"1") != "0";
     c.lifeCard = ReadIni(ini, L"life_card", L"1") != "0";
     c.menuPause = ReadIni(ini, L"menu_pause", L"1") != "0";
+    c.onlineDb = ReadIni(ini, L"online_db", L"1") != "0";
+    c.onlineDbUrl = ReadIni(ini, L"online_db_url", L"");
     return c;
 }
 
@@ -396,6 +447,13 @@ public:
         HSM_LOG("fetch: compress=%d: %s", cfg_.compress ? 1 : 0, cfg_.compress ? "recordings are packed as they are written" : "recordings are written as before 0.4.0");
         if (!cfg_.recordClones) HSM_LOG("fetch: record_clones=0: nothing is recorded while a clone is in the fight");
         if (!cfg_.recordOnline) HSM_LOG("fetch: record_online=0: nothing is recorded in a Steam lobby");
+        if (cfg_.onlineDb) {
+            db_ = std::make_unique<Online>(cfg_.onlineDbUrl, ModFilePath(L"Clones\\"));
+            db_->Info();
+        } else {
+            menu_.SetOnlineTab(false);
+            HSM_LOG("fetch: online_db=0: no ONLINE tab");
+        }
     }
     SteamLobby lobby;
     // Worker thread, before the first tick.
@@ -430,11 +488,13 @@ public:
         const bool holdClone = ReloadTick();
         MergeDone();
         PackOldDone();
-        if (!named_ && lobby.Up()) {   // the game may start straight into a lobby
+        DbTick();
+        if (!named_ && (lobby.Up() || lobby.NoSteam())) {   // the game may start straight into a lobby
             named_ = true;
-            mine_ = SteamName();
+            mine_ = lobby.Up() ? SteamName() : std::string();
             if (mine_.empty()) mine_ = "player";
             name_ = cfg_.name.empty() ? mine_ : cfg_.name;
+            if (!lobby.Up()) HSM_LOG("fetch: no Steam: your play is recorded as \"%s\" (name= in Fetch.ini sets it)", name_.c_str());
         }
         if (cfg_.record) {
             // Nothing until Steam says whose the play is (named_), and nothing in a lobby with record_online=0.
@@ -479,6 +539,7 @@ public:
         pausedTickAt_ = now;
         LinkTick();
         lobby.Tick(now);
+        DbTick();
         MenuTick(lobby.Offline());
         if (const interop::FetchState f = LinkState(); !(f == told_)) { told_ = f; Link().Write(f); }
     }
@@ -486,7 +547,9 @@ private:
     // What HSMMod is told. The menu counts as open for a moment after it shuts: the Enter that chose Close, or Esc, is still
     // down then, and HSMMod must not take that press for its chat key.
     static constexpr ULONGLONG kMenuTailMs = 300;
-    interop::FetchState LinkState() const { return {menu_.open() || GetTickCount64() < menuTailUntil_, menu_.typing()}; }
+    interop::FetchState LinkState() const { return {menu_.open() || GetTickCount64() < menuTailUntil_, Typing()}; }
+    bool OnWeb() const { return db_ && menu_.open() && menu_.tab() == clone::MenuTab::Online; }
+    bool Typing() const { return menu_.typing() || (OnWeb() && web_.typing()); }
 
     // The link page with HSMMod (mod_link.h): Fetch's half out and HSMMod's in, every tick, before anything else (a level that
     // will not resolve too, so the beat goes on). dt is real time: the game's own is slowed down with the fight.
@@ -669,18 +732,32 @@ private:
         if (!cfg_.menuKey && !cfg_.mindKey && !cfg_.notMeKey && !cfg_.pilotKey) return;
         keys_.Poll();
         // Fetch fights for you, or gives your fighter back: not with the menu open (its row does it there).
-        if (cfg_.pilotKey && !menu_.open() && !menu_.typing() && keys_.Pressed(cfg_.pilotKey)) {
+        if (cfg_.pilotKey && !menu_.open() && !Typing() && keys_.Pressed(cfg_.pilotKey)) {
             if (pilot_.on()) pilot_.Stop(adapter_, "its key");
             else StartPilot(offline, "its key");
         }
         // "That is not me", offline, with no menu open.
-        if (cfg_.notMeKey && offline && !menu_.open() && !menu_.typing() && keys_.Pressed(cfg_.notMeKey)) player_->NotMe();
+        if (cfg_.notMeKey && offline && !menu_.open() && !Typing() && keys_.Pressed(cfg_.notMeKey)) player_->NotMe();
         // The overlay's key, offline, but not while a name is typed.
-        if (cfg_.mindKey && offline && !menu_.typing() && keys_.Pressed(cfg_.mindKey)) SetShowMind(!cfg_.showMind, "its key");
+        if (cfg_.mindKey && offline && !Typing() && keys_.Pressed(cfg_.mindKey)) SetShowMind(!cfg_.showMind, "its key");
         if (!cfg_.menuKey) return;
         if (menu_.typing()) { for (const clone::TypeKey& k : keys_.Typed()) Apply(menu_.Type(k, settings_, lists_)); }   // the menu key is a letter too
+        else if (OnWeb() && web_.typing()) { for (const clone::TypeKey& k : keys_.Typed()) WebAct(web_.Type(k)); }
+        else if (OnWeb() && web_.photo()) {   // photo mode: the menu is hidden; Enter takes it, Esc keeps the last
+            if (!shotWait_) WebAct(web_.PhotoKey(keys_.Nav()));
+        }
         else if (keys_.Pressed(cfg_.menuKey)) { if (menu_.open()) CloseMenu(); else OpenMenu(offline); }
-        else if (menu_.open()) Apply(menu_.Key(keys_.Nav(), settings_, lists_));
+        else if (menu_.open()) {
+            const clone::MenuKey k = keys_.Nav();
+            if (OnWeb() && k != clone::MenuKey::NextTab && k != clone::MenuKey::PrevTab) {
+                bool closes = false;
+                WebAct(web_.Key(k, lists_.recordings, closes));
+                if (closes) CloseMenu();
+            } else {
+                Apply(menu_.Key(k, settings_, lists_));
+            }
+        }
+        if (OnWeb() != webOpen_) { webOpen_ = OnWeb(); if (webOpen_) WebOpened(); }
         if (!menu_.open()) return;
         settings_.online = !offline;   // a lobby joined or left with the menu open
         if (interop::FetchMenuMustClose(offline, Link().live(), Link().hsm())) {
@@ -697,16 +774,163 @@ private:
             GameClock().Resume(GetTickCount64());
             HSM_LOG("fetch: menu: a Steam lobby; the game plays on");
         }
+        if (OnWeb() && web_.photo()) { ui::MenuTick(false, {}); return; }   // hidden for the photo
+        if (OnWeb()) WantPhotos();
         const ui::MenuClick click = ui::MenuTick(true, View());
         using K = ui::MenuClick::Kind;
         switch (click.kind) {
             case K::None: break;
             case K::Tab: Apply(menu_.ClickTab(clone::MenuTab(click.index))); break;
-            case K::Row: Apply(menu_.ClickRow(click.index, settings_, lists_)); break;
+            case K::Row:
+                if (OnWeb()) WebAct(web_.ClickLine(click.index, lists_.recordings));
+                else Apply(menu_.ClickRow(click.index, settings_, lists_));
+                break;
+            case K::Tool: if (OnWeb()) WebAct(web_.ClickTool(click.index)); break;
+            case K::Tile: if (OnWeb()) WebAct(web_.ClickTile(click.index)); break;
             case K::Item: Apply(menu_.ClickItem(click.index, settings_, lists_)); break;
             case K::MergeItem: Apply(menu_.ClickMergeItem(click.index, settings_, lists_)); break;
             case K::Close: Apply(menu_.ClickClose()); break;
-            case K::Away: menu_.ClickAway(); break;
+            case K::Away: menu_.ClickAway(); web_.ClickAway(); break;
+        }
+    }
+
+    // The online database (online_db=1): its answers, Keep it updated every hour, and the photo being taken.
+    static constexpr ULONGLONG kAutoUpdateEveryMs = 3600 * 1000, kShotWaitMs = 10000;
+    void DbTick() {
+        if (!db_) return;
+        const ULONGLONG now = GetTickCount64();
+        if (now >= autoAt_) { autoAt_ = now + kAutoUpdateEveryMs; db_->AutoUpdate(); }
+        web_.Working(db_->Busy());
+        OnlineResult r;
+        while (db_->Poll(r)) DbResult(r);
+        ShotTick(now);
+    }
+    void WebOpened() {
+        web_.SetShared(db_->SharedList());
+        WebAct(web_.Opened());
+        if (db_->SignedIn()) db_->Me();
+    }
+    void DbResult(OnlineResult& r) {
+        using R = OnlineResult::Kind;
+        switch (r.kind) {
+            case R::Info: web_.SetInfo(r.info); break;
+            case R::List: web_.SetCards(r.cards, r.more, listAppend_); break;
+            case R::Me: web_.SetMe(r.me, true); web_.SetShared(db_->SharedList()); break;
+            case R::SignedIn: web_.SetMe(r.me, r.ok); web_.WaitDone(); if (r.ok) db_->Me(); break;
+            case R::SignedOut: web_.SetSignedIn(false); break;
+            case R::Got: web_.Update(r.card); lists_.clones = ListClones(); lists_.recordings = ListRecordings(); break;
+            case R::Liked: web_.Update(r.card); break;
+            case R::Reported: break;
+            case R::Removed: web_.Removed(r.card.id); web_.SetShared(db_->SharedList()); break;
+            case R::Shared:
+                web_.ShareDone();
+                web_.SetShared(db_->SharedList());
+                photoPng_.clear();
+                listAppend_ = false;
+                db_->List(web_.sort(), "", "", "", 0);
+                break;
+            case R::TrimAsk: web_.AskTrim(r.text); break;
+            case R::Photo:
+                if (!r.png.empty()) {
+                    if (photos_.size() > 200) { photos_.clear(); askedPhotos_.clear(); }   // asked again as they are shown
+                    photos_[r.id] = {askedPhotos_[r.id], r.png};
+                }
+                break;
+            case R::AutoSet: web_.SetShared(db_->SharedList()); break;
+            case R::Failed:
+                web_.WaitDone();
+                if (!r.sameAs.empty()) web_.SameAs(r.sameAs);
+                break;
+        }
+        // What the player is told: the worker's words (a refusal word for word), not for the quiet ones.
+        if (!r.text.empty() && r.kind != R::Photo && r.kind != R::TrimAsk && r.kind != R::Info && r.kind != R::List && r.kind != R::Me) web_.Say(r.text);
+    }
+    // The photos the tiles and the open card show: from the cache, else asked for once.
+    void WantPhotos() {
+        const clone::online::OnlinePage p = web_.Page(lists_.recordings, std::string());
+        auto want = [&](const std::string& id, int64_t updated) {
+            const auto had = photos_.find(id);
+            if (had != photos_.end() && had->second.first == updated) return;
+            const auto asked = askedPhotos_.find(id);
+            if (asked != askedPhotos_.end() && asked->second == updated) return;
+            askedPhotos_[id] = updated;
+            db_->Photo(id, updated);
+        };
+        for (const clone::online::Tile& t : p.tiles) if (t.photo) want(t.id, t.updated);
+        if (!p.photoId.empty()) want(p.photoId, p.photoUpdated);
+    }
+    void WebAct(clone::online::OnlineAct a) {
+        using A = clone::online::OnlineAct;
+        if (!db_ || a == A::None) return;
+        const clone::online::Card& c = web_.card();
+        switch (a) {
+            case A::None: break;
+            case A::List: listAppend_ = false; db_->List(web_.sort(), "", "", "", 0); break;
+            case A::More: listAppend_ = true; db_->List(web_.sort(), "", "", "", web_.page()); break;
+            case A::Open: break;
+            case A::Get: web_.Say("Getting " + c.name + "..."); db_->Get(c); break;
+            case A::Like: db_->Like(c.id, !c.liked); break;
+            case A::Report: db_->Report(c.id, web_.reason()); break;
+            case A::Share: case A::TrimYes: {
+                const clone::online::ShareForm& f = web_.share();
+                ShareRequest s;
+                s.recording = f.recording; s.name = f.name; s.description = f.description; s.tags = f.tags;
+                s.autoUpdate = f.autoUpdate; s.replace = f.replace; s.trimOk = a == A::TrimYes;
+                if (f.photo) s.photo = photoPng_;
+                web_.Say("Sharing " + f.name + "...");
+                db_->Share(s);
+                break;
+            }
+            case A::SignIn: web_.WaitSignIn(); db_->SignIn(); break;
+            case A::SignOut: db_->SignOut(); break;
+            case A::Remove: db_->Remove(c.id); break;
+            case A::AutoSet: db_->SetAutoUpdate(c.id, web_.autoOn()); break;
+            case A::Photo: HSM_LOG("online: photo mode: the menu is hidden; Enter takes it, Esc keeps the last"); break;
+            case A::TakePhoto:
+                shotWait_ = true;
+                shotAt_ = GetTickCount64();
+                shotAfter_ = FileTimeNow();
+                shotSize_ = 0;
+                adapter_.ConsoleCommand("HighResShot 1");
+                HSM_LOG("online: photo: HighResShot 1 asked for");
+                break;
+            case A::Cancel: db_->Cancel(); web_.WaitDone(); break;
+            case A::Me: web_.SetShared(db_->SharedList()); if (db_->SignedIn()) db_->Me(); break;
+        }
+    }
+    // The screenshot HighResShot writes: waited for until its size stops changing, then cut to the photo.
+    void ShotTick(ULONGLONG now) {
+        if (!shotWait_) return;
+        uint64_t size = 0;
+        const std::wstring f = NewestShot(shotAfter_, size);
+        if (!f.empty() && size > 0 && size == shotSize_) {
+            shotWait_ = false;
+            std::string bytes;
+            if (FILE* h = _wfopen(f.c_str(), L"rb")) {
+                bytes.resize(size_t(size));
+                bytes.resize(fread(bytes.data(), 1, bytes.size(), h));
+                fclose(h);
+            }
+            std::string png = clone::online::ShotToPhoto(bytes);
+            DeleteFileW(f.c_str());   // made only for this
+            if (png.empty()) {
+                HSM_LOG("online: photo: %ls (%llu bytes) could not be read", f.c_str(), (unsigned long long)size);
+                web_.PhotoLeft();
+                web_.Say("The photo could not be read; the last one stays");
+                return;
+            }
+            photoPng_ = std::move(png);
+            web_.PhotoTaken();
+            web_.Say("Photo taken");
+            HSM_LOG("online: photo: taken (%zu bytes)", photoPng_.size());
+            return;
+        }
+        shotSize_ = size;
+        if (now - shotAt_ > kShotWaitMs) {
+            shotWait_ = false;
+            web_.PhotoLeft();
+            web_.Say("The photo could not be taken (no screenshot came); the last one stays");
+            HSM_LOG("online: photo: no screenshot under Saved/Screenshots after %llu s", (unsigned long long)(kShotWaitMs / 1000));
         }
     }
 
@@ -1003,6 +1227,14 @@ private:
         v.typing = menu_.typing();
         v.paused = menuPaused_;
         v.page = menu_.Page(settings_, lists_, cfg_.pilotKey ? clone::MenuKeyName(cfg_.pilotKey) : std::string(), cfg_.pilotNoKey);
+        if (OnWeb()) {
+            v.web = true;
+            v.online = web_.Page(lists_.recordings, db_->Progress());
+            v.photos = &photos_;
+            v.page.note = web_.note();
+            v.typing = web_.typing();
+            return v;
+        }
         if (v.page.note.empty()) {
             std::string merging;
             if (settings_.merging) {
@@ -1066,6 +1298,17 @@ private:
     std::string level_, name_, mine_;   // name_: the recording play goes into; mine_: the player's own (Steam) name
     bool named_ = false;
     bool online_ = false;               // in a Steam lobby, as the last tick saw it (Joined)
+    // The online database (online_db=1; null without it), its tab, and the photos it shows: id -> (updated, PNG).
+    std::unique_ptr<Online> db_;
+    clone::online::OnlineMenu web_;
+    bool webOpen_ = false, listAppend_ = false;
+    ULONGLONG autoAt_ = 0;
+    std::map<std::string, std::pair<int64_t, std::string>> photos_;
+    std::map<std::string, int64_t> askedPhotos_;
+    std::string photoPng_;              // the photo taken for the next Share
+    bool shotWait_ = false;
+    ULONGLONG shotAt_ = 0, shotAfter_ = 0;
+    uint64_t shotSize_ = 0;
     // The link with HSMMod: when it was last ticked, Fetch's half as last written, and what the log has said of HSMMod.
     ULONGLONG linkAt_ = 0, menuTailUntil_ = 0;
     interop::FetchState told_;

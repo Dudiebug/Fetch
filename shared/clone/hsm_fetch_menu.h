@@ -13,8 +13,8 @@
 namespace hsm::clone {
 
 enum class MenuKey : uint8_t { None, Up, Down, Left, Right, Enter, Close, NextTab, PrevTab };
-enum class MenuTab : uint8_t { Fight, Vs, Hire, Record, Files, Show };
-constexpr int kMenuTabs = 6;
+enum class MenuTab : uint8_t { Fight, Vs, Hire, Record, Files, Show, Online };
+constexpr int kMenuTabs = 7;   // ONLINE (online_db=1) has no rows: hsm_online_menu.h is its page
 enum class MenuRow : uint8_t {
     Clone, Brain, CloneWeapon, Duel, Respawn,   // FIGHT
     Pilot, PilotClone, PilotView,               // FETCH VS FETCH
@@ -75,6 +75,7 @@ inline const char* TabName(MenuTab t) {
         case MenuTab::Record: return "RECORD";
         case MenuTab::Files: return "RECORDINGS";
         case MenuTab::Show: return "SHOW";
+        case MenuTab::Online: return "ONLINE";
     }
     return "";
 }
@@ -88,6 +89,7 @@ inline std::vector<MenuRow> TabRows(MenuTab t) {
         case MenuTab::Record: return {R::Record, R::RecordTo, R::Rename};
         case MenuTab::Files: return {R::Merge, R::PackOld};
         case MenuTab::Show: return {R::ShowMind, R::LifeCard, R::MenuPause};
+        case MenuTab::Online: return {};
     }
     return {};
 }
@@ -246,6 +248,7 @@ struct MenuDrop {
 struct MenuPage {
     MenuTab tab = MenuTab::Fight;
     bool merge = false;     // the Merge page, in place of the tab's rows
+    bool onlineTab = true;  // ONLINE is shown (online_db=1)
     std::string title;      // the Merge page's
     std::vector<MenuLine> lines;
     MenuDrop drop;
@@ -410,7 +413,10 @@ public:
     void Open() { open_ = true; }
     void Close() { open_ = false; entry_.Cancel(); note_.clear(); merge_ = false; drop_ = false; armed_ = mergeArmed_ = false; }
     MenuTab tab() const { return tab_; }
-    MenuRow row() const { return Rows()[size_t(row_)]; }
+    MenuRow row() const { const std::vector<MenuRow> r = Rows(); return r.empty() ? MenuRow::Clone : r[size_t(row_)]; }
+    // ONLINE is shown only with online_db=1: without it, Tab passes over it and a click on it does nothing.
+    bool onlineTab() const { return onlineTab_; }
+    void SetOnlineTab(bool on) { onlineTab_ = on; if (!on && tab_ == MenuTab::Online) GoTab(MenuTab::Fight); }
     int rowIndex() const { return row_; }
     bool dropOpen() const { return drop_; }
     // The Merge page: the recordings in Clones/, then the merged clone's name, Make and Back. Enter or a click picks a recording
@@ -479,12 +485,18 @@ public:
         const bool wasArmed = armed_, wasMergeArmed = mergeArmed_;
         armed_ = mergeArmed_ = false;
         if (k == MenuKey::NextTab || k == MenuKey::PrevTab) {
-            GoTab(MenuTab((int(tab_) + (k == MenuKey::NextTab ? 1 : kMenuTabs - 1)) % kMenuTabs));
+            MenuTab t = MenuTab((int(tab_) + (k == MenuKey::NextTab ? 1 : kMenuTabs - 1)) % kMenuTabs);
+            if (t == MenuTab::Online && !onlineTab_) t = MenuTab((int(t) + (k == MenuKey::NextTab ? 1 : kMenuTabs - 1)) % kMenuTabs);
+            GoTab(t);
             return MenuChange::None;
         }
         if (merge_) return MergeKey(k, s, lists.recordings, wasMergeArmed);
         if (drop_) return DropKey(k, s, lists);
         const int n = int(Rows().size());
+        if (n == 0) {   // ONLINE: its own page takes the keys (hsm_online_menu.h); only Esc is the menu's
+            if (k == MenuKey::Close) { Close(); return MenuChange::Closed; }
+            return MenuChange::None;
+        }
         switch (k) {
             case MenuKey::Close: Close(); return MenuChange::Closed;
             case MenuKey::Up: row_ = (row_ + n - 1) % n; return MenuChange::None;
@@ -495,7 +507,7 @@ public:
 
     // The mouse: what a click does is what the keys do. A click shuts a dropdown, or a name being typed, unless it is on them.
     MenuChange ClickTab(MenuTab t) {
-        if (!open_) return MenuChange::None;
+        if (!open_ || (t == MenuTab::Online && !onlineTab_) || int(t) >= kMenuTabs) return MenuChange::None;
         note_.clear(); armed_ = mergeArmed_ = false;
         GoTab(t);
         return MenuChange::None;
@@ -688,11 +700,13 @@ private:
     bool mergeArmed_ = false;   // Make it waits for its second press
     std::vector<std::string> picks_;
     std::string mergeName_;
+    bool onlineTab_ = true;
 };
 
 inline MenuPage Menu::Page(const MenuSettings& s, const MenuLists& lists, const std::string& pilotKey, const std::string& pilotNoKey) const {
     MenuPage p;
     p.tab = tab_;
+    p.onlineTab = onlineTab_;
     p.note = note_;
     if (!merge_) {
         const std::vector<MenuRow> rows = Rows();

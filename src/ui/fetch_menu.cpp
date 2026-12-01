@@ -3,6 +3,7 @@
 #include "ui/umg.h"
 #include "log.h"
 #include <windows.h>
+#include <map>
 
 namespace fetch::ui {
 using namespace hsm;
@@ -10,6 +11,7 @@ using namespace hsm::ue;
 using namespace hsm::ui;
 using namespace hsm::style;
 namespace clone = hsm::clone;
+namespace online = hsm::clone::online;
 
 namespace {
 constexpr ULONGLONG kScanEveryMs = 1000;
@@ -38,6 +40,26 @@ struct Drop {
     std::array<DropRow, clone::kDropShown> items;
     Text more;
 };
+// The ONLINE tab: a toolbar card, a photo tile, and the open card's head (big photo, title, detail, description).
+struct Tool {
+    Card card;
+    Text label;
+};
+struct TileW {
+    Card card;
+    Icon photo;
+    Text band, name, sub;
+};
+constexpr float kTilePhotoW = 120, kTilePhotoH = 160, kCardPhotoW = 180, kCardPhotoH = 240;
+// A photo made into a texture, kept while the engine has it (ImportBufferAsTexture2D's textures are not rooted: an Image
+// holding one keeps it; the rest may go, and are made again).
+struct Tex {
+    int64_t updated = 0;
+    UObject* texture = nullptr;
+    int32_t index = -1;
+    UClass* cls = nullptr;
+    bool failed = false;
+};
 struct Widgets {
     UClass* hudClass = nullptr;
     UObject* hud = nullptr; int32_t hudIndex = -1;
@@ -56,6 +78,16 @@ struct Widgets {
     std::array<Line, clone::kMenuLines> lines;
     std::array<Drop, clone::kTabRowsMax> drops;
     std::array<Text, kStatusParts> status;
+    Box statusParts;
+    Text webStatus;
+    // ONLINE
+    Box web, tools, cardHead;
+    Grid grid;
+    std::array<Tool, online::kTools> tool;
+    std::array<TileW, online::kTilesShown> tiles;
+    Text webTitle, webMore, cardTitle, cardInfo, cardText;
+    Icon cardPhoto;
+    std::map<std::string, Tex> textures;
     // While the menu is open: the HUD's and its root canvas's visibility, put back on close (-1: left as it was).
     bool shown = false;
     int hudVis = -1, rootVis = -1;
@@ -170,6 +202,119 @@ bool BuildDrop(Box& column, Drop& d) {
     return true;
 }
 
+bool BuildTile(Grid& grid, TileW& t, int at) {
+    Kit& k = w.menuKit;
+    if (!MakeCard(k, t.card, {6, 6, 6, 6})) return false;
+    grid.Add(t.card.button, at / online::kTilesAcross, at % online::kTilesAcross).Align(HAlign::Fill, VAlign::Fill);
+    Box col = k.MakeColumn();
+    Fixed box = k.MakeFixed();
+    t.photo = k.MakeIcon();
+    t.band = MakeText(k, 11, kMenuAccentInk);
+    t.name = MakeText(k, 14, kMenuText);
+    t.sub = MakeText(k, 11, kMenuDim);
+    if (!col || !box || !t.photo || !t.band || !t.name || !t.sub) return false;
+    t.card.face.Content(col).Align(HAlign::Fill, VAlign::Top);
+    box.Width(kTilePhotoW); box.Height(kTilePhotoH);
+    col.Add(box).Align(HAlign::Center, VAlign::Top);
+    box.Content(t.photo).Align(HAlign::Fill, VAlign::Fill);
+    t.photo.Size({kTilePhotoW, kTilePhotoH});
+    t.photo.Color(kMenuPanel);
+    t.band.Wrap(true);
+    col.Add(t.band).Align(HAlign::Fill, VAlign::Top).Padding({0, 4, 0, 0});
+    col.Add(t.name).Align(HAlign::Fill, VAlign::Top).Padding({0, 2, 0, 0});
+    col.Add(t.sub).Align(HAlign::Fill, VAlign::Top);
+    return true;
+}
+
+// ONLINE's own widgets, between the tabs and the lines: a title, the toolbar, the tiles and the open card's head.
+bool BuildWeb(Box& column) {
+    Kit& k = w.menuKit;
+    w.web = k.MakeColumn();
+    w.tools = k.MakeRow();
+    w.grid = k.MakeGrid();
+    w.cardHead = k.MakeRow();
+    w.webTitle = MakeText(k, 17, kBone);
+    w.webMore = MakeText(k, 12, kMenuDim);
+    if (!w.web || !w.tools || !w.grid || !w.cardHead || !w.webTitle || !w.webMore) return false;
+    column.Add(w.web).Align(HAlign::Fill, VAlign::Top);
+    w.web.Add(w.webTitle).Align(HAlign::Fill, VAlign::Top).Padding({2, 0, 0, 6});
+    w.web.Add(w.tools).Align(HAlign::Fill, VAlign::Top).Padding({0, 0, 0, 6});
+    for (int i = 0; i < online::kTools; ++i) {
+        Tool& t = w.tool[size_t(i)];
+        if (!MakeCard(k, t.card, {10, 6, 10, 6})) return false;
+        w.tools.Add(t.card.button).Fill(1).Align(HAlign::Fill, VAlign::Fill).Padding({i ? 3.f : 0.f, 0, i + 1 == online::kTools ? 0.f : 3.f, 0});
+        t.label = MakeText(k, 14, kMenuText);
+        if (!t.label) return false;
+        t.label.Align(Justify::Center);
+        t.card.face.Content(t.label).Align(HAlign::Center, VAlign::Center);
+    }
+    w.web.Add(w.grid).Align(HAlign::Fill, VAlign::Top);
+    w.grid.SlotPadding({3, 3, 3, 3});
+    for (int i = 0; i < online::kTilesShown; ++i)
+        if (!BuildTile(w.grid, w.tiles[size_t(i)], i)) return false;
+    w.web.Add(w.webMore).Align(HAlign::Fill, VAlign::Top).Padding({2, 4, 0, 0});
+    // The open card: its photo at the left; title, detail and description at the right.
+    Fixed box = k.MakeFixed();
+    Box words = k.MakeColumn();
+    w.cardPhoto = k.MakeIcon();
+    w.cardTitle = MakeText(k, 22, kMenuAccentInk);
+    w.cardInfo = MakeText(k, 14, kMenuText);
+    w.cardText = MakeText(k, 13, kMenuDim);
+    if (!box || !words || !w.cardPhoto || !w.cardTitle || !w.cardInfo || !w.cardText) return false;
+    w.web.Add(w.cardHead).Align(HAlign::Fill, VAlign::Top).Padding({0, 0, 0, 8});
+    box.Width(kCardPhotoW); box.Height(kCardPhotoH);
+    w.cardHead.Add(box).Auto().Align(HAlign::Left, VAlign::Top);
+    box.Content(w.cardPhoto).Align(HAlign::Fill, VAlign::Fill);
+    w.cardPhoto.Size({kCardPhotoW, kCardPhotoH});
+    w.cardHead.Add(words).Fill(1).Align(HAlign::Fill, VAlign::Top).Padding({16, 0, 0, 0});
+    words.Add(w.cardTitle).Align(HAlign::Fill, VAlign::Top);
+    words.Add(w.cardInfo).Align(HAlign::Fill, VAlign::Top).Padding({0, 4, 0, 0});
+    words.Add(w.cardText).Align(HAlign::Fill, VAlign::Top).Padding({0, 8, 0, 0});
+    w.cardInfo.Wrap(true);
+    w.cardText.Wrap(true);
+    w.web.Show(false);
+    return true;
+}
+
+// A photo's texture: from the cache while the engine still has it, else made from its PNG (one a tick: `budget`).
+UObject* PhotoTexture(const std::string& id, const MenuView& view, int& budget) {
+    if (!view.photos) return nullptr;
+    const auto have = view.photos->find(id);
+    if (have == view.photos->end()) return nullptr;
+    Tex& t = w.textures[id];
+    if (t.updated != have->second.first) t = Tex{have->second.first};
+    if (t.texture && ObjectAt(t.index) == t.texture && ClassOf(t.texture) == t.cls) return t.texture;
+    t.texture = nullptr;
+    if (t.failed || budget <= 0) return nullptr;
+    --budget;
+    const std::string& png = have->second.second;
+    UObject* cls = FindObject("KismetRenderingLibrary", "Class");
+    UObject* lib = cls ? DefaultObject(reinterpret_cast<UClass*>(cls)) : nullptr;
+    if (!lib || png.empty()) { t.failed = true; return nullptr; }
+    std::string bytes = png;   // read by the engine; ours
+    FByteArray buffer{reinterpret_cast<uint8_t*>(bytes.data()), int32_t(bytes.size()), int32_t(bytes.size())};
+    Call c(lib, "ImportBufferAsTexture2D");
+    c.set<UObject*>("WorldContextObject", w.hud).set("Buffer", buffer);
+    UObject* tex = c.invoke() ? c.get<UObject*>("ReturnValue") : nullptr;
+    if (!tex) {
+        t.failed = true;
+        HSM_LOG("fetch: online: the photo of %s could not be made into a texture", id.c_str());
+        return nullptr;
+    }
+    t.texture = tex;
+    t.index = ObjectIndex(tex);
+    t.cls = ClassOf(tex);
+    if (w.textures.size() > 200) {   // old ones: dropped (the engine collects them)
+        for (auto it = w.textures.begin(); it != w.textures.end();) it = it->first == id ? std::next(it) : w.textures.erase(it);
+    }
+    return tex;
+}
+
+void ShowPhoto(Icon& icon, UObject* tex) {
+    icon.Texture(tex);
+    icon.Color(tex ? Rgba{1, 1, 1, 1} : kMenuPanel);
+}
+
 // The menu: built the first time it opens on each HUD, on a kit of its own whose widgets take the mouse.
 bool BuildMenu() {
     w.menuBuilt = true;
@@ -242,6 +387,7 @@ bool BuildMenu() {
         c.face.Content(tx).Align(HAlign::Center, VAlign::Center);
         tx.Set(clone::TabName(clone::MenuTab(t)));
     }
+    if (!BuildWeb(column)) return false;
     // The lines; a dropdown under each of the first kTabRowsMax (a tab's rows).
     Box lines = k.MakeColumn();
     if (!lines) return false;
@@ -260,7 +406,14 @@ bool BuildMenu() {
     column.Add(strip).Align(HAlign::Fill, VAlign::Bottom).Padding({0, 6, 0, 8});
     strip.Color(kMenuPanel);
     strip.Padding({14, 8, 14, 8});
-    strip.Content(parts).Align(HAlign::Fill, VAlign::Center);
+    Box stripCol = k.MakeColumn();
+    w.webStatus = MakeText(k, 14, kMenuText);
+    if (!stripCol || !w.webStatus) return false;
+    strip.Content(stripCol).Align(HAlign::Fill, VAlign::Center);
+    stripCol.Add(parts).Align(HAlign::Fill, VAlign::Center);
+    stripCol.Add(w.webStatus).Align(HAlign::Fill, VAlign::Center);
+    w.webStatus.Show(false);
+    w.statusParts = parts;
     static constexpr const char* kCaptions[kStatusParts] = {"RECORDING", "CLONE", "LAST LIFE"};
     for (int i = 0; i < kStatusParts; ++i) {
         Box part = k.MakeColumn();
@@ -390,7 +543,7 @@ MenuClick MenuTick(bool open, const MenuView& view) {
     if (!w.menuOk) return click;
     Show(true);
     const clone::MenuPage& p = view.page;
-    w.subtitle.Set(p.merge ? p.title : std::string("Settings are kept in Fetch.ini as you change them"));
+    w.subtitle.Set(p.merge ? p.title : view.web ? std::string("Recordings other players shared, and yours") : std::string("Settings are kept in Fetch.ini as you change them"));
     w.pill.Show(view.paused);
     auto take = [&](MenuClick::Kind kind, int index) {
         if (click.kind == MenuClick::Kind::None) click = {kind, index};
@@ -398,26 +551,77 @@ MenuClick MenuTick(bool open, const MenuView& view) {
     // Every shown button is read each tick (a click is a press and a release over it); the first click wins.
     for (int t = 0; t < clone::kMenuTabs; ++t) {
         Card& c = w.tabs[size_t(t)];
+        const bool tabShown = t != int(clone::MenuTab::Online) || p.onlineTab;
+        c.button.Show(tabShown);
+        if (!tabShown) continue;
         if (c.button.Clicked()) take(MenuClick::Kind::Tab, t);
         const bool on = !p.merge && int(p.tab) == t;
         Paint(c, on, c.button.Hovered());
         w.tabText[size_t(t)].Color(on ? kMenuAccentInk : c.button.Hovered() ? kMenuText : kMenuDim);
     }
+    // ONLINE: its title, toolbar and tiles (Browse) or the open card's head; its lines go in the menu's lines below.
+    const online::OnlinePage& o = view.online;
+    w.web.Show(view.web);
+    if (view.web) {
+        int budget = 1;
+        const bool browse = o.view == online::OnlineView::Browse, card = o.view == online::OnlineView::Card;
+        w.webTitle.Show(!card && !o.title.empty());
+        w.webTitle.Set(o.title);
+        w.tools.Show(browse);
+        w.grid.Show(browse && !o.empty);
+        for (size_t i = 0; i < w.tool.size(); ++i) {
+            Tool& t = w.tool[i];
+            const bool has = browse && i < o.tools.size();
+            t.card.button.Show(has);
+            if (!has) continue;
+            if (t.card.button.Clicked()) take(MenuClick::Kind::Tool, int(i));
+            t.label.Set(o.tools[i]);
+            t.label.Color(int(i) == o.toolChosen ? kMenuAccentInk : kMenuText);
+            Paint(t.card, int(i) == o.toolChosen, t.card.button.Hovered());
+        }
+        for (size_t i = 0; i < w.tiles.size(); ++i) {
+            TileW& t = w.tiles[i];
+            const bool has = browse && i < o.tiles.size();
+            t.card.button.Show(has);
+            if (!has) continue;
+            const online::Tile& m = o.tiles[i];
+            if (t.card.button.Clicked()) take(MenuClick::Kind::Tile, int(i));
+            ShowPhoto(t.photo, m.photo ? PhotoTexture(m.id, view, budget) : nullptr);
+            t.band.Set(m.band);
+            t.name.Set(m.name);
+            t.name.Color(m.chosen ? kBone : kMenuText);
+            std::string sub = m.uploader + "   " + m.likes + (m.liked ? " (you)" : "");
+            if (m.mine) sub += "   yours";
+            if (m.modded) sub += "   modded";
+            t.sub.Set(sub);
+            Paint(t.card, m.chosen, t.card.button.Hovered());
+        }
+        w.webMore.Show(browse && (o.empty || o.more));
+        w.webMore.Set(o.empty ? std::string("Nothing shared yet") : std::string("More below: go down past the last row"));
+        w.cardHead.Show(card);
+        if (card) {
+            w.cardTitle.Set(o.title);
+            w.cardInfo.Set(o.info);
+            w.cardText.Set(o.description);
+            ShowPhoto(w.cardPhoto, o.photoId.empty() ? nullptr : PhotoTexture(o.photoId, view, budget));
+        }
+    }
+    const std::vector<clone::MenuLine>& lineSrc = view.web ? o.lines : p.lines;
     for (size_t i = 0; i < w.lines.size(); ++i) {
         Line& l = w.lines[i];
-        const bool shown = i < p.lines.size();
+        const bool shown = i < lineSrc.size();
         l.card.button.Show(shown);
         if (!shown) continue;
-        const clone::MenuLine& m = p.lines[i];
+        const clone::MenuLine& m = lineSrc[i];
         if (l.card.button.Clicked()) {
-            if (p.merge) take(MenuClick::Kind::MergeItem, m.item);
+            if (p.merge && !view.web) take(MenuClick::Kind::MergeItem, m.item);
             else take(MenuClick::Kind::Row, int(i));
         }
         Draw(l, m, l.card.button.Hovered());
     }
     for (size_t r = 0; r < w.drops.size(); ++r) {
         Drop& d = w.drops[r];
-        const bool shown = p.drop.open && !p.merge && int(r) == p.drop.rowIndex;
+        const bool shown = p.drop.open && !p.merge && !view.web && int(r) == p.drop.rowIndex;
         d.box.Show(shown);
         if (!shown) continue;
         for (size_t i = 0; i < d.items.size(); ++i) {
@@ -441,7 +645,15 @@ MenuClick MenuTick(bool open, const MenuView& view) {
     if (w.backdrop.Clicked()) take(MenuClick::Kind::Away, -1);
     w.note.Set(p.note);
     for (int i = 0; i < kStatusParts; ++i) w.status[size_t(i)].Set(view.status[size_t(i)]);
-    w.hint.Set(view.typing ? std::string("Type a name   Backspace: erase   Enter: keep it   Esc: leave it")
+    w.statusParts.Show(!view.web);
+    w.webStatus.Show(view.web);
+    if (view.web) w.webStatus.Set(o.status);
+    if (view.web)
+        w.hint.Set(view.typing ? std::string("Type   Backspace: erase   Enter: keep it   Esc: leave it")
+                   : o.view == online::OnlineView::Browse
+                       ? "Arrows: choose   Enter or a click: open   Tab: next tab   " + view.key + " or Esc: close"
+                       : "Up/Down: choose   Enter or a click: do it   Esc: back   " + view.key + ": close");
+    else w.hint.Set(view.typing ? std::string("Type a name   Backspace: erase   Enter: keep it   Esc: leave it")
                : p.merge   ? "Up/Down: choose   Enter or a click: pick   Esc: back   Tab: next tab   " + view.key + ": close"
                            : "Tab: next tab   Up/Down: choose a row   Left/Right or Enter: change it   " + view.key +
                                  " or Esc: close   Or click anything");

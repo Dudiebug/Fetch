@@ -56,8 +56,12 @@ played by your recording.
 
 ## 4. Share
 
-Send the `.hsmclone` file from your `Clones` folder. The other player puts it in their own `Clones` folder and picks it as in step 3.
-Fetch uploads nothing itself.
+In the menu's **ONLINE** tab, browse recordings other players shared and **Get** one straight into your `Clones` folder, or
+**Share one of mine** (sign in with Steam in your browser; 5 GB per player). Fetch uploads only what you choose to share, and
+`online_db=0` in `Fetch.ini` keeps it offline.
+
+You can also send the `.hsmclone` file from your `Clones` folder by hand. The other player puts it in their own `Clones` folder and
+picks it as in step 3.
 
 ## The menu (`;`)
 

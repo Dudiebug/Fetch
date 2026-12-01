@@ -84,7 +84,7 @@ bool SteamLobby::Try(int waitedMs) {
     if (init && init() && SteamUp(steam)) return Use(steam, true);
     if (!told_) {
         told_ = true;
-        HSM_LOG("fetch: Steam did not start (%s); no clones and no recording until it does. Is Steam running, and was the game started from it?",
+        HSM_LOG("fetch: Steam did not start (%s); Fetch works offline only (clones, recording, the menu, F8). Start the game from Steam for lobbies",
                 steam ? "SteamAPI_Init failed" : "the game's steam_api64.dll did not load");
     }
     return false;
@@ -93,6 +93,7 @@ bool SteamLobby::Try(int waitedMs) {
 bool SteamLobby::Start() {
     for (int waited = 0; waited <= kWaitForSteamMs; waited += 250, Sleep(250))
         if (Try(waited)) return true;
+    noSteam_ = true;
     return false;
 }
 
@@ -112,6 +113,6 @@ void SteamLobby::Tick(uint64_t nowMs) {
     HSM_LOG("fetch: left the Steam lobby");
 }
 
-bool SteamLobby::Offline() const { return started_ && !g_lobby; }
+bool SteamLobby::Offline() const { return clone::SteamOffline(started_, noSteam_, g_lobby != 0); }
 
 }  // namespace fetch

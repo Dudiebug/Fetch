@@ -25,7 +25,7 @@ compile() {
 for f in third_party/minhook/src/{buffer,hook,trampoline}.c third_party/minhook/src/hde/hde64.c; do
   compile "build/obj/$(basename "${f%.c}").o" "$CC" $COMMON -w -Ithird_party/minhook/include -c "$f"
 done
-for f in src/*.cpp src/ue/*.cpp src/gameplay/*.cpp src/ui/*.cpp; do
+for f in src/*.cpp src/ue/*.cpp src/gameplay/*.cpp src/ui/*.cpp src/net/*.cpp; do
   compile "build/obj/$(echo "${f%.cpp}" | tr '/' '_').o" "$CXX" -std=c++20 $COMMON -Werror $INC -c "$f"
 done
 wait

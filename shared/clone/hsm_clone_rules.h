@@ -19,6 +19,9 @@ inline uint64_t LobbyAfterPoll(uint64_t lobby, int members) { return members == 
 // Lobbies can only be seen through Steam, and Half Sword never starts it. Another mod may, so it gets a moment; then Fetch does.
 enum class SteamStep { Wait, Start, Use };
 inline SteamStep NextSteamStep(bool up, int waitedMs, int waitMs) { return up ? SteamStep::Use : waitedMs >= waitMs ? SteamStep::Start : SteamStep::Wait; }
+// Whether the game is offline. With Steam up: when no lobby is joined. Without it (it did not start once Fetch tried, noSteam): every
+// lobby goes through Steam, so there is none, and Fetch works offline rather than not at all. Still waiting for Steam: not known yet.
+inline bool SteamOffline(bool up, bool noSteam, bool inLobby) { return up ? !inLobby : noSteam; }
 
 // Whose play the recorder keeps against: the nearest living fighter that may be the foe. Offline any of them may (the clone is team
 // 2, the player 1). In a Steam lobby HSMMod gives a teammate's stand-in my Team Int and a foe another, so one of my team is not the
