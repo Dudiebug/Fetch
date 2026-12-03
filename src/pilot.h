@@ -2,6 +2,7 @@
 // watches, until the key gives your fighter back. shared/clone/hsm_pilot.h has the rules; docs/CLONE.md, "Fetch fights for you".
 // Game thread, but for the recording read on a worker thread of its own.
 #pragma once
+#include "clone/hsm_hire.h"
 #include "clone/hsm_pilot.h"
 #include "clone_player.h"
 #include "fight_watch.h"
@@ -67,7 +68,8 @@ private:
     hsm::clone::PilotViews views_;
     hsm::freecam::SpectateCam cam_;
     bool camShown_ = false, snap_ = true;
-    uint64_t viewAt_ = 0, foeAt_ = 0;
+    uint64_t viewAt_ = 0, foeAt_ = 0, pickedAt_ = 0;
+    hsm::clone::StickyFoe sticky_;
     hsm::ue::UObject* foe_ = nullptr;
     int32_t foeIndex_ = -1;
     hsm::clone::PilotRounds rounds_ = hsm::clone::PilotRounds::Off;

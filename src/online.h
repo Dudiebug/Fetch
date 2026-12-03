@@ -67,7 +67,9 @@ public:
     void Remove(const std::string& id);
     void Photo(const std::string& id, int64_t updated);   // a listing's photo: from the cache in Clones/online/photos, else the server
     void Share(const ShareRequest& r);
-    void SignIn();                        // opens the browser, then waits up to 5 minutes for the sign-in
+    // Opens the browser, then waits up to 5 minutes for the sign-in. Returns the code to show while it waits (empty: it could
+    // not start, and the failure arrives as a result).
+    std::string SignIn();
     // Keep it updated: each listing with the box ticked whose recording has grown is shared again (at most every 6 hours).
     // Mod calls it as the game starts and every so often; it does nothing signed out.
     void AutoUpdate();
@@ -96,7 +98,7 @@ private:
     bool Json(const Reply& r, online::Json& j, OnlineResult& fail);
     void DoGet(online::Card c);
     void DoShare(ShareRequest s);
-    void DoSignIn();
+    void DoSignIn(const std::string& nonce);
     void DoPhoto(std::string id, int64_t updated);
     bool Need(OnlineResult& fail);
     bool EnsureInfo(OnlineResult& fail);

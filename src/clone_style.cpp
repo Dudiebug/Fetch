@@ -495,6 +495,41 @@ void StyleRecorder::Flush() {
     counted_ = 0;
 }
 
+// The fighters in the fight but these two, the two nearest kept (hsm_clone_seen.h). Returns how many there are.
+static int SeeOthers(Adapter& adapter, UObject* me, UObject* foe, const sync::V3& at, float yaw, clone::RowSeen& seen) {
+    struct Near { double d; clone::OtherSeen at; };
+    Near near2[clone::kSeenOthers];
+    int have = 0, all = 0;
+    for (UObject* w : adapter.AllWillies()) {
+        if (w == me || w == foe || adapter.IsDead(w)) continue;
+        ++all;
+        const FVector q = adapter.ActorLocation(w);
+        bool down = false;
+        GetBool(w, "Fallen", down);
+        Near n{(q.x - at.x) * (q.x - at.x) + (q.y - at.y) * (q.y - at.y), clone::PlaceOther(at, yaw, {q.x, q.y, q.z}, down)};
+        for (int k = 0; k < clone::kSeenOthers; ++k) {   // kept nearest first
+            if (k >= have) { near2[k] = n; ++have; break; }
+            if (n.d < near2[k].d) std::swap(n, near2[k]);
+        }
+    }
+    seen.fighters = uint8_t(std::min(all, 255));
+    for (int k = 0; k < have; ++k) seen.other[k] = near2[k].at;
+    return all;
+}
+
+// Seen v2 (0.7.1), every row (they move each frame): the fighter's own aim, where its foe's arms are in its view, the build.
+static void SeeV2(UObject* me, const sync::PoseFrame& mine, const sync::PoseFrame& theirs, float yaw, clone::RowSeen& seen) {
+    seen.aimKnown = false;
+    if (const FVector* aim = Field<FVector>(me, "Aim Vector")) {
+        seen.aimKnown = std::isfinite(aim->x) && std::isfinite(aim->y);
+        seen.aimX = float(aim->x); seen.aimY = float(aim->y);
+    }
+    seen.armsKnown = true;
+    static constexpr int kArmBones[4] = {10, 12, 14, 16};   // upperarm_l, hand_l, upperarm_r, hand_r (kPoseBoneNames)
+    for (int k = 0; k < 4; ++k) seen.foeArms[size_t(k)] = clone::PlaceInView(mine.bones[0].pos, yaw, theirs.bones[kArmBones[k]].pos);
+    seen.build = SteamBuild();
+}
+
 void StyleRecorder::Tick(Adapter& adapter, UObject* me, UObject* clone, bool fightLevel, bool online, bool paused, float dt, const std::string& name) {
     if (on_ && writer_->Failed()) { HSM_LOG("clone: writing to Clones/ failed; recording stops"); path_.clear(); on_ = false; }
     if (!on_) return;
@@ -560,24 +595,7 @@ void StyleRecorder::Tick(Adapter& adapter, UObject* me, UObject* clone, bool fig
                     const double* strength = Field<double>(me, "Lock on Strength");
                     seen_.lockSet = lock; seen_.lockStrength = strength ? float(*strength) : 0.f;
                     seen_.myWeapon = adapter.HeldWeaponType(me); seen_.foeWeapon = adapter.HeldWeaponType(foe_);
-                    struct Near { double d; clone::OtherSeen at; };
-                    Near near2[clone::kSeenOthers];
-                    int have = 0, all = 0;
-                    const sync::V3 at = mine.bones[0].pos;
-                    for (UObject* w : adapter.AllWillies()) {
-                        if (w == me || w == foe_ || adapter.IsDead(w)) continue;
-                        ++all;
-                        const FVector q = adapter.ActorLocation(w);
-                        bool down = false;
-                        GetBool(w, "Fallen", down);
-                        Near n{(q.x - at.x) * (q.x - at.x) + (q.y - at.y) * (q.y - at.y), clone::PlaceOther(at, p.yaw, {q.x, q.y, q.z}, down)};
-                        for (int k = 0; k < clone::kSeenOthers; ++k) {   // kept nearest first
-                            if (k >= have) { near2[k] = n; ++have; break; }
-                            if (n.d < near2[k].d) std::swap(n, near2[k]);
-                        }
-                    }
-                    seen_.fighters = uint8_t(std::min(all, 255));
-                    for (int k = 0; k < have; ++k) seen_.other[k] = near2[k].at;
+                    const int all = SeeOthers(adapter, me, foe_, mine.bones[0].pos, p.yaw, seen_);
                     if (!seenLogged_) {
                         seenLogged_ = true;
                         HSM_LOG("clone: recording the camera lock too (now %s, Lock On Strength %.2f), and the %d other fighters in the fight", lock ? "set" : "not set",
@@ -587,12 +605,106 @@ void StyleRecorder::Tick(Adapter& adapter, UObject* me, UObject* clone, bool fig
                 if (mv.state & kVitalsStateGiveUp) { collector_.GaveUp(); collector_.Break(); }   // the fight is over for me: no style in this
                 else {
                     collector_.Row({&mine, &mv, watch_.cover(clone::kMe), forged_}, {&theirs, &tv, watch_.cover(clone::kFoe), foeForged_}, looseThere_ ? &loose_ : nullptr, uint64_t(uint32_t(foeIndex_)));
+                    SeeV2(me, mine, theirs, p.yaw, seen_);
                     collector_.Seen(seen_);
                 }
             }
         }
     }
     CountNew();
+    if (collector_.samples() >= kFlushSamples) Flush();
+}
+
+// ---- clone_seat=1 ----
+
+SeatRecorder::SeatRecorder(const std::string& name) : name_(name), writer_(std::make_unique<RecordWriter>()) {}
+SeatRecorder::~SeatRecorder() { Flush(); writer_->Drain(); }
+
+bool SeatRecorder::Open() {
+    if (opened_) return !path_.empty();
+    opened_ = true;
+    CreateDirectoryW(ModFilePath(kDir).c_str(), nullptr);
+    const std::wstring dir = ModFilePath((std::wstring(kDir) + L"seat").c_str());
+    CreateDirectoryW(dir.c_str(), nullptr);
+    const std::string stem = clone::FileStem(name_);
+    const std::wstring path = dir + L"\\" + Wide(stem) + L".seat.hsmclone";
+    const std::vector<uint8_t> header = clone::FileHeader();
+    if (FILE* f = _wfopen(path.c_str(), L"r+b")) {   // a later fight goes on the end
+        uint8_t got[64] = {};
+        const size_t n = std::fread(got, 1, header.size(), f);
+        _fseeki64(f, 0, SEEK_END);
+        const long long size = _ftelli64(f);
+        const bool ours = clone::IsFileHeader(got, n);
+        if (ours) {
+            const long long end = GoodEnd(f, size);
+            if (end != size) _chsize_s(_fileno(f), end);
+            size_ = end;
+        }
+        std::fclose(f);
+        if (!ours) { HSM_LOG("clone_seat: Clones/seat/%s.seat.hsmclone is not a recording of this version; the clone's fight is not kept", stem.c_str()); return false; }
+        path_ = path;
+    } else {
+        path_ = path;
+        std::vector<uint8_t> first = header;
+        const std::vector<uint8_t> b = NameBlock(name_ + " (clone seat)");
+        first.insert(first.end(), b.begin(), b.end());
+        size_ = (long long)(first.size());
+        writer_->Post(path_, std::move(first), false);
+    }
+    HSM_LOG("clone_seat: the clone's own fight goes to Clones/seat/%s.seat.hsmclone (its inputs, both fighters, what it sees; no events)", stem.c_str());
+    return true;
+}
+
+void SeatRecorder::Break() { collector_.Break(); }
+
+void SeatRecorder::Flush() {
+    std::vector<uint8_t> b = collector_.Take();
+    if (!on_ || path_.empty() || b.empty()) return;
+    size_ += (long long)(b.size());
+    writer_->Post(path_, std::move(b), true);
+    if (size_t(size_) >= clone::kMaxWrite) { HSM_LOG("clone_seat: the file is full; the clone's fight is no longer kept"); on_ = false; }
+}
+
+void SeatRecorder::Tick(Adapter& a, UObject* me, UObject* foe, const clone::Played& p, const clone::LookScale& look, const float* myCover, const float* foeCover) {
+    if (!on_) return;
+    if (writer_->Failed()) { HSM_LOG("clone_seat: writing to Clones/seat/ failed; the clone's fight is no longer kept"); on_ = false; return; }
+    if (!me || !foe || a.IsDead(me) || a.IsDead(foe)) { collector_.Break(); return; }
+    if (!Open()) { on_ = false; return; }
+    if (look.known() && !(look == collector_.look())) {
+        if (collector_.samples()) Flush();
+        collector_.SetLook(look);
+    }
+    if (collector_.Add(p)) {
+        if ((rig_.Willie() == me || rig_.Bind(me)) && (foeRig_.Willie() == foe || foeRig_.Bind(foe))) {
+            const double now = SteadyMs();
+            sync::PoseFrame mine, theirs;
+            VitalsMsg mv{}, tv{};
+            if (rig_.Read(uint32_t(now), 0, &mine, nullptr) && foeRig_.Read(uint32_t(now), 0, &theirs, nullptr) && a.ReadVitals(me, 0, mv) && a.ReadVitals(foe, 0, tv)) {
+                if (now >= nextLooseMs_) {
+                    nextLooseMs_ = now + kFindLooseMs;
+                    const sync::V3 at = mine.bones[0].pos; FVector v{};
+                    looseThere_ = a.NearestLooseWeapon({at.x, at.y, at.z}, v);
+                    loose_ = {v.x, v.y, v.z};
+                }
+                if (now >= nextTypesMs_) { nextTypesMs_ = now + kReadTypesMs; a.ReadForgedTypes(me, forged_); a.ReadForgedTypes(foe, foeForged_); }
+                if (now >= nextSeenMs_) {   // the clone's camera lock is its brain's, not the game's setting: its strength alone
+                    nextSeenMs_ = now + kSeenMs;
+                    seen_ = {};
+                    seen_.known = true;
+                    const double* strength = Field<double>(me, "Lock on Strength");
+                    seen_.lockStrength = strength ? float(*strength) : 0.f;
+                    seen_.myWeapon = a.HeldWeaponType(me); seen_.foeWeapon = a.HeldWeaponType(foe);
+                    SeeOthers(a, me, foe, mine.bones[0].pos, p.yaw, seen_);
+                }
+                if (mv.state & kVitalsStateGiveUp) collector_.Break();
+                else {
+                    collector_.Row({&mine, &mv, myCover, forged_}, {&theirs, &tv, foeCover, foeForged_}, looseThere_ ? &loose_ : nullptr, uint64_t(uint32_t(ObjectIndex(foe))));
+                    SeeV2(me, mine, theirs, p.yaw, seen_);
+                    collector_.Seen(seen_);
+                }
+            }
+        }
+    }
     if (collector_.samples() >= kFlushSamples) Flush();
 }
 

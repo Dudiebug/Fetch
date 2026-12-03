@@ -79,14 +79,15 @@ inline double InterpAngle(double cur, double target, double dt, double speed) {
     return NormalizeDeg(cur + delta * std::clamp(dt * speed, 0.0, 1.0));
 }
 
-// One frame of the turn (:16526-16529): pitch at Lock On Strength, yaw at that times a factor that grows with the flat
-// distance from the head to the target (10 uu: 0.1, 100 uu or more: 4), so it does not spin when close. The game's
-// versus factor (x3) is not mirrored.
+// One frame of the turn (:16526-16529; build 26820056 Willie_BP.cpp:23835-23837): pitch at Lock On Strength, yaw at twice
+// that times a factor that grows with the flat distance from the head to the target (10 uu: 0.1, 100 uu or more: 4), so it does
+// not spin when close. The yaw's x2 is in every build the decompiles cover; it was left out here before 0.7.1, which
+// turned a locked camera at half the game's speed. The game's versus factor (x3) is not mirrored.
 inline Rot Slew(Rot cur, V3 head, V3 at, double dtSec, double strength) {
     const Rot want = LookAt(head, at);
     const double flat = std::hypot(at.x - head.x, at.y - head.y);
     const double ramp = 0.1 + (4.0 - 0.1) * std::clamp((flat - 10.0) / 90.0, 0.0, 1.0);
-    return {InterpAngle(cur.yaw, want.yaw, dtSec, strength * ramp), InterpAngle(cur.pitch, want.pitch, dtSec, strength)};
+    return {InterpAngle(cur.yaw, want.yaw, dtSec, 2.0 * strength * ramp), InterpAngle(cur.pitch, want.pitch, dtSec, strength)};
 }
 
 // The pulse clock: Due() says when to trace again; the target found is kept until the next pulse and dropped the moment

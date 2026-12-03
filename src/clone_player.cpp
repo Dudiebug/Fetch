@@ -38,12 +38,22 @@ void ClonePlayer::Load(const Config& cfg) {
     // Replay is the standard: the recording is read first, and a model only when brain=model asks for it or there is no
     // recording to play. Neither file is read when it will not be used (a recording is big).
     file_ = base + L".hsmclone";
+    if (cfg.seat) {   // clone_seat=1: named after the recording it plays
+        const size_t slash = base.find_last_of(L"\\/");
+        std::string stem;
+        for (wchar_t c : base.substr(slash == std::wstring::npos ? 0 : slash + 1)) stem += c < 128 ? char(c) : '_';
+        seat_ = std::make_unique<game::SeatRecorder>(stem);
+    }
     const auto readReplay = [&] {
         const long long size = game::FileBytes(file_);   // before the read: play written while it reads is read again next time
         if (game::ReadRecordingFile(file_, bytes)) fileBytes_ = size;
         else if (!game::ReadPackFile(base + L".hsmpack", bytes)) return;
+        db_.SetScaleMouse(cfg.mouseScale);
         haveReplay = db_.Load(bytes.data(), bytes.size());
         if (!haveReplay) HSM_LOG("%s: the recording was refused: not a clone file of this version, or nothing played in it", Tag());
+        else if (db_.MouseRelLow() != 1.f || db_.MouseRelHigh() != 1.f)
+            HSM_LOG("%s: mouse_scale: its play was recorded at mouse sensitivities from %.2f to %.2f times the one most of it has; "
+                    "its recent mouse is matched at that one (mouse_scale=0: as recorded)", Tag(), double(db_.MouseRelLow()), double(db_.MouseRelHigh()));
     };
     const bool askedModel = cfg.brain == clone::BrainSetting::Model;
     if (!askedModel) readReplay();
@@ -121,7 +131,7 @@ void ClonePlayer::Load(const Config& cfg) {
         }
         for (int i = 0; i < 2; ++i) {   // tip_aim: said once
             if (!(rw[i].tipAim > 0)) continue;
-            HSM_LOG("%s: tip_aim %.2f: during a swing in reach its camera turns up to %.0f degrees so the tip comes at your head as the player's came at their foe's (not while clone_lock holds the camera)", Tag(),
+            HSM_LOG("%s: tip_aim %.2f: during a swing in reach its camera turns up to %.0f degrees so the tip comes at your head as the player's came at their foe's (on top of clone_lock's turn)", Tag(),
                     double(rw[i].tipAim), double(rw[i].tipAim * clone::kTipMostDeg));
             break;
         }
@@ -129,6 +139,8 @@ void ClonePlayer::Load(const Config& cfg) {
             const clone::Attacks& m = notes_[i].moves;
             if (!m.on()) continue;
             HSM_LOG("%s: moves: %s", Tag(), m.Line().c_str());
+            const std::string byType = m.GroupLine();   // 0.7.1: each weapon type its own reach and clock
+            if (!byType.empty()) HSM_LOG("%s: moves: reach by weapon type: %s (others use %.2f m)", Tag(), byType.c_str(), double(m.reachM));
             for (uint8_t g = 1; g < clone::kWeaponGroups; ++g)
                 if (db_.GroupRows(g) > 0 && m.AttacksOf(g) < clone::kMinMoves)
                     HSM_LOG("%s: moves: %u attacks with %s, fewer than %u: with it in hand clone_intent leaves the clone as it was", Tag(), m.AttacksOf(g),
@@ -316,12 +328,17 @@ void ClonePlayer::SayLife(const char* how) {
     r.who = name_; r.how = how;
     if (!replay_) return;
     HSM_LOG("%s: %s (%s)%s", Tag(), score_.Line(life_, replay_->hands().moves(), replay_->chooser().on()).c_str(), how, replay_->LifeNote().c_str());
+    if (replay_->rework().axisCarry && carry_[0].over() + carry_[1].over() > 0)
+        HSM_LOG("%s: axis_carry: %u frames' mouse past the game's limit: %.0f carried to the next frames, %.0f let go", Tag(),
+                carry_[0].over() + carry_[1].over(), carry_[0].carried() + carry_[1].carried(), carry_[0].dropped() + carry_[1].dropped());
+    for (auto& c : carry_) { c.ResetCounts(); c.Reset(); }
     if (side_ >= 0) HSM_LOG("%s: blind_ab: life %u had %s %s", Tag(), life_, blindKey_.c_str(), side_ ? "ON" : "OFF");
     if (lookLog_) std::fflush(lookLog_);
 }
 
 void ClonePlayer::Forget() {
     if (fighter_) SayLife(youDown_ ? "you went down, then the fight ended" : "the fight ended with it standing");
+    if (seat_) { seat_->Break(); seat_->Flush(); }
     fighter_ = nullptr; fighterIndex_ = -1;
     rig_.Unbind(); foeRig_.Unbind();
     input_.ReleaseAll();
@@ -416,8 +433,7 @@ UObject* ClonePlayer::PickFoe(Adapter& a, UObject* me, UObject* w, uint32_t now)
         k.armed = a.HeldWeaponType(o) != 0;
         VitalsMsg v{};
         if (a.ReadVitals(o, 0, v)) k.health = std::clamp(v.health / 100.f, 0.f, 1.f);
-        bool down = false;
-        k.down = GetBool(o, "Fallen", down) && down;
+        k.down = a.ReadVitals(o, 0, v) && clone::VitalsDown(v);   // fallen, knocked out or downed
         k.player = o == me;
         who.push_back(o); c.push_back(k);
     }
@@ -489,6 +505,12 @@ void ClonePlayer::Drive(Adapter& a, UObject* w, float dt) {
     const game::ClonePress press;
     input_.Target(w);
     InputApplier::Step s = input_.Tick(dt * 1000.f);
+    // axis_carry: the game plays a frame's mouse times its sensitivity times 0.75 no further than 10 (hsm_clone_axis.h); here,
+    // before the sensitivity comes out, that is kMouseCap. What is past it is played on the next frames.
+    if (carryOn_) {
+        s.axes[size_t(Axis::TurnMouse)] = carry_[0].Play(s.axes[size_t(Axis::TurnMouse)]);
+        s.axes[size_t(Axis::LookMouse)] = carry_[1].Play(s.axes[size_t(Axis::LookMouse)]);
+    }
     // The camera lock flips this machine's own setting, the middle mouse button runs a debug damage trace
     // (build 24185754) or spawns a fighter where the camera looks (26615445 alone).
     auto played = [](Action act) { return act != Action::ToggleCameraLock && act != Action::MiddleMouse; };
@@ -530,8 +552,8 @@ void ClonePlayer::Play(Adapter& a, B& brain, game::FightWatch& watch, UObject* m
         const sync::V3* loose = nullptr;
         if constexpr (std::is_same_v<B, clone::Driver>) {
             if (wantLoose_) {   // clone_loose: where the nearest weapon lies, as the recorder saw it for the player
-                if (now >= looseAt_) {
-                    looseAt_ = now + 500;
+                if (now >= looseAt_) {   // more often with empty hands: it is walking to one and must see it under it
+                    looseAt_ = now + (mine.weapons[0].present || mine.weapons[1].present ? 500 : 200);
                     const sync::V3 at = mine.bones[0].pos;
                     FVector v{};
                     looseThere_ = a.NearestLooseWeapon({at.x, at.y, at.z}, v);
@@ -579,14 +601,18 @@ void ClonePlayer::Play(Adapter& a, B& brain, game::FightWatch& watch, UObject* m
         bool have = false;
         if (brain.rework().lock) {
             FVector body{}, head{}, foe{};
-            bool down = false;
+            VitalsMsg fv{};
             have = a.BoneLocation(w, "spine_05", body) && a.BoneLocation(w, "head", head) && a.BoneLocation(me, "spine_05", foe);
             aim.body = {body.x, body.y, body.z}; aim.head = aim.eye = {head.x, head.y, head.z}; aim.foe = {foe.x, foe.y, foe.z};
-            aim.foeUp = !(GetBool(me, "Fallen", down) && down);
+            aim.foeUp = !(a.ReadVitals(me, 0, fv) && clone::VitalsDown(fv));   // fallen, knocked out or downed: the lock lets go
         }
+        float playSens = 1.f; bool playInvert = false;
+        a.MouseLook(playSens, playInvert);
+        brain.SetPlaySens(playSens);   // axis_carry: the limit of a recording that keeps no sensitivity
+        carryOn_ = brain.rework().axisCarry;
         o = brain.Step(dt * 1000.f, have ? &aim : nullptr);
         PlayKeys(a, w, brain.TakeKeys());
-    } else o = brain.Step(dt * 1000.f);
+    } else { carryOn_ = false; o = brain.Step(dt * 1000.f); }
     // The mouse axes are as the player's hand moved: the game scales them by its sensitivity. Played at the recorder's, the
     // clone's arm moves as theirs did whatever yours is set to (Drive takes yours back out); not known, at yours.
     float sens = 1.f; bool invert = false;
@@ -603,6 +629,8 @@ void ClonePlayer::Play(Adapter& a, B& brain, game::FightWatch& watch, UObject* m
     f.axes[clone::kLook] = std::clamp(o.axes[clone::kLook] * (invert ? -sens : sens), -kAxisLimit, kAxisLimit);
     input_.Receive(f);
     Drive(a, w, dt);
+    if (seat_) seat_->Tick(a, w, me, clone::Played{dt * 1000.f, o.axes, o.buttons, o.yaw, o.pitch}, clone::MakeLook(sens, invert),
+                           watch.cover(clone::kMe), watch.cover(clone::kFoe));
 }
 
 // The clone has looked: the life's score, and with look_log=1 a line.

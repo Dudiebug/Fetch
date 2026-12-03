@@ -130,7 +130,13 @@ public:
     void Working(bool on) { busy_ = on; }   // something is under way: Share waits
     void WaitDone() { if (view_ == OnlineView::Wait) Go(back_); }
     void AskTrim(std::string question) { trimText_ = std::move(question); Go(OnlineView::Trim); }
-    void WaitSignIn() { busy_ = true; busyText_ = "Sign in with Steam in your browser, then come back here"; back_ = view_ == OnlineView::Wait ? back_ : view_; Go(OnlineView::Wait); }
+    // code: the letters the browser page must show before you confirm there (online::SignInCode).
+    void WaitSignIn(const std::string& code) {
+        busy_ = true;
+        busyText_ = "Sign in with Steam in your browser. Confirm there only if it shows " + code;
+        back_ = view_ == OnlineView::Wait ? back_ : view_;
+        Go(OnlineView::Wait);
+    }
     void PhotoTaken() { form_.photo = true; photoMode_ = false; }
     void PhotoLeft() { photoMode_ = false; }
     void SameAs(const std::string& sameAs) { form_.replace = sameAs; }   // "already yours": the next Share updates it

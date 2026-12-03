@@ -119,4 +119,34 @@ private:
     size_t counted_ = 0;             // the collector's pending events tally_ has seen
 };
 
+// clone_seat=1: the clone's own fight, kept as the recorder keeps the player's (the clone as "me", the player as its foe), in
+// Clones/seat/<name>.seat.hsmclone: what the clone played (its axes before the sensitivity, its buttons, its camera), both fighters'
+// rows and the Seen rows. No events (a second FightWatch would hook the game twice) and no kit. Never mixed into a player's
+// recording, and not in the menu's list; the lab reads it as any recording. Game thread; the writes go off it.
+class SeatRecorder {
+public:
+    explicit SeatRecorder(const std::string& name);
+    ~SeatRecorder();
+    SeatRecorder(const SeatRecorder&) = delete;
+    SeatRecorder& operator=(const SeatRecorder&) = delete;
+    // A frame the clone played. look: the sensitivity its axes play at. cover: each side's armour (FightWatch), or null.
+    void Tick(Adapter& a, ue::UObject* clone, ue::UObject* foe, const clone::Played& p, const clone::LookScale& look, const float* myCover, const float* foeCover);
+    void Break();   // the clone is gone or down: the next frame starts a new stretch
+    void Flush();   // what is kept goes into the file
+private:
+    bool Open();
+    std::string name_;
+    std::wstring path_;
+    bool opened_ = false, on_ = true;
+    long long size_ = 0;
+    std::unique_ptr<RecordWriter> writer_;
+    FighterRig rig_, foeRig_;
+    clone::Collector collector_;
+    clone::RowSeen seen_;
+    double nextSeenMs_ = 0, nextLooseMs_ = 0, nextTypesMs_ = 0;
+    bool looseThere_ = false;
+    sync::V3 loose_{};
+    uint8_t forged_[2] = {}, foeForged_[2] = {};
+};
+
 }  // namespace hsm::game

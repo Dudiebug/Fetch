@@ -22,6 +22,7 @@ constexpr float kMoveReachM = 3.f;      // a move is made with the foe this near
 constexpr float kMoveJoinMs = 200.f;    // two runs of fast mouse whose rows start this close are one move
 constexpr uint32_t kMinMoves = 50;      // a weapon type with fewer moves has no intent
 constexpr uint32_t kNoMove = ~0u;
+constexpr size_t kMinGroupWaits = 20;   // a weapon type with fewer waits between two attacks times by the player's waits over all
 inline bool IsStart(RowKind k) { return k == RowKind::Start || k == RowKind::DownStart; }
 inline bool IsMid(RowKind k) { return k == RowKind::Mid || k == RowKind::DownMid; }
 
@@ -116,6 +117,24 @@ public:
     std::vector<float> idle, first;   // the player's waits between two moves in reach, and from coming into reach to the first
     float idleP50 = 0, idleP90 = 0, firstP50 = 0, lengthP50 = 0;
     float reachM = kMoveReachM;    // the 90th percentile of the foe's distance where the player began a move on a standing foe
+    // The same by weapon type: a one handed sword is swung from nearer than a polearm. A type with under kMinMoves attacks (or
+    // under kMinGroupWaits waits) takes the player's over all.
+    std::array<float, kWeaponGroups> groupReachM{}, groupIdleP50{}, groupIdleP90{};
+    float ReachOf(uint8_t g) const { return g < kWeaponGroups && groupReachM[g] > 0 ? groupReachM[g] : reachM; }
+    float IdleP50Of(uint8_t g) const { return g < kWeaponGroups && groupIdleP90[g] > 0 ? groupIdleP50[g] : idleP50; }
+    float IdleP90Of(uint8_t g) const { return g < kWeaponGroups && groupIdleP90[g] > 0 ? groupIdleP90[g] : idleP90; }
+    // Each weapon type with its own reach, for Fetch.log: "sword1h 1.5 m, mace2h 2.3 m", or "" with none.
+    std::string GroupLine() const {
+        static const char* const name[kWeaponGroups] = {"bare", "sword1h", "sword2h", "mace1h", "mace2h", "axe1h", "axe2h", "polearm", "short", "untyped"};
+        std::string out;
+        char b[64];
+        for (int g = 1; g < kWeaponGroups; ++g) {
+            if (!(groupReachM[size_t(g)] > 0)) continue;
+            std::snprintf(b, sizeof b, "%s%s %.2f m", out.empty() ? "" : ", ", name[g], double(groupReachM[size_t(g)]));
+            out += b;
+        }
+        return out;
+    }
 private:
     static float Q(std::vector<float> v, double q) {
         if (v.empty()) return 0;
@@ -126,15 +145,20 @@ private:
     // end of one move to the start of the next with the clone in reach all the while; out of reach, the clock starts again.
     void Time(const Db& db, const std::vector<float>& t, const std::vector<uint8_t>& fresh) {
         float runFrom = -1, lastEnd = -1;
+        uint8_t lastGroup = 0;
         std::vector<float> lengths, ranges;
+        std::array<std::vector<float>, kWeaponGroups> gIdle, gRanges;
         for (uint32_t r = 0; r < db.rows(); ++r) {
             if (fresh[r]) runFrom = lastEnd = -1;
             const Attack* m = AttackOf(r);
             if (m && !m->downed) {
                 if (r == m->first) {
-                    ranges.push_back(FoeMetres(db.row(r)));
+                    const uint8_t g = m->group < kWeaponGroups ? m->group : 0;
+                    ranges.push_back(FoeMetres(db.row(r))); gRanges[g].push_back(ranges.back());
                     if (runFrom >= 0) (lastEnd >= 0 ? idle : first).push_back(t[r] - (lastEnd >= 0 ? lastEnd : runFrom));
+                    if (runFrom >= 0 && lastEnd >= 0 && lastGroup == g) gIdle[g].push_back(idle.back());   // a wait between two of one type
                     if (runFrom < 0) runFrom = t[r];
+                    lastGroup = g;
                 }
                 if (r == m->last) {
                     float ms = 0;
@@ -151,6 +175,11 @@ private:
         }
         idleP50 = Q(idle, .5); idleP90 = Q(idle, .9); firstP50 = Q(first, .5); lengthP50 = Q(lengths, .5);
         if (!ranges.empty()) reachM = std::min(kMoveReachM, Q(ranges, .9));
+        for (int g = 0; g < kWeaponGroups; ++g) {
+            if (perGroup[size_t(g)] < kMinMoves) continue;
+            groupReachM[size_t(g)] = std::min(kMoveReachM, Q(gRanges[size_t(g)], .9));
+            if (gIdle[size_t(g)].size() >= kMinGroupWaits) { groupIdleP50[size_t(g)] = Q(gIdle[size_t(g)], .5); groupIdleP90[size_t(g)] = Q(gIdle[size_t(g)], .9); }
+        }
     }
 };
 

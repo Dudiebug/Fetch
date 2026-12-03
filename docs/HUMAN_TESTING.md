@@ -1070,3 +1070,94 @@ Offline, in a fight level. Keep an older `Fetch.ini` (without `pilot_free_key`) 
 298. KEYS, Enter on Menu, Backspace. Expected: refused (the menu needs a key). Set Menu to `=` while the overlay is on `=`:
      refused. Set the overlay to none first, then Menu to `=`: the menu now opens on `=`.
 299. Restart the game. Expected: every key set in 296-298 is kept.
+
+### Online sign-in asks to confirm a code (0.7.1) — PENDING — HUMAN TESTING
+
+Signed out (ONLINE tab, Sign out).
+
+300. ONLINE, Sign in with Steam. Expected: the menu says `Sign in with Steam in your browser. Confirm there only if it shows
+     ABCD` (four letters); `Fetch.log`: `online: sign-in: ... waiting (code ABCD)`. Sign in on Steam's page. Expected: a page
+     `Sign in to Fetch as <your Steam name>?` with the same four letters and a Confirm button. Fetch is still waiting.
+301. Press Confirm. Expected: `You are signed in`; in game, `Signed in as <name>` within a few seconds.
+302. Sign out, Sign in again, and close the browser page without confirming. Expected: Fetch keeps waiting; Esc stops it.
+
+### The clone's fixes (0.7.1) — PENDING — HUMAN TESTING
+
+Offline, a clone of a recording with a few minutes of armed fighting (`clone=<name>`), defaults otherwise. Post `Fetch.log`.
+
+303. Spawn the clone. Expected: `Fetch.log` has `moves: reach by weapon type: ...` with a distance for each weapon type the
+     recording has 50 attacks or more with, e.g. `sword1h 1.48 m, mace2h 2.45 m`. With a one-handed sword the clone should no
+     longer start swings from a step further off than the player ever did.
+304. Hit the clone lightly while it swings (a jab, a shallow cut). Expected: it lets go of the swing and reacts more often than in
+     0.7.1-beta2. When it goes down, the life line says `cut short: N hurt, N foe down or gone`; N hurt above 0.
+305. Let the clone start a swing, then fall over or back off two steps quickly. Expected: it stops the swing instead of finishing
+     it at empty air; the life line's `foe down or gone` counts it. `intent_breaks=0` in `Fetch.ini`: it finishes the swing as
+     before.
+306. Hold a guard so the clone's camera lock is on (`clone_lock=1`, the default), and circle round it. Expected: its camera keeps
+     up with you about twice as fast as in 0.7.1-beta2 (the game's own rule); its swings come at you rather than past you.
+307. Knock the clone's weapon out of its hand next to another weapon on the ground. Expected: it looks down at the weapon and
+     picks it up more cleanly than before (its camera and grab follow where the weapon lies, not only its feet).
+308. A Fetch hired at your side (or Fight for me) in a fight with two or more foes. Expected: it sticks with one foe and turns to
+     another only when that one is clearly nearer for a second, or its foe goes down; `hire: <name>'s foe now ...` /
+     `pilot: its foe is ...` lines no longer flip back and forth every half second. A foe knocked out or downed is not its pick
+     while another stands.
+309. `habits=1` in `Fetch.ini`. Expected: `signature habit: the foe close, on the ground, ...` lines read right (a foe on the
+     ground is no longer called "its weapon coming fast"). In a fight, a habit shows mainly in its own kind of moment.
+310. `feet_net=1`. Expected: `feet net: trained ...` as before (its "right" share is lower now: it no longer just repeats the keys
+     held). Say whether the clone's footwork changes direction more like the player.
+
+
+### The clone's mouse, guard and aim (0.7.1) — PENDING — HUMAN TESTING
+
+Offline, a clone of a recording with plenty of guarding and fast swings (`clone=<name>`), defaults otherwise. Post `Fetch.log`.
+
+311. Cap the game at 30 FPS (or play where it runs low) and fight the clone for two lives. Expected: its fast swings travel as far
+     as at 60 FPS, not shorter. When each life ends, `Fetch.log` may have `axis_carry: N frames' mouse past the game's limit: ...
+     carried to the next frames, ... let go`; the life line has `mouse samples past the game's limit: N`. `axis_carry=0`: the
+     swings at 30 FPS come out shorter, and neither line appears.
+312. Fight the clone while it guards and changes moves often. Expected: no sudden thrusts or guard flips that the player did not
+     make; the life line has `guards dropped at a cut: N held over it, N let go late`. `blind_ab=keep_guard` for four lives:
+     say which lives felt cleaner, then check against `blind_ab: life N had keep_guard ON/OFF`.
+313. `tip_aim=1`, and hold a guard so the clone's camera lock is on. Expected: `Fetch.log` says `tip_aim 1.00: ... (on top of
+     clone_lock's turn)`, and the half-minute `tip aim: N swings aimed` count goes up while it is locked on you too.
+314. A recording made at two different mouse sensitivities (change the game's mouse sensitivity between two recording sessions).
+     Expected: when the clone loads, `mouse_scale: its play was recorded at mouse sensitivities from X to Y times the one most of
+     it has`. With one sensitivity the line does not appear, and the clone plays exactly as before.
+
+### The clone's faster search (0.7.1) — PENDING — HUMAN TESTING
+
+315. Fight a clone of a long recording (an hour or more) for a minute. Expected: the half-minute line `N looks in 30 s, X ms each
+     on average` shows X about a third lower than 0.7.1-beta2 on the same recording (the overlay off both times). The clone
+     plays the same: the packed search picks the same moments to the bit (tested).
+
+### The clone's awareness and the opt-in parts, blind (0.7.1) — PENDING — HUMAN TESTING
+
+Offline, a clone of a recording with a few minutes of armed fighting (`clone=<name>`). Post `Fetch.log`. For each `blind_ab=`
+step, fight four lives without looking at the log, note which lives felt more like the player, then compare with the
+`blind_ab: life N had <key> ON/OFF` lines.
+
+316. Grab the clone (or catch its blade with yours) while it swings. Expected: it reacts at once instead of finishing the swing;
+     the life line has `looked again on a grab, a stuck hand or a clash: N times` with N above 0. `combat_looks=0`: the line is
+     gone and it finishes the swing.
+317. `recall_lives=1`. Hurt the clone several times with the same counter. Expected: the life line has `recall_lives: N moves it
+     was hurt playing are minded`; in its next life it walks into that counter less often. `blind_ab=recall_lives`.
+318. `blind_ab=std_weights` (the lab's best of these: a closer match on what the player did next). Say which lives felt more
+     like the player.
+319. `split=1` (default) and `blind_ab=hands_vel`. Say whether its weapon moves better with its own steps on the ON lives.
+320. `blind_ab=situ_weights`. Say whether it fights better in reach, over you when you are down, or when hurt, on the ON lives.
+321. `blind_ab=arena_edge` in an arena with walls or drops. Expected: on the ON lives it backs into walls and off edges less;
+     `Fetch.log` has `arena_edge` lines saying what is near.
+322. `blind_ab=clone_path` on a level with walls between you (stand round a corner). Expected: on the ON lives it comes round
+     the wall instead of walking into it.
+323. `blind_ab=clone_purpose`, `blind_ab=feet_net` and `blind_ab=tip_aim`, four lives each. Say for each whether the ON lives
+     felt more like the player.
+
+### Seen v2 and the clone's own fight (0.7.1) — PENDING — HUMAN TESTING
+
+324. Record a few minutes of armed fighting (`record=1`, the default). Expected: the recording loads in Fetch 0.7.1-beta2 too
+     (copy it to a beta2 install's `Clones/`), plays there as before, and in 0.7.1 as before. Post both `Fetch.log`s.
+325. `clone_seat=1` and fight the clone two lives. Expected: `Fetch.log` says `clone_seat: the clone's own fight goes to
+     Clones/seat/<name>.seat.hsmclone`, the file is there and grows, the menu's recording list does not show it, and your own
+     recording (`Clones/<you>.hsmclone`) holds only your play. Post the `.seat.hsmclone` and `Fetch.log`.
+326. With `clone_seat=1`, end the fight (leave the level) and fight the clone again. Expected: the same `.seat.hsmclone` grows (play
+     goes on its end), and no `clone_seat: ... failed` line.

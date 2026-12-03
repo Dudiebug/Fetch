@@ -348,7 +348,16 @@ void Online::Remove(const std::string& id) {
 }
 
 void Online::Share(const ShareRequest& s) { Queue("", [this, s] { DoShare(s); }); }
-void Online::SignIn() { Queue("signin", [this] { DoSignIn(); }); }
+std::string Online::SignIn() {
+    uint8_t raw[18];
+    std::string nonce;
+    if (Random(raw, sizeof raw)) {
+        static const char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        for (uint8_t b : raw) nonce.push_back(kAlphabet[b & 63]);
+    }
+    Queue("signin", [this, nonce] { DoSignIn(nonce); });
+    return nonce.empty() ? std::string() : online::SignInCode(nonce);
+}
 void Online::Photo(const std::string& id, int64_t updated) {
     Queue(("photo:" + id).c_str(), [this, id, updated] { DoPhoto(id, updated); });
 }
@@ -622,16 +631,12 @@ void Online::DoPhoto(std::string id, int64_t updated) {
     Done(std::move(r));
 }
 
-void Online::DoSignIn() {
-    uint8_t raw[18];
-    if (!Random(raw, sizeof raw)) return Done(Fail("Sign-in could not start (no random numbers)"));
-    static const char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    std::string nonce;
-    for (uint8_t b : raw) nonce.push_back(kAlphabet[b & 63]);
+void Online::DoSignIn(const std::string& nonce) {
+    if (nonce.empty()) return Done(Fail("Sign-in could not start (no random numbers)"));
     const std::string base = std::string(secure_ ? "https://" : "http://") + Narrow(host_) +
                              ((secure_ && port_ == 443) || (!secure_ && port_ == 80) ? "" : ":" + std::to_string(port_));
     if (!OpenInBrowser(base + "/v1/auth/openid/start?nonce=" + nonce)) return Done(Fail("Your browser could not be opened"));
-    HSM_LOG("online: sign-in: Steam's page opened in the browser; waiting");
+    HSM_LOG("online: sign-in: Steam's page opened in the browser; waiting (code %s)", online::SignInCode(nonce).c_str());
     const ULONGLONG until = GetTickCount64() + kSignInWaitMs;
     while (GetTickCount64() < until) {
         for (int i = 0; i < 20 && !cancel_; ++i) Sleep(100);

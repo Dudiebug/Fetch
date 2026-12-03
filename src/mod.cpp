@@ -167,7 +167,8 @@ constexpr char kDefaultIni[] =
     "; (the one its fighters walk by) for the way to you, and sees you as if you stood along that way, so it comes round by\r\n"
     "; your own moves for closing in instead of walking into the wall. Not part of rework=1. Fetch.log says when it does.\r\n"
     "; tip_aim=1: during a swing, the replay clone's camera turns a few degrees (8 at most) so its weapon's tip comes at your\r\n"
-    "; head as the player's came at their foe's, stood where you stand (0 to 1; not part of rework=1). clone_lock comes first.\r\n"
+    "; head as the player's came at their foe's, stood where you stand (0 to 1; not part of rework=1). With clone_lock on it adds\r\n"
+    "; to the lock's turn.\r\n"
     "; stay=0.5: how long the replay clone keeps to the move it is playing before it takes a better fit: lower keeps it on\r\n"
     "; longer, so a swing is played out (0.25 to 1; not set: 0.75, as before). blind_ab=stay tries 0.5 against 0.75.\r\n"
     "; clone_intent=1: it attacks as you did, in whole swings and on your clock: a swing is begun at its start and played to\r\n"
@@ -176,6 +177,20 @@ constexpr char kDefaultIni[] =
     "; more, as far as you finished a downed foe in the recording (not at all if you never did); clone_finish=0 leaves that out.\r\n"
     "; Fetch.log says what it found in the recording as it loads.\r\n"
     "; On unless set to 0 (0.6.2), with or without rework. blind_ab=clone_intent tries it against the clone without it.\r\n"
+    "; intent_breaks=1 (on unless set to 0): a swing held to its end is let go when you go down or step well out of its reach.\r\n"
+    "; axis_carry=1 (on unless set to 0): the clone's mouse goes no further in a frame than the game lets a mouse go (it held\r\n"
+    "; yours to that as you recorded); at a low frame rate, what a frame cannot take is played on the next ones, not lost.\r\n"
+    "; keep_guard=1 (on unless set to 0): where the clone cuts from a moment with its guard up to one that raises it again at\r\n"
+    "; once, the guard is held over the cut, so the game sees no double press (a thrust you never made) and no let-go.\r\n"
+    "; mouse_scale=1 (on unless set to 0): a recording made at more than one mouse sensitivity is matched at one of them.\r\n"
+    "; combat_looks=1 (on unless set to 0): when the clone is grabbed, a hand of its gets stuck or blades meet, it looks again\r\n"
+    "; at once, and lets go of a swing it was holding to its end.\r\n"
+    "; Not part of rework=1, to try one at a time (blind_ab= takes each):\r\n"
+    "; recall_lives=1: a move the clone was hurt playing is picked a little less in its next lives too (less each life).\r\n"
+    "; hands_vel=1: with split=1 the weapon's half also minds how the clone itself is moving (0 to 1).\r\n"
+    "; std_weights=1: what it matches on is weighed by how much each thing varies in your recording.\r\n"
+    "; situ_weights=1: in reach, with you down, or when it is hurt, what matters there counts more.\r\n"
+    "; clone_seat=1: the clone's own fight is recorded too, to Clones/seat/<name>.seat.hsmclone (for study; never mixed into yours).\r\n"
     "; notme_key=<a key, such as F7>: press it when the replay clone does something you would not. The move it is playing stops\r\n"
     "; and is never played again. The list is kept in Clones/<name>.notme; delete that file to take it all back. 0: no key.\r\n"
     "notme_key=0\r\n";
@@ -416,6 +431,8 @@ Config LoadConfig() {
     c.showMind = ReadIni(ini, L"show_mind", L"0") == "1";
     c.mindOld = clone::Lower(ReadIni(ini, L"mind_style", L"new")) == "old";
     c.smoothMouse = ReadIni(ini, L"smooth_mouse", L"1") != "0";
+    c.mouseScale = ReadIni(ini, L"mouse_scale", L"1") != "0";
+    c.seat = ReadIni(ini, L"clone_seat", L"0") == "1";
     c.rework = clone::ReadRework([&](const char* key) { return ReadIni(ini, std::wstring(key, key + std::strlen(key)).c_str(), L""); });
     c.blindAb = clone::Lower(ReadIni(ini, L"blind_ab", L""));
     if (c.blindAb == "0") c.blindAb.clear();
@@ -1000,7 +1017,7 @@ private:
                 db_->Share(s);
                 break;
             }
-            case A::SignIn: web_.WaitSignIn(); db_->SignIn(); break;
+            case A::SignIn: web_.WaitSignIn(db_->SignIn()); break;
             case A::SignOut: db_->SignOut(); break;
             case A::Remove: db_->Remove(c.id); break;
             case A::AutoSet: db_->SetAutoUpdate(c.id, web_.autoOn()); break;

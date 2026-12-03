@@ -87,17 +87,19 @@ constexpr float kHabitMinShare = .25f;   // and a quarter of what the player did
 constexpr float kHabitMost = .2f;        // habits 1: a habit's moment costs at most this share less
 constexpr float kHurtNow = .02f;         // a row where the fighter lost this much of a body part's health (or more) since the last: just hurt
 
-inline int ContextOf(const float* row) {
+// hurt: whether the fighter was just hurt, when the caller knows it better than the row (a live look: Features leaves the hits at
+// 0, only a recorded row has them); -1: read it off the row.
+inline int ContextOf(const float* row, int hurtNow = -1) {
     const float m = FoeMetres(row), tip = 4 * std::sqrt(row[27] * row[27] + row[28] * row[28] + row[29] * row[29]);
     const int range = m < 1.5f ? 0 : m < 2.5f ? 1 : m < 4 ? 2 : 3;
     const int foe = FoeDown(row) ? 1 : tip > 3 && m < 2.5f ? 2 : 0;
     float hurt = 0;
     for (int k = 0; k < kParts; ++k) hurt += row[kMyHit + k];
-    return (range * 3 + foe) * 2 + (hurt >= kHurtNow ? 1 : 0);
+    return (range * 3 + foe) * 2 + (hurtNow >= 0 ? (hurtNow ? 1 : 0) : hurt >= kHurtNow ? 1 : 0);
 }
 inline std::string ContextName(int c) {
     static const char* const range[4] = {"close", "in reach", "near", "far"};
-    static const char* const foe[3] = {"", ", its weapon coming fast", ", on the ground"};
+    static const char* const foe[3] = {"", ", on the ground", ", its weapon coming fast"};   // ContextOf's foe: 1 down, 2 fast
     if (c < 0 || c >= kContexts) return "?";
     std::string s = std::string("the foe ") + range[c / 6] + foe[c / 2 % 3];
     if (c & 1) s += ", just hurt";
@@ -106,12 +108,27 @@ inline std::string ContextName(int c) {
 
 struct HabitFound { uint8_t context = 0, move = 0; uint32_t count = 0; float share = 0, lift = 0; };
 
+// A Mind sort (kSortHabits): each row's kind is its context and move, and in a look only the live context's habits cost less.
+// Before 0.7.1 a habit row cost less whatever moment the clone was in. Sorts never go under 1 (Db::Nearest cuts a row's
+// sum short on that), so the table is each cost over the least of the live context's: the habits 1, everything else more,
+// which ranks the rows as the discount would.
+constexpr int kSortHabits = 4;
+static_assert(kContexts * kMoves <= 256, "a habit kind is a byte");
 struct Habits {
     std::vector<HabitFound> list;   // strongest first
-    std::vector<float> mult;   // what each row's cost is multiplied by (empty: none found)
+    std::vector<uint8_t> of;        // each row's context * kMoves + move (empty: none found, or strength 0)
+    std::array<float, kContexts * kMoves> cut{};   // what a habit's row costs in its own context, times (1: no habit)
+    bool on() const { return !of.empty(); }
+    // The sort's table for a look in the context `live` (ContextOf), kContexts * kMoves values, each 1 or more.
+    void Table(int live, float* out) const {
+        float least = 1;
+        if (live >= 0 && live < kContexts) for (int m = 0; m < kMoves; ++m) least = std::min(least, cut[size_t(live * kMoves + m)]);
+        for (int i = 0; i < kContexts * kMoves; ++i) out[i] = (i / kMoves == live ? cut[size_t(i)] : 1.f) / least;
+    }
     Habits() = default;
     // move: Profile::move, a Move a row.
     Habits(const Db& db, const std::vector<uint8_t>& move, float strength) {
+        cut.fill(1.f);
         const uint32_t n = db.rows();
         if (move.size() != n) return;
         std::vector<uint8_t> ctx(n);
@@ -125,8 +142,6 @@ struct Habits {
             ++both[size_t(ctx[r]) * kMoves + move[r]]; ++inCtx[ctx[r]]; ++ofMove[move[r]]; ++all;
         }
         if (!all) return;
-        std::array<float, kContexts * kMoves> cut{};
-        cut.fill(1.f);
         const float s = std::clamp(strength, 0.f, 1.f);
         for (int c = 0; c < kContexts; ++c)
             for (int m = 0; m < kMoves; ++m) {
@@ -138,9 +153,9 @@ struct Habits {
                 cut[size_t(c * kMoves + m)] = 1.f - kHabitMost * s * std::min(1.f, (lift - 1.f) / 2.f);
             }
         std::sort(list.begin(), list.end(), [](const HabitFound& a, const HabitFound& b) { return a.lift != b.lift ? a.lift > b.lift : a.count > b.count; });
-        if (list.empty() || s <= 0) return;
-        mult.resize(n);
-        for (uint32_t r = 0; r < n; ++r) mult[r] = cut[size_t(ctx[r]) * kMoves + move[r]];
+        if (list.empty() || s <= 0) { cut.fill(1.f); return; }
+        of.resize(n);
+        for (uint32_t r = 0; r < n; ++r) of[r] = uint8_t(size_t(ctx[r]) * kMoves + move[r]);
     }
 };
 

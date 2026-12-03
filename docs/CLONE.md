@@ -524,6 +524,34 @@ recorded: off there (the setting off, or its strength 0), the recorded camera tu
 the clone's camera locks at the player's own strength. The other fighters are recorded for what comes next (whom a player
 goes for among several); nothing reads them yet, since a clone fights one foe.
 
+### The aim, the foe's arms and the build (0.7.1 on)
+
+From 0.7.1 the Seen block is **version 2**: each of its rows is 48 bytes, the 15 of version 1 first, as they were, then
+
+- the fighter's own **Aim Vector** (X and Y, the game's guard aim, to 0.01);
+- where the **foe's upper arms and hands** were (`upperarm_l`, `hand_l`, `upperarm_r`, `hand_r`), in metres ahead, right and up
+  from the fighter's pelvis as its camera faced, to 1 cm; filled every row, since they move each frame;
+- the game's **Steam build** (as `SteamBuild()` reports it), so play recorded on different builds can be told apart.
+
+A flag byte says which of the aim and the arms are known; a row whose aim could not be read keeps 0 there.
+
+**What reads what.** A Fetch from 0.2.0 to 0.7.1-beta2 accepts any Seen version from 1 on and reads the start of each row by the
+row size the block gives, so it reads a version 2 block exactly as it read a version 1 one. Fetch 0.7.1 reads both: a
+version 1 row has none of the new fields (`RowSeen::v2` false). The format check writes both (`new.hsmclone` at version 2,
+`beta2.hsmclone` at version 1) and loads them in every release's reader. Nothing in a file's layout changed beyond the block's own
+row size, and the file version did not.
+
+**What the clone does with it.** Nothing yet: they are recorded for later matching (the guard's aim is where a parry is decided,
+Willie_BP's Aim Vector check) and for telling builds apart.
+
+### The clone's own fight (`clone_seat=1`, 0.7.1 on)
+
+With `clone_seat=1` the clone's own fight is recorded as the recorder keeps a player's, with the clone as "me" and the player as
+its foe: what the clone played (its axes before the sensitivity, its buttons, its camera), both fighters' rows and the Seen rows,
+to `Clones/seat/<name>.seat.hsmclone`, `<name>` being the recording it plays. There are no events (a second FightWatch would hook
+the game twice) and no kit. It is never mixed into the player's recording and is not in the menu's list. The lab reads it as any
+recording, to compare what the clone did with what its player did in the same spots. Off by default.
+
 **What a recording covers.** As a clone loads, `Fetch.log` says what its recording has to go by:
 
 ```
@@ -1180,6 +1208,44 @@ the rule for its default was fixed before the lab ran (below), that it would be 
 the lab duel than the clone without it, clear of noise. None did. `blind_ab=clone_intent` gives a fair look. It does what it is for: the clone begins
 its swings at their start and plays them to the end four to five times as often, and almost never comes in half way. The lab
 cannot tell whether such a swing lands harder (it has no hits, blocks or weight); the game can.
+
+### The audit's parts (0.7.1)
+
+0.7.1 takes in an outside review of the clone's code against the game's own rules. The fixes take effect at once (a wrong
+threshold, the camera lock's turn at half the game's speed, a habit label swapped, a loose weapon only the feet saw, one reach for
+every weapon type, the foe picked again every half second). What is new behaviour has a key of its own, each one `blind_ab=` can
+take:
+
+| Setting | What it does |
+|---|---|
+| `intent_breaks=1` | On unless 0. A whole swing `clone_intent` holds is let go when its foe goes down or steps out of reach. |
+| `axis_carry=1` | On unless 0. The game plays no more than a set amount of mouse in one frame. At a low frame rate the clone's frame can hold more than that: what is past it plays on the next two frames instead of being lost. |
+| `keep_guard=1` | On unless 0. When the clone changes moves while guarding, a guard the new move raises again within 150 ms is held over the change, so the game does not see a release and a second press (a thrust) or flip the hand toggle. |
+| `mouse_scale=1` | On unless 0. A recording made at more than one mouse sensitivity is matched at the one most of it has. One sensitivity: the clone plays exactly as before. |
+| `combat_looks=1` | On unless 0. Grabbed, a hand stuck, or blades meeting: the clone looks again at once and lets go of a held swing. |
+| `recall_lives=1` | Off unless 1. A move the clone was hurt playing costs up to a quarter more in its next lives, halved each life. |
+| `hands_vel=` | Off unless set (0 to 1). With `split=1`, the weapon's half also minds how the clone itself is moving. |
+| `std_weights=1` | Off unless 1. What it matches on is weighed by how much each thing varies in the recording. |
+| `situ_weights=1` | Off unless 1. In reach, with you down, or when it is hurt, what matters there counts more. |
+| `clone_seat=1` | Off unless 1. The clone's own fight is recorded to `Clones/seat/<name>.seat.hsmclone` ([The clone's own fight](#the-clones-own-fight-clone_seat1-071-on)). |
+
+`tip_aim` now also works while `clone_lock` holds the camera: its turn adds to the lock's. The search for the closest moment reads
+a packed copy of the features it weighs, 1.3 to 1.5 times faster on the three test recordings, and picks the same moments to the bit.
+
+### Weights, measured
+
+The lab's one-step score (J), train to val on the three split recordings, tuned on the even val queries and scored
+on the odd ones (never the test split). Mean of the three:
+
+| Weights | J | guard F1 | mouse r |
+|---|---|---|---|
+| base (`kWeights`) | .416 | .705 | .341 |
+| `std_weights` | **.439** | .713 | .319 |
+| `situ_weights` (melee .5, foe down 1, hurt 1) | .414 | .717 | .321 |
+| split hands, `hands_vel` 0 / 1 | .334 / .336 | .724 / .730 | .300 / .321 |
+
+`std_weights` is the only one with a clear gain on held-out rows; `situ_weights` is no better than without. All three stay off by
+default until the blind steps say otherwise: how the clone feels to fight decides, not the lab alone.
 
 ## What has been measured
 

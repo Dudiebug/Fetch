@@ -5,6 +5,7 @@
 // cannot be them: the physics never repeats, and it does not plan. A file comes from someone else: Db::Load trusts none of it.
 // Pure logic: client/Fetch writes the file and plays it. docs/CLONE.md.
 #pragma once
+#include "hsm_clone_axis.h"
 #include "hsm_clone_events.h"
 #include "hsm_clone_input.h"
 #include "hsm_clone_seen.h"
@@ -38,6 +39,8 @@ constexpr int kUpperArmL = 10, kUpperArmR = 14;
 constexpr float kQueryMs = 200.f;    // how often the clone looks again; a swing longer than this goes on by the stay bonus
 constexpr float kStay = 0.75f;       // the row ahead of the one playing is taken at this share of its cost: no needless cuts
 constexpr uint32_t kStayReach = 15;  // samples ahead a row still counts as the same clip
+constexpr float kStayReachMs = 120.f;   // or this long ahead (from 0.7.1): a row is at least kRowMinMs after the last, which
+                                        // is more than kStayReach samples above about 330 frames a second
 constexpr float kPrevMs = 150.f;     // the recent mouse movement a row is matched on
 constexpr float kMaxTurnFixDeg = 30.f;
 constexpr int kPelvis = 0, kHead = 8, kHandL = 12, kHandR = 16, kFootL = 19, kFootR = 22;
@@ -244,6 +247,8 @@ inline void Features(const Seen& me, const Seen& foe, const sync::V3* loose, flo
 // Who is on the ground in a row of Features: fallen, knocked out or downed.
 inline bool FoeDown(const float* row) { return row[kFoeFallen] > .5f || row[kFoeOut] > .5f || row[kFoeDowned] > .5f; }
 inline bool MeDown(const float* row) { return row[kMyFallen] > .5f || row[kMyDowned] > .5f; }
+// The same off a fighter's vitals: fallen, knocked out or downed (Features' flags 74, 75, 66).
+inline bool VitalsDown(const VitalsMsg& v) { return (v.flags >> 1 & 1u) || (v.flags >> 2 & 1u) || (v.state & 1u); }
 // Whether a hand holds something, as a row of Features says: a weapon in it, or for the left hand the shaft of a two handed grip
 // (keep_weapon, hsm_clone_grab.h). hand 0 the right, 1 the left.
 inline bool HandHolds(const float* row, int hand) {
@@ -357,8 +362,9 @@ struct NearTrace {
 // sorts: more ways of putting rows in kinds, each with what a row of each kind costs, times, in this search (1 or more); a sort
 // with no `of` is not used. Each part of the rework that needs one has its slot (kSortPhase and on).
 struct RowSort { const uint8_t* of = nullptr; const float* mult = nullptr; };
-constexpr int kRowSorts = 4;
-constexpr int kSortPhase = 0;   // fight phases (hsm_clone_habits.h); 1 is the feet net's (hsm_clone_feetnet.h kSortFeet)
+constexpr int kRowSorts = 5;
+constexpr int kSortPhase = 0;   // fight phases (hsm_clone_habits.h); 1 is the feet net's (hsm_clone_feetnet.h kSortFeet), 2 arena_edge's,
+                                // 3 clone_intent's, 4 habits' (hsm_clone_habits.h kSortHabits)
 struct Mind {
     const std::array<float, 2>* pain = nullptr; const Recall* recall = nullptr; float ms = 0; NearTrace* trace = nullptr;
     const float* weights = nullptr; float stay = kStay; int group = -1;
@@ -456,8 +462,9 @@ public:
     // false: not a clone file of this version, or no play in it. A bad or cut block ends the reading; what came before stands.
     // Everything played is forced within what a player's input can be.
     bool Load(const uint8_t* data, size_t size) {
-        rows_ = 0; armourUnread_ = 0; feats_.clear(); starts_.clear(); samples_.clear(); name_.clear(); kit_.clear(); events_.clear(); blockStart_.clear(); blockKnown_.clear(); out_.clear(); leftOut_.fill(0); pain_.clear();
+        rows_ = 0; armourUnread_ = 0; feats_.clear(); hot_.clear(); starts_.clear(); samples_.clear(); name_.clear(); kit_.clear(); events_.clear(); blockStart_.clear(); blockKnown_.clear(); out_.clear(); leftOut_.fill(0); pain_.clear();
         blockLook_.clear(); keys_.clear(); presses_.clear(); sources_.clear(); blockSource_.clear(); seen_.clear(); seenRows_ = 0;
+        blockRel_.clear(); relLow_ = relHigh_ = 1;
         // Whose play each Play block is: the Name in effect when it loads. A merged file has each source's Name before its play
         // (hsm_clone_merge.h); a Name with no play after it (the merged name, a rename) starts no source.
         std::string nameNow;
@@ -559,15 +566,19 @@ public:
         rows_ = uint32_t(starts_.size());
         seen_.resize(rows_);
         ForgetUnreadArmour();
+        GuessLooks();
+        ScaleMouse();
         MarkGroups();
         if (sources_.size() == 1) sources_[0] = name_;   // one player's: the name it has now (a rename goes on the end)
         PairKeys();
-        GuessLooks();
         MarkLeftOut();
         MarkFoeChanges();
         MarkPain();
+        PackHot();   // last: after everything that changes the rows
         return rows_ > 0;
     }
+    // fast_scan=0 (the lab, the tests): Nearest reads the rows whole, as before 0.7.1. The pick and every cost are the same.
+    void SetFastScan(bool on) { fastScan_ = on; }
     // Why the clone does not play this row (Out::Played: it does), and how many rows each reason left out.
     Out LeftOut(uint32_t row) const { return Out(out_[row]); }
     uint32_t LeftOutCount(Out why) const { return leftOut_[size_t(why)]; }
@@ -586,12 +597,24 @@ public:
     uint32_t GroupRows(uint8_t g) const { return g < kWeaponGroups ? groupRows_[g] : 0; }
     // Mouse counts a millisecond that make a swing for this player: the top quarter of their own moving samples.
     float SwingMouse() const { return swingMouse_; }
+    // The play at this sample's mouse sensitivity over the file's common one (the median of its samples'): a play recorded at
+    // twice the sensitivity moved the arm as far with half the mouse. 1 where it is not known, and everywhere in a file of one
+    // sensitivity. Load reads the rows' recent mouse (Features 33, 34) at the common one, and the brain the mouse it plays.
+    float MouseRel(uint32_t sample) const {
+        if (blockRel_.empty()) return 1.f;
+        const size_t b = size_t(std::upper_bound(blockStart_.begin(), blockStart_.end(), sample) - blockStart_.begin());
+        return b ? blockRel_[b - 1] : 1.f;
+    }
+    float MouseRelLow() const { return relLow_; }
+    float MouseRelHigh() const { return relHigh_; }
+    // mouse_scale=0: the rows keep the mouse as recorded, whatever the sensitivity (before 0.7.1). Set before Load.
+    void SetScaleMouse(bool on) { scaleMouse_ = on; }
     // Whether the clip playing at this sample is mid-swing: its next kSwingMs moves the mouse that fast.
     bool MidSwing(uint32_t at) const {
         float m = 0, held = 0;
         for (uint32_t i = at; i < samples_.size() && held < kSwingMs; ++i) {
             const Sample& x = samples_[i];
-            m += std::fabs(x.axes[kTurn]) + std::fabs(x.axes[kLook]); held += x.dtMs;
+            m += (std::fabs(x.axes[kTurn]) + std::fabs(x.axes[kLook])) * MouseRel(i); held += x.dtMs;
             if (x.end) break;
         }
         return held > 0 && swingMouse_ > 0 && m / held >= swingMouse_;
@@ -688,13 +711,39 @@ public:
             for (int k = kFoeArmor; k < kFoeArmor + kParts && c < limit; ++k) { const float e = f[k] - q[k]; c += kArmourWeight * e * e; }
         return c;
     }
+    // A weight set's nonzero weights as Nearest's scan reads them off the packed rows (PackHot), in feature order. n < 0: one
+    // falls outside them, and the rows are read whole.
+    struct HotWeights { std::array<uint8_t, kFeatures> slot{}, k{}; std::array<float, kFeatures> w{}; int n = 0; };
+    static HotWeights HotOf(const float* weights) {
+        HotWeights h;
+        for (int k = 0; k < kFeatures; ++k) {
+            if (weights[k] == 0.f) continue;   // adds nothing: c + 0 is c
+            const int slot = HotSlot(k);
+            if (slot < 0) { h.n = -1; return h; }
+            h.slot[size_t(h.n)] = uint8_t(slot); h.k[size_t(h.n)] = uint8_t(k); h.w[size_t(h.n)] = weights[k]; ++h.n;
+        }
+        return h;
+    }
+    // Cost off the packed rows: the same terms, added in the same order, cut at the same points (a term of weight 0 adds nothing,
+    // so leaving it out changes no sum and no cut), so the same cost to the bit.
+    float CostHot(uint32_t i, const float* q, float limit, const std::array<float, 2>* pain, const HotWeights& hw, bool qFoeDown, bool qMeDown, bool qArmour) const {
+        const float* f = &hot_[size_t(i) * kHot];
+        const uint32_t flags = uint32_t(f[kHotFlags]);
+        float c = ((flags & 1u) != 0) != qFoeDown || ((flags & 2u) != 0) != qMeDown ? kDownMismatch : 0.f;
+        if (pain) for (int k = 0; k < 2; ++k) { const float e = pain_[i][k] - (*pain)[k]; c += kPainWeight * e * e; }
+        for (int n = 0; n < hw.n && c < limit; ++n) { const float e = f[hw.slot[size_t(n)]] - q[hw.k[size_t(n)]]; c += hw.w[size_t(n)] * e * e; }
+        if (kArmourWeight > 0 && (flags & 4u) && qArmour)
+            for (int k = 0; k < kParts && c < limit; ++k) { const float e = f[kHotArmour + k] - q[kFoeArmor + k]; c += kArmourWeight * e * e; }
+        return c;
+    }
     // The first row of the clip playing at sample `at`, within reach and before its stretch of play ends. rows(): none, or
     // that row is left out.
     uint32_t RowAhead(uint32_t at) const {
         const uint32_t i = uint32_t(std::lower_bound(starts_.begin(), starts_.end(), at) - starts_.begin());
-        if (i >= rows_ || starts_[i] - at > kStayReach || !Plays(i)) return rows_;
-        for (uint32_t s = at; s < starts_[i]; ++s) if (samples_[s].end) return rows_;
-        return i;
+        if (i >= rows_ || starts_[i] - at > kStayReach * 8 || !Plays(i)) return rows_;
+        float ms = 0;
+        for (uint32_t s = at; s < starts_[i]; ++s) { if (samples_[s].end) return rows_; ms += samples_[s].dtMs; }
+        return starts_[i] - at <= kStayReach || ms <= kStayReachMs ? i : rows_;
     }
     // The closest row the clone plays; `stay` (a row, or rows()) gets the stay bonus and wins a tie. What it minds: its pain is
     // matched, and what it recalls multiplies a row's cost (never below it, so a row already too dear is not looked up).
@@ -711,11 +760,15 @@ public:
             if (mind.label && !(mind.allow >> (mind.label[i] & 31u) & 1u)) a += kOffLabel;
             return a;
         };
+        // The packed rows when the weights read nothing else (PackHot); else the rows whole. The same costs either way.
+        const HotWeights hw = fastScan_ && !hot_.empty() ? HotOf(mind.weights ? mind.weights : kWeights) : HotWeights{{}, {}, {}, -1};
+        const bool qFoeDown = FoeDown(q), qMeDown = MeDown(q), qArmour = q[kArmorKnown] > .5f;
         auto whole = [&](uint32_t i, float limit) {
             const float a = added(i);
             float m = (mind.mult ? mind.mult[i] : 1.f) * (mind.kindMult ? mind.kindMult[mind.kind[i]] : 1.f);
             for (const RowSort& s : mind.sorts) if (s.of) m *= s.mult[s.of[i]];
-            return (Cost(i, q, limit * mind.widen - a, mind.pain, mind.weights) + a) * m;
+            const float lim = limit * mind.widen - a;
+            return ((hw.n >= 0 ? CostHot(i, q, lim, mind.pain, hw, qFoeDown, qMeDown, qArmour) : Cost(i, q, lim, mind.pain, mind.weights)) + a) * m;
         };
         float cost = stay < rows_ ? whole(stay, 3.4e38f) * mind.stay * (mind.recall ? mind.recall->Cost(stay, mind.ms, true) : 1.f) : 3.4e38f;
         NearTrace* const t = mind.trace;
@@ -889,8 +942,9 @@ private:
         groupRows_.fill(0);
         for (uint32_t r = 0; r < rows_; ++r) { group_[r] = WeaponGroupOf(row(r)); ++groupRows_[group_[r]]; }
         std::vector<float> speed;
-        for (const Sample& x : samples_) {
-            const float m = std::fabs(x.axes[kTurn]) + std::fabs(x.axes[kLook]);
+        for (uint32_t i = 0; i < samples_.size(); ++i) {
+            const Sample& x = samples_[i];
+            const float m = (std::fabs(x.axes[kTurn]) + std::fabs(x.axes[kLook])) * MouseRel(i);
             if (m > .01f) speed.push_back(m / std::max(1.f, x.dtMs));
         }
         swingMouse_ = 0;
@@ -898,6 +952,55 @@ private:
         const size_t at = size_t(.75 * double(speed.size() - 1));
         std::nth_element(speed.begin(), speed.begin() + std::ptrdiff_t(at), speed.end());
         swingMouse_ = speed[at];
+    }
+    // MouseRel for each Play block, and the rows' recent mouse read at the file's common sensitivity (Features squeezes it
+    // with tanh, so it is unsqueezed, scaled and squeezed again). Nothing changes in a file of one sensitivity.
+    void ScaleMouse() {
+        blockRel_.clear(); relLow_ = relHigh_ = 1;
+        if (!scaleMouse_) return;
+        std::vector<std::pair<float, uint32_t>> w;
+        uint64_t total = 0;
+        auto blockEnd = [&](size_t b) { return b + 1 < blockStart_.size() ? blockStart_[b + 1] : uint32_t(samples_.size()); };
+        for (size_t b = 0; b < blockLook_.size(); ++b)
+            if (blockLook_[b].known()) { w.push_back({blockLook_[b].sens, blockEnd(b) - blockStart_[b]}); total += w.back().second; }
+        if (w.empty() || !total) return;
+        std::sort(w.begin(), w.end());
+        float median = w.back().first;
+        uint64_t sum = 0;
+        for (const auto& x : w) if ((sum += x.second) * 2 >= total) { median = x.first; break; }
+        std::vector<float> rel(blockLook_.size(), 1.f);
+        bool any = false;
+        for (size_t b = 0; b < blockLook_.size(); ++b) {
+            if (!blockLook_[b].known()) continue;
+            rel[b] = blockLook_[b].sens / median;
+            any |= rel[b] != 1.f;
+            relLow_ = std::min(relLow_, rel[b]); relHigh_ = std::max(relHigh_, rel[b]);
+        }
+        if (!any) return;
+        blockRel_ = std::move(rel);
+        auto rescale = [](float& x, float r) { if (std::fabs(x) < 1.f) x = std::tanh(std::atanh(x) * r); };
+        for (uint32_t r = 0; r < rows_; ++r) {
+            const float k = MouseRel(starts_[r]);
+            if (k == 1.f) continue;
+            float* f = &feats_[size_t(r) * kFeatures];
+            rescale(f[33], k); rescale(f[34], k);
+        }
+    }
+    // The packed rows (Nearest's scan): the features a weight set reads (0 to 41, and the loose weapon's 4), the foe's armour,
+    // and whether the foe and the fighter are down and the armour known, kHot floats a row together, so a scan reads less than
+    // half of each row, in one run. kWeights reads 42 of a row's 127 features; the rest are for other parts.
+    static constexpr int kHotPlain = 42, kHotLoose = 42, kHotArmour = 46, kHotFlags = 53, kHot = 54;
+    static constexpr int HotSlot(int k) { return k < kHotPlain ? k : k >= kLoose && k < kLoose + 4 ? kHotLoose + (k - kLoose) : -1; }
+    void PackHot() {
+        hot_.assign(size_t(rows_) * kHot, 0.f);
+        for (uint32_t r = 0; r < rows_; ++r) {
+            const float* f = row(r);
+            float* h = &hot_[size_t(r) * kHot];
+            std::copy(f, f + kHotPlain, h);
+            std::copy(f + kLoose, f + kLoose + 4, h + kHotLoose);
+            std::copy(f + kFoeArmor, f + kFoeArmor + kParts, h + kHotArmour);
+            h[kHotFlags] = float((FoeDown(f) ? 1u : 0u) | (MeDown(f) ? 2u : 0u) | (f[kArmorKnown] > .5f ? 4u : 0u));
+        }
     }
     // Each row's pain, over its stretch of play only: what came before a stretch is not known.
     void MarkPain() {
@@ -943,6 +1046,8 @@ private:
     std::string name_;
     std::vector<uint8_t> kit_;
     std::vector<float> feats_;
+    std::vector<float> hot_;   // PackHot
+    bool fastScan_ = true;
     std::vector<uint32_t> starts_;
     std::vector<Sample> samples_;
     std::vector<FightEvent> events_;
@@ -965,6 +1070,9 @@ private:
     std::vector<uint8_t> group_;         // each row's weapon type
     std::array<uint32_t, kWeaponGroups> groupRows_{};
     float swingMouse_ = 0;
+    bool scaleMouse_ = true;
+    std::vector<float> blockRel_;   // MouseRel of each Play block; empty: 1 for all
+    float relLow_ = 1, relHigh_ = 1;
     uint32_t armourUnread_ = 0;
 
     // Fetch up to this fix looked for armour among the actors attached to a fighter, where the game keeps none (it copies each
@@ -1021,6 +1129,7 @@ struct Steer {
     float lockStrength = 0;    //   the game's Lock on Strength: how fast it turns
     bool face = true;          // turns to a foe well off to the side or behind before it plays (a split's feet leave it to the hands)
     bool keepCost = false;     // lastCost() is worked out at each look (the look log, the lab)
+    bool mouseCap = false;     // axis_carry: a recorded sample's mouse plays no further than the game played it (MouseCapAt)
 };
 
 // What the camera lock needs each frame, in the game's units: the clone's spine, head and eye, and the foe's spine. foeUp: the foe
@@ -1040,8 +1149,15 @@ public:
         held_.clear(); keys_.clear(); keyAt_ = 0;   // a new fighter: nothing of it is held
         moveFrom_ = 0;
         peekMs_ = 0; haveSeen_ = false; lock_ = lockon::Tracker{}; looks_ = eventLooks_ = moves_ = 0; lastCost_ = 0;
-        rises_.fill(GrabRise{}); commit_ = false;
+        rises_.fill(GrabRise{}); commit_ = false; capped_ = 0; jolt_ = false;
     }
+    // Something happened to the fighter that what it sees does not show at once (it is grabbed, a hand sticks, blades meet):
+    // the next look comes at once and counts as by an event, so the swing playing is not held on to (combat_looks).
+    void Jolt() { jolt_ = playing_; }
+    // The mouse sensitivity the player plays at: what a recording that keeps none plays at (Steer::mouseCap).
+    void SetPlaySens(float sens) { playSens_ = sens; }
+    // Samples whose mouse was past the game's limit and played at it (Steer::mouseCap), since Reset.
+    uint32_t capped() const { return capped_; }
     // Past a row's distance (Mind): what each feature counts, each row's multiplier (none under 1 / widen), each row's label and
     // the labels allowed now. The arrays are the caller's and outlive the brain's use of them; null: none.
     void SetWeights(const float* w) { weights_ = w; }
@@ -1108,7 +1224,7 @@ public:
     // Puts the next look of the clock this much later, once: a split's two brains then look in turn, not in one frame.
     void Delay(float ms) { sinceQueryMs_ -= ms; }
     bool NeedsLook() const {
-        return !playing_ || sinceQueryMs_ >= steer_.queryMs || (steer_.eventMs > 0 && sinceQueryMs_ - peekMs_ >= steer_.eventMs);
+        return !playing_ || jolt_ || sinceQueryMs_ >= steer_.queryMs || (steer_.eventMs > 0 && sinceQueryMs_ - peekMs_ >= steer_.eventMs);
     }
     // The mouse movement of the last kPrevMs, for Features.
     float PrevTurn() const { float v = 0; for (const Moved& m : recent_) v += m.turn; return v; }
@@ -1130,7 +1246,8 @@ public:
     // behind, where the recording has nothing that fits or it hurts from, is turned to first (Step), the move picked after.
     void Look(const float* seen) {
         bool byEvent = false;
-        if (steer_.eventMs > 0 && playing_ && sinceQueryMs_ < steer_.queryMs) {   // a peek between two looks
+        if (jolt_) { jolt_ = false; byEvent = playing_; }
+        else if (steer_.eventMs > 0 && playing_ && sinceQueryMs_ < steer_.queryMs) {   // a peek between two looks
             peekMs_ = sinceQueryMs_;
             if (!haveSeen_ || !Happened(seen)) return;
             byEvent = true;
@@ -1229,13 +1346,15 @@ public:
         fixDeg_ -= fixDeg_ * share;
         budgetMs_ += dtMs;
         uint32_t last = db_.samples();
+        Moved moved{dtMs, 0, 0};
         for (uint32_t n = 0; playing_ && n < kMaxStepSamples && budgetMs_ >= db_.sample(cursor_).dtMs; ++n) {
             const Sample& s = db_.sample(cursor_);
             budgetMs_ -= s.dtMs;
             const float rest = steer_.smoothMouse ? MouseRest(givenMs_, s.dtMs) : 1.f;
             givenMs_ = 0;
             for (const auto& p = db_.presses(); keyAt_ < p.size() && p[keyAt_].sample <= cursor_; ++keyAt_) Press(p[keyAt_].key);
-            for (size_t a = 0; a < kAxisCount; ++a) o.axes[a] = IsDeltaAxis(Axis(a)) ? o.axes[a] + s.axes[a] * rest : s.axes[a];
+            for (size_t a = 0; a < kAxisCount; ++a) if (!IsDeltaAxis(Axis(a))) o.axes[a] = s.axes[a];
+            Mouse(o, s, cursor_, rest, true, moved);
             if (!locked) { o.yaw += s.dyaw * rest; o.pitch += s.dpitch * rest; }
             o.buttons = s.buttons;
             for (int h = 0; h < 2; ++h) {   // a grab press begins here in the recording (TakeGrabRises)
@@ -1252,7 +1371,7 @@ public:
         if (steer_.smoothMouse && playing_) {   // the share of the next sample this frame's time covers
             const Sample& s = db_.sample(cursor_);
             const float ahead = MouseAhead(budgetMs_, givenMs_, s.dtMs);
-            for (size_t a = 0; a < kAxisCount; ++a) if (IsDeltaAxis(Axis(a))) o.axes[a] += s.axes[a] * ahead;
+            Mouse(o, s, cursor_, ahead, false, moved);
             if (!locked) { o.yaw += s.dyaw * ahead; o.pitch += s.dpitch * ahead; }
             givenMs_ = std::max(givenMs_, std::min(budgetMs_, s.dtMs));
         } else givenMs_ = 0;
@@ -1264,13 +1383,29 @@ public:
         }
         o.yaw = detail::Wrap(o.yaw);
         o.pitch = std::clamp(o.pitch, -80.f, 80.f);
-        recent_.push_back({dtMs, o.axes[kTurn], o.axes[kLook]});
+        recent_.push_back(moved);
         float held = 0;
         for (const Moved& m : recent_) held += m.ms;
         while (held > kPrevMs && recent_.size() > 1) { held -= recent_.front().ms; recent_.pop_front(); }
         out_ = o;
         return o;
     }
+private:
+    // A share of one sample's mouse into the frame: no further than the game played it (Steer::mouseCap). PrevTurn and PrevLook
+    // get it as recorded (the rows' Features 33 and 34 were), at the file's common sensitivity (Db::MouseRel).
+    struct Moved { float ms, turn, look; };
+    void Mouse(Output& o, const Sample& s, uint32_t at, float share, bool count, Moved& moved) {
+        const LookScale l = steer_.mouseCap ? db_.Look(at) : LookScale{};
+        const float cap = steer_.mouseCap ? MouseCapAt(l.known() ? l.sens : playSens_) : INFINITY;
+        const float rel = db_.MouseRel(at);
+        for (size_t a : {kTurn, kLook}) {
+            float v = s.axes[a];
+            (a == kTurn ? moved.turn : moved.look) += v * share * rel;   // as recorded, as the rows' were
+            if (std::fabs(v) > cap) { v = std::copysign(cap, v); if (count) ++capped_; }
+            o.axes[a] += v * share;
+        }
+    }
+public:
 private:
 public:
     static constexpr int kFoeX = 17;   // Features: the foe's pelvis, x then y
@@ -1305,7 +1440,8 @@ private:
         float held = 0, turn = 0, look = 0;
         for (uint32_t i = db_.start(row); held < 300 && i < db_.samples(); ++i) {
             const Sample& x = db_.sample(i);
-            held += x.dtMs; turn += x.axes[kTurn]; look += x.axes[kLook];
+            const float rel = db_.MouseRel(i);
+            held += x.dtMs; turn += x.axes[kTurn] * rel; look += x.axes[kLook] * rel;
             for (int b = 0; b < 4; ++b) a[size_t(b)] += float(x.buttons >> (kKeyBit + b) & 1u) * x.dtMs;
             a[4] += float(x.axes[kGuardR] > .5f) * x.dtMs; a[5] += float(x.axes[kGuardL] > .5f) * x.dtMs;
             if (x.end) break;
@@ -1358,8 +1494,10 @@ private:
         }
         keys_.push_back(k);
     }
-    struct Moved { float ms, turn, look; };
     const Db& db_;
+    float playSens_ = 0;
+    uint32_t capped_ = 0;
+    bool jolt_ = false;   // Jolt: the next look is now
     Output out_;
     bool playing_ = false, facing_ = false;
     uint32_t cursor_ = 0, scan_ = 0, moveFrom_ = 0;   // moveFrom_: the sample the move playing started at

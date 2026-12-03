@@ -11,6 +11,7 @@
 #include "clone/hsm_clone_veto.h"
 #include "clone/hsm_model.h"
 #include "clone/hsm_pause_clock.h"
+#include "clone_style.h"
 #include "fight_watch.h"
 #include "gameplay/adapter.h"
 #include "gameplay/standin_rig.h"
@@ -49,6 +50,8 @@ struct Config {
     bool showMind = false;    // show_mind=: the overlay that shows the clone thinking (its brain keeps a trace of each look)
     bool mindOld = false;     // mind_style=old: 0.5.x's overlay on the left (0.6.1's, top right, by default)
     bool smoothMouse = true;  // smooth_mouse=: a frame shorter than a recorded sample plays its share of its mouse (hsm_clone.h MouseRest)
+    bool mouseScale = true;   // mouse_scale=: a recording of several mouse sensitivities is matched at its common one (Db::MouseRel)
+    bool seat = false;        // clone_seat=1: the clone's own fight goes to Clones/seat/<name>.seat.hsmclone (game::SeatRecorder)
     hsm::clone::Rework rework;   // the rework's settings, each its own key (hsm_clone_rework.h ReadRework); all off: the clone as it was
     std::string blindAb;      // blind_ab=<a rework key>: each life of the clone has that part on or off, and only the log says which
     bool lookLog = false;     // look_log=1: Fetch.looks.csv gets a line for each look of the replay clone
@@ -109,7 +112,7 @@ public:
     // kMe), read before the brain looks; its sink calls Event.
     void Tick(hsm::game::Adapter& a, bool mayFight, float dt, hsm::game::FightWatch& watch);
     // An event of the clone's fight, as it happens: a model of version 4 hears it (ModelBrain::Event). Game thread.
-    void Event(const hsm::clone::FightEvent& e) { if (modelBrain_) modelBrain_->Event(e); }
+    void Event(const hsm::clone::FightEvent& e) { if (modelBrain_) modelBrain_->Event(e); else if (replay_) replay_->Event(e); }
     bool watching() const { return watching_; }   // the clone's fight is being read: a hit now is its
     // The menu (game thread). Despawn takes the clone out of the fight; the next tick brings a new one (when there is a brain).
     void Despawn(hsm::game::Adapter& a);
@@ -200,11 +203,14 @@ private:
     std::vector<uint8_t> kit_;   // the player's, when it passes
     std::string name_;           // the clone's, from its file
     std::wstring file_;          // Clones/<name>.hsmclone
+    std::unique_ptr<hsm::game::SeatRecorder> seat_;   // clone_seat=1
     long long fileBytes_ = -1;   // its size as it was read (reload=)
     hsm::ue::UObject* fighter_ = nullptr;
     int32_t fighterIndex_ = -1;
     hsm::game::FighterRig rig_, foeRig_;
     hsm::InputApplier input_;
+    hsm::clone::AxisCarry carry_[2];   // axis_carry: turn and look past the game's limit, played on the next frames (Drive)
+    bool carryOn_ = false;
     hsm::LeanFeed lean_;
     uint32_t seq_ = 0, spawnAt_ = 0, duelAt_ = 0;
     bool watching_ = false;

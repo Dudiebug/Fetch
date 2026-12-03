@@ -123,16 +123,26 @@ UObject* Pilot::Foe(Adapter& a, UObject* me, UObject* clone) {
     const uint64_t now = GetTickCount64();
     if (foe_ && (!a.StillValid(foe_, foeIndex_) || a.IsDead(foe_))) foe_ = nullptr;
     if (now < foeAt_ && foe_) return foe_;
-    foeAt_ = now + kFoeEveryMs;
+    const float ms = pickedAt_ ? float(now - pickedAt_) : 0.f;
+    foeAt_ = now + kFoeEveryMs; pickedAt_ = now;
     const FVector at = a.ActorLocation(me);
-    UObject* best = nullptr;
-    double bestD = 0;
+    // The nearest standing (a fallen one only when none stands), and the one it fights kept unless another is clearly nearer
+    // for a second (clone::StickyFoe).
+    std::vector<UObject*> who;
+    std::vector<clone::HireFoe> facts;
+    bool anyUp = false;
     for (UObject* w : a.AllWillies()) {
         if (w == me || a.IsDead(w)) continue;
         const FVector p = a.ActorLocation(w);
-        const double d = (p.x - at.x) * (p.x - at.x) + (p.y - at.y) * (p.y - at.y) + (p.z - at.z) * (p.z - at.z);
-        if (!best || d < bestD) { best = w; bestD = d; }
+        const double d = std::sqrt((p.x - at.x) * (p.x - at.x) + (p.y - at.y) * (p.y - at.y) + (p.z - at.z) * (p.z - at.z));
+        VitalsMsg v{};
+        const bool up = !(a.ReadVitals(w, 0, v) && clone::VitalsDown(v));
+        anyUp = anyUp || up;
+        who.push_back(w); facts.push_back({0, up, float(d / 100.0), uint32_t(ObjectIndex(w))});
     }
+    if (!anyUp) for (auto& f : facts) f.standing = true;
+    const int i = sticky_.Pick(1, facts, foe_ ? uint32_t(foeIndex_) : 0u, ms);
+    UObject* best = i >= 0 ? who[size_t(i)] : nullptr;
     if (best && best != foe_) HSM_LOG("pilot: its foe is %s", ObjectName(best).c_str());
     foe_ = best; foeIndex_ = best ? ObjectIndex(best) : -1;
     return foe_;

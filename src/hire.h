@@ -3,6 +3,7 @@
 // place of the game's AI. shared/clone/hsm_hire.h has the rules; docs/CLONE.md, "Hire your Fetches". Game thread, but for each
 // recording's read on a worker thread of its own.
 #pragma once
+#include "clone/hsm_hire.h"
 #include "clone_player.h"
 #include "fight_watch.h"
 #include "gameplay/adapter.h"
@@ -46,7 +47,8 @@ private:
         bool gameDrives = false;     // its brain could not be swapped: the game plays it, Fetch only watches
         hsm::ue::UObject* foe = nullptr;
         int32_t foeIndex = -1;
-        uint64_t foeAt = 0;
+        uint64_t foeAt = 0, pickedAt = 0;
+        hsm::clone::StickyFoe sticky;
         std::unique_ptr<hsm::game::FightWatch> watch;
     };
     void Offer();

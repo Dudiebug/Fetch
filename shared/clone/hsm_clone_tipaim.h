@@ -3,8 +3,9 @@
 // tip_aim on, each look during a swing the clone compares where its weapon's tip is now with where the player's was against
 // their foe's head in the moment it plays (TipTurnFor), and turns its camera a few degrees to close the gap, eased in and out
 // (TipAim), so the same swing comes at your head as theirs came at their foe's. Replay stays first: the mouse is still the
-// player's; only the camera is nudged, by at most kTipMostDeg. The camera lock (clone_lock) comes first: while it holds the
-// camera, tip_aim does nothing. Pure logic. Unit-tested in test_hsm_clone_tipaim.cpp.
+// player's; only the camera is nudged, by at most kTipMostDeg. With the camera lock (clone_lock) holding the camera, the nudge
+// adds to the lock's turn (0.7.1; before, tip_aim did nothing while locked): the lock faces the foe, as the game's did for
+// the player, and the nudge aims the swing within that. Pure logic. Unit-tested in test_hsm_clone_tipaim.cpp.
 #pragma once
 #include "hsm_clone.h"
 #include <algorithm>

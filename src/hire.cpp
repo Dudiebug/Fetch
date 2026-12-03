@@ -250,7 +250,8 @@ UObject* Hire::PickFoe(Adapter& a, Ally& y) {
     const uint64_t now = GetTickCount64();
     if (y.foe && (!a.StillValid(y.foe, y.foeIndex) || a.IsDead(y.foe))) y.foe = nullptr;
     if (y.foe && now < y.foeAt) return y.foe;
-    y.foeAt = now + kFoeEveryMs;
+    const float ms = y.pickedAt ? float(now - y.pickedAt) : 0.f;
+    y.foeAt = now + kFoeEveryMs; y.pickedAt = now;
     const int32_t* t = Field<int32_t>(y.body, "Team Int");
     const int team = t ? *t : 1;
     const FVector at = a.ActorLocation(y.body);
@@ -262,9 +263,13 @@ UObject* Hire::PickFoe(Adapter& a, Ally& y) {
         const FVector p = a.ActorLocation(w);
         const double dx = p.x - at.x, dy = p.y - at.y, dz = p.z - at.z;
         who.push_back(w);
-        facts.push_back({wt ? *wt : 0, !a.IsDead(w), float(std::sqrt(dx * dx + dy * dy + dz * dz) / 100.0)});
+        VitalsMsg v{};
+        const bool standing = !a.IsDead(w) && !(a.ReadVitals(w, 0, v) && clone::VitalsDown(v));
+        facts.push_back({wt ? *wt : 0, standing, float(std::sqrt(dx * dx + dy * dy + dz * dz) / 100.0), uint32_t(ObjectIndex(w))});
     }
-    const int i = clone::HireFoePick(team, facts);
+    if (clone::HireFoePick(team, facts) < 0)   // none standing: one on the ground or knocked out is its foe, as before
+        for (size_t k = 0; k < facts.size(); ++k) facts[k].standing = !a.IsDead(who[k]);
+    const int i = y.sticky.Pick(team, facts, y.foe ? uint32_t(y.foeIndex) : 0u, ms);
     UObject* best = i >= 0 ? who[size_t(i)] : nullptr;
     if (best && best != y.foe) HSM_LOG("hire: %s's foe now %s", y.brain->name.c_str(), ObjectName(best).c_str());
     y.foe = best; y.foeIndex = best ? ObjectIndex(best) : -1;

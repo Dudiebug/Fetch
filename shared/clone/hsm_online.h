@@ -11,7 +11,19 @@
 #include <utility>
 #include <vector>
 
+#include "util/hsm_sha256.h"
+
 namespace hsm::clone::online {
+
+// The four letters shown in game while a browser sign-in waits; Steam's return page shows the same ones and asks the player
+// to confirm only if they match, so a sign-in link someone else made cannot hand them the account (service.py sign_in_code).
+inline std::string SignInCode(const std::string& nonce) {
+    static const char kLetters[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    const Sha256Digest d = Sha256Of(reinterpret_cast<const uint8_t*>(nonce.data()), nonce.size());
+    std::string s;
+    for (int i = 0; i < 4; ++i) s.push_back(kLetters[d[i] % 32]);
+    return s;
+}
 
 // ---- a small JSON reader: what the server sends (json.dumps, ASCII with \u escapes), nothing more ----
 struct Json {

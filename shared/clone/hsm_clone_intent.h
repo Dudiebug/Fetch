@@ -2,8 +2,11 @@
 // The search for the closest moment (Db::Nearest) is left as it is; above it, at each look of the hands, this says what rows of
 // each RowKind (hsm_clone_moves.h) cost, times, and whether the move playing is held:
 //   whole swings  the middle of a move costs kMidCost times as much, so a swing is entered at its start; one played from its start
-//                 is held to its recorded end (at most kHoldMostMs), unless the clone is hurt, goes down or loses its weapon
-//   urge          in reach and armed, a clock runs from the end of the last move; past the player's median wait, what is not the
+//                 is held to its recorded end (at most kHoldMostMs), unless the clone is hurt, goes down or loses its weapon;
+//                 and (intent_breaks, on unless 0) unless the foe it swings at goes down or gets clear out of reach
+//                 (kMoveReachM + kHoldLeaveM): no blow finished at a foe that is no longer there
+//   urge          in reach (the player's reach with the weapon type in hand, Attacks::ReachOf) and armed, a clock runs from the
+//                 end of the last move; past the player's median wait with that type, what is not the
 //                 start of a move costs more, up to 1 + urge at their 90th percentile, and past that kForce times as much
 //   finish        the foe down within kWalkOffM: what is not the start of a move on a foe down costs more, by as much as the
 //                 player was keen to finish (Attacks::finishShare): up to IntentTune::finish times for one who struck a downed
@@ -22,13 +25,16 @@ namespace hsm::clone {
 
 constexpr int kSortIntent = 3;          // its Mind::sorts slot
 constexpr float kHoldMostMs = 1200.f;   // a move is held no longer than this
-constexpr float kHurtLost = .01f;       // health lost since the last look that drops a hold (as Recall's kHurtMin)
+constexpr float kHurtLost = .01f;       // health lost since the last look, over all body parts together, that drops a hold (as
+                                        // Recall's kHurtMin and Brain::Happened; before 0.7.1 it was 7 times this)
+constexpr float kHoldLeaveM = .5f;      // intent_breaks: a foe further than kMoveReachM and this is out of the swing's reach
 constexpr float kFinishMost = 4.f;      // IntentTune::finish, the cost at a finishShare of 1
 struct IntentTune {
     float mid = 3.f;      // what a row in the middle of a move costs, times
     float urge = 2.f;     // at the player's 90th percentile wait, what is not a move start costs 1 + this, times
     float force = 8.f;    // past it, what is not a move start costs this, times
     float finish = kFinishMost;   // the foe down and near: what is not a move start on a foe down costs up to this, times (1: off)
+    bool breaks = true;           // intent_breaks: a standing foe going down or out of reach drops the hold
 };
 enum class IntentState : uint8_t { Off, Calm, Urge, Forced, Finish, Held };
 inline const char* IntentName(IntentState s) {
@@ -43,7 +49,7 @@ inline const char* IntentName(IntentState s) {
     return "off";
 }
 // What it did in a life, for the life line.
-struct IntentCounts { uint32_t begun = 0, whole = 0, dropped = 0, enteredMid = 0, forced = 0, finishes = 0; };
+struct IntentCounts { uint32_t begun = 0, whole = 0, dropped = 0, enteredMid = 0, forced = 0, finishes = 0, broken = 0, hurt = 0; };
 
 class Intent {
 public:
@@ -58,11 +64,14 @@ public:
         table_.fill(1.f);
         float health = 0;
         for (int k = 1; k <= kParts; ++k) health += seen[kMyHealth + k];
-        const bool hurt = health_ >= 0 && health_ - health >= kHurtLost * kParts;
+        const bool hurt = health_ >= 0 && health_ - health >= kHurtLost;
         health_ = health;
-        const bool can = on() && Armed(seen) && !MeDown(seen) && m_->AttacksOf(WeaponGroupOf(seen)) >= kMinMoves;
-        inReach_ = can && !FoeDown(seen) && FoeMetres(seen) <= m_->reachM;
-        if (held_ && (!can || hurt || !playing)) { held_ = false; ++counts_.dropped; }
+        const uint8_t group = WeaponGroupOf(seen);
+        const bool can = on() && Armed(seen) && !MeDown(seen) && m_->AttacksOf(group) >= kMinMoves;
+        inReach_ = can && !FoeDown(seen) && FoeMetres(seen) <= m_->ReachOf(group);
+        // intent_breaks: the foe of a standing attack went down or got clear away; what is held was for a foe no longer there.
+        const bool gone = tune_.breaks && held_ && !heldDowned_ && (FoeDown(seen) || FoeMetres(seen) > kMoveReachM + kHoldLeaveM);
+        if (held_ && (!can || hurt || !playing || gone)) { held_ = false; ++counts_.dropped; if (gone) ++counts_.broken; else if (hurt && can && playing) ++counts_.hurt; }
         if (!can) { state_ = IntentState::Off; idleMs_ = 0; return false; }
         if (!held_ && playing) {   // the clip playing has run into the start of a move: that one is held from here
             const Attack* mv = m_->AttackOf(RowAt(cursor));
@@ -77,11 +86,12 @@ public:
         }
         table_[size_t(RowKind::Mid)] = table_[size_t(RowKind::DownMid)] = tune_.mid;
         state_ = IntentState::Calm;
-        if (inReach_ && idleMs_ > m_->idleP50 && m_->idleP90 > m_->idleP50) {
-            const float ramp = std::min(1.f, (idleMs_ - m_->idleP50) / (m_->idleP90 - m_->idleP50));
-            const float more = idleMs_ >= m_->idleP90 ? tune_.force : 1.f + tune_.urge * ramp;
+        const float p50 = m_->IdleP50Of(group), p90 = m_->IdleP90Of(group);
+        if (inReach_ && idleMs_ > p50 && p90 > p50) {
+            const float ramp = std::min(1.f, (idleMs_ - p50) / (p90 - p50));
+            const float more = idleMs_ >= p90 ? tune_.force : 1.f + tune_.urge * ramp;
             for (int k = 0; k < kRowKinds; ++k) if (!IsStart(RowKind(k))) table_[size_t(k)] *= more;
-            state_ = idleMs_ >= m_->idleP90 ? IntentState::Forced : IntentState::Urge;
+            state_ = idleMs_ >= p90 ? IntentState::Forced : IntentState::Urge;
         }
         return false;
     }
@@ -128,12 +138,12 @@ public:
         return lo;
     }
 private:
-    void Hold(const Attack& mv) { held_ = true; heldMs_ = 0; to_ = mv.to; lastFrom_ = mv.from; ++counts_.begun; idleMs_ = 0; }
+    void Hold(const Attack& mv) { held_ = true; heldDowned_ = mv.downed; heldMs_ = 0; to_ = mv.to; lastFrom_ = mv.from; ++counts_.begun; idleMs_ = 0; }
     const Db* db_ = nullptr;
     const Attacks* m_ = nullptr;
     IntentTune tune_;
     std::array<float, kRowKinds> table_{};
-    bool held_ = false, inReach_ = false;
+    bool held_ = false, inReach_ = false, heldDowned_ = false;
     float heldMs_ = 0, idleMs_ = 0, health_ = -1;
     uint32_t to_ = 0, lastFrom_ = kNoMove;   // lastFrom_: the move held last, never held twice in a row
     IntentState state_ = IntentState::Off;

@@ -26,9 +26,11 @@ constexpr uint32_t kFeetMaxRows = 120000; // trained on at most this many, sprea
 constexpr int kFeetEpochs = 6;            // passes over the rows, or more to make kFeetMinSteps
 constexpr int kFeetMinSteps = 800;        // steps at the least, for a short recording
 constexpr float kFeetNetMost = .3f;       // feet_net 1: a moment of the footwork the net thinks least likely costs this much more
-// What the net sees: the fighter's own movement, where the foe is and how it moves, the keys and run, the weapon's speed, the
-// mouse of late and the guards (as split's feet do, hsm_clone_rework.h SplitWeights).
-constexpr std::array<int, 23> kFeetInputs = {9, 10, 11, 17, 18, 19, 20, 21, 22, 23, 31, 35, 36, 37, 38, 41, 3, 4, 5, 33, 34, 39, 40};
+// What the net sees: the fighter's own movement, where the foe is, how it moves, which way it faces and how long its weapon is,
+// the weapon's speed, the mouse of late and the guards. Not the keys and run the fighter holds now: with them it learned to say
+// "the same again" (on the val recordings it got 6 to 19% of the changes of footwork right and kept the old keys in 68 to 90% of
+// them), which only held the feet where they were. From 0.7.1.
+constexpr std::array<int, 23> kFeetInputs = {9, 10, 11, 17, 18, 19, 20, 21, 22, 23, 31, 76, 77, 78, 44, 45, 3, 4, 5, 33, 34, 39, 40};
 constexpr int kFeetIn = int(kFeetInputs.size());
 
 inline const char* FootWayName(int w) {

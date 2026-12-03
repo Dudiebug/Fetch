@@ -3,6 +3,7 @@
 // recordings, which fighter a recording plays, and whom it fights. The game side is client/Fetch/src/hire.cpp. docs/CLONE.md,
 // "Hire your Fetches".
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -60,7 +61,7 @@ inline std::vector<HireRename> HireAssign(const std::vector<HireOffer>& offers, 
 }
 
 // A fighter Fetch may fight: its team, whether it stands, how far it is.
-struct HireFoe { int team = 0; bool standing = false; float metres = 0; };
+struct HireFoe { int team = 0; bool standing = false; float metres = 0; uint32_t id = 0; };   // id: the fighter's, kept across picks
 
 // Fetch's foe: the nearest standing fighter of another team than its own. -1: none (it waits with its keys let go).
 inline int HireFoePick(int team, const std::vector<HireFoe>& who) {
@@ -72,5 +73,33 @@ inline int HireFoePick(int team, const std::vector<HireFoe>& who) {
     }
     return best;
 }
+
+// A Fetch fighting for you or for a team sticks with its foe (0.7.1): another standing foe takes its place only after it
+// has been clearly nearer (by kStickyShare of the distance and kStickyM at least) for kStickyMs, as clone_target does
+// (hsm_clone_target.h). Before, the nearest was picked afresh every half second, and in a crowd Fetch turned between two foes
+// mid-swing. A foe that falls, dies or leaves is let go at once.
+constexpr float kStickyShare = .15f, kStickyM = .5f, kStickyMs = 1000.f;
+class StickyFoe {
+public:
+    // who: the fighters now; team: its own (another team's are foes); current: the id of the foe now (0: none); ms: since the last
+    // call. Gives the index in who of the foe to fight, -1 for none.
+    int Pick(int team, const std::vector<HireFoe>& who, uint32_t current, float ms) {
+        const int best = HireFoePick(team, who);
+        int now = -1;
+        for (size_t i = 0; i < who.size(); ++i)
+            if (current && who[i].id == current && who[i].standing && who[i].team != team && who[i].metres >= 0) now = int(i);
+        if (now < 0 || best < 0 || best == now) { challenger_ = 0; heldMs_ = 0; return now >= 0 ? now : best; }
+        const float a = who[size_t(now)].metres, b = who[size_t(best)].metres;
+        if (!(b <= a * (1 - kStickyShare) && a - b >= kStickyM)) { challenger_ = 0; heldMs_ = 0; return now; }
+        if (challenger_ != who[size_t(best)].id) { challenger_ = who[size_t(best)].id; heldMs_ = 0; }
+        heldMs_ += std::max(0.f, ms);
+        if (heldMs_ < kStickyMs) return now;
+        challenger_ = 0; heldMs_ = 0;
+        return best;
+    }
+private:
+    uint32_t challenger_ = 0;
+    float heldMs_ = 0;
+};
 
 }  // namespace hsm::clone
