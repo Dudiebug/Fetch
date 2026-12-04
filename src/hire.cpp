@@ -167,6 +167,9 @@ Hire::Brain& Hire::BrainFor(const std::string& name) {
     for (auto& b : brains_) if (clone::HireSameName(b->name, name)) return *b;
     brains_.push_back(std::make_unique<Brain>());
     brains_.back()->name = name;
+    Brain* b = brains_.back().get();   // stays where it is (brains_ holds each by pointer)
+    b->watch = std::make_unique<game::FightWatch>([b](const clone::FightEvent& e) { if (b->player) b->player->Event(e); },
+                                                  [b] { return b->player && b->player->watching(); });
     return *brains_.back();
 }
 
@@ -221,7 +224,6 @@ void Hire::Find(Adapter& a, const Config& cfg) {
         y.body = w;
         y.index = ObjectIndex(w);
         y.brain = &brain;
-        y.watch = std::make_unique<game::FightWatch>([](const clone::FightEvent&) {}, [] { return false; });
         y.gameDrives = !a.ReplaceBrain(w);
         const int32_t id = *reinterpret_cast<const int32_t*>(passport + lo.id);
         if (y.gameDrives) HSM_LOG("hire: %s is here (%s) but its brain could not be swapped; the game plays it", name.c_str(), ObjectName(w).c_str());
@@ -318,7 +320,8 @@ void Hire::Tick(Adapter& a, const Config& cfg, const std::string& own, bool offl
         if (y.gameDrives || b.loading || !b.player || !b.player->ready()) continue;
         if (std::find(g_allies.begin(), g_allies.end(), y.body) == g_allies.end()) g_allies.push_back(y.body);
         UObject* foe = a.IsDead(y.body) ? nullptr : PickFoe(a, y);
-        b.player->TickBody(a, y.body, foe, dt, *y.watch);
+        b.player->TickBody(a, y.body, foe, dt, *b.watch);
+        if (!b.player->watching()) b.watch->Pause();   // a tick not read: the next has no edges
     }
 }
 

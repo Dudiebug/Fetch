@@ -24,7 +24,7 @@ The first start writes `Fetch.ini` next to the exe and logs to `Fetch.log`. This
 | `record=1` | Writes how you fight to `Clones/<name>.hsmclone`, about 20 MB an hour (55 MB with `compress=0`). Later sessions add to the same file. |
 | `compress=1` | On by default (0.4.0 on). The recording is packed as it is written, to about a third of its size. A Fetch before 0.4.0 cannot play such a recording: give it an unpacked copy ([Packed recordings](#packed-recordings)). `0`: written as before. |
 | `pack=1` | When the game starts, each `Clones/*.hsmclone` not packed already is also packed into a `.hsmpack` beside it, about a third of the size, to keep or send. The `.hsmclone` stays as it was. [Packed recordings](#packed-recordings). |
-| `record_clones=1` | Your fight against a clone (yours or anyone's) is recorded too, as against any foe. `0`: nothing is kept while a clone is in, as before pre13. |
+| `record_clones=0` | From 0.7.4 the default: nothing is kept while a clone is in the fight, so fighting a weaker clone does not water down your recording. `1`: your fight against a clone (yours or anyone's) is recorded too, as against any foe (the default from pre13 to 0.7.3; an INI written then keeps `1`). |
 | `record_online=1` | Your own play in a Steam lobby (a multiplayer fight) is recorded too (pre14 on). `0`: nothing is kept in a lobby, as before pre14. |
 | `name=` | The file's name. Empty: your Steam name. The menu's "Record to" sets it, and "Rename this recording" changes it. |
 | `clone=<name>` | Offline, the clone called `<name>` in `Clones/` joins each fight level, 5 m ahead of you. `1`: the first one there. `0`: none. |
@@ -40,6 +40,7 @@ The first start writes `Fetch.ini` next to the exe and logs to `Fetch.log`. This
 | `clone_build=player` | The clone's body: `player` gives it its player's build, the Weight its recording was made with, up to 2.0 ([The clone's body](#the-clones-body)). `cut`: cut to 0 to 1, as up to 0.2.x. |
 | `smooth_mouse=1` | Each frame plays its share of the clone's recorded mouse, so at a high frame rate its camera and weapon move every frame. `0` plays it as before: a whole recorded sample (about 16 ms) at a time, so some frames get none of it and the next gets it twice. Replay and model alike. |
 | `crouch_fix=1` | Game builds 26641406 on (Crouch Hold toggles; held past 0.2 s it rests or dives the fighter): the clone plays no recorded crouch key, and taps crouch once to stand when the game has it crouched or resting while it is up (three tries, then 5 s apart). Build 24185754: a Crouch Hold held 2 s or more while the player stood (or lay on the ground) is not played, and the recorder lets go of a Crouch Hold the game has not crouched for in 0.5 s. The file is not changed. `0`: crouch keys played as recorded. |
+| `balance_guard=1` | From 0.7.4, a mitigation: the falls it targets also came with the clone's tonus and consciousness already down, so it is not shown to be the whole cause, and its thresholds were chosen against logged falls, not read from the game. When the clone's body is first yanked far off its feet (Movement Dislocation over 30) or sinks low (Crouched Height under 65 of its scale), and for a quarter second from then (once each time, so a body that stays low is not held), it does not step the opposite way of its last step (forward against back, left against right) or run, so its legs come back under it. Clips changing several times a second could reverse its steps under a heavy two-hander's swing until its knees gave. Fallen or crouched, nothing changes. `Fetch.log` says per life how often (`balance_guard: ...`). `0`: off. |
 | `show_mind=0` | `1` shows the clone thinking while it fights (below). The menu's "Show the clone thinking" and the `=` key set it. |
 | `mind_key==` | The key that shows or hides it in game: `=` by default, or a letter, a digit, F1 to F12 or `;`. `0`: no key. |
 | `mind_style=new` | The clone-thinking panel top right, with the foe on a half disc (0.6.1). `old`: 0.5.x's panel on the left, with the match map. |
@@ -277,8 +278,8 @@ Fetch and played `hire_clone=`, which is no longer read, and it was never offere
 the recorded player's input, the ones that best fit the fight it is in.
 
 1. **Record.** Set `record=1` (or "Record my fighting" in the menu) and fight. Only play near a living foe is kept. Your play in a
-   Steam lobby is kept too (pre14 on; `record_online=0` turns it off; [Playing with HSMMod](#playing-with-hsmmod)). Fighting a clone, your own included, is recorded like any fight (pre13 on; `record_clones=0` turns it
-   off): it is your play, and the clone is the foe. The clone's own keys are never taken for yours.
+   Steam lobby is kept too (pre14 on; `record_online=0` turns it off; [Playing with HSMMod](#playing-with-hsmmod)). Fighting a clone, your own included, is recorded like any fight with `record_clones=1` (the default
+   from pre13 to 0.7.3; off by default from 0.7.4): it is your play, and the clone is the foe. The clone's own keys are never taken for yours.
 2. **Share.** Send the `.hsmclone` from `Clones/`. It grows with play, about 20 MB an hour (0.4.0 on, `compress=1`). It holds the
    name, the last kit fought in, and the recording. The mod uploads nothing. Someone on a Fetch before 0.4.0 cannot play a packed
    recording: they turn it into one they can with `tools/hsmpack.py unblock` ([Packed recordings](#packed-recordings)).
@@ -287,7 +288,7 @@ the recorded player's input, the ones that best fit the fight it is in.
 
 ### Read again between lives
 
-Fighting your own clone records your play into the recording it plays (`record_clones=1`). With `reload=1`, the default, each time
+With `record_clones=1` (off by default from 0.7.4), fighting your own clone records your play into the recording it plays. With `reload=1`, the default, each time
 the clone goes down (or leaves the fight: a level change), Fetch writes what the recorder holds and looks at
 the recording's size. If it has changed by 32 KB or more since it was read (about 6 s of play, 2 s with `compress=0`; a new
 level's kit alone is less), Fetch reads it again on a thread of its own while the body lies there (8 s). The next clone waits until
@@ -882,7 +883,11 @@ has no moves to leave out.
   used to replay them as recorded, for a foe that is somewhere else. With this on, while the clone holds a guard up and you
   are in front of it (the game's own sweep: 2 to 5 m ahead, 2 m wide), its camera is turned to you by the game's own rule
   (`shared/sync/hsm_lockon.h`) and the recorded turn is not played; with no guard up, or with you on the ground, it plays the
-  recorded turn as before. The mouse still plays as recorded either way, so the weapon moves as the player's did. It turns at
+  recorded turn as before. From 0.7.4 it locks whenever the game has the clone in Combat Stance, as the game itself does (an
+  alt grip, a chain attack, a hand active, not only a guard up); before, it went by the guards alone and was locked a third to
+  half of a fight. The life line says how much of the fight the camera was locked, and why not the rest (`camera lock: on N%,
+  off turning to face N%, out of combat stance N%, off in the recording N%, no foe found N%`).
+  The mouse still plays as recorded either way, so the weapon moves as the player's did. It turns at
   your own Lock On Strength setting, or the game's default of 0.5 if yours is off. A recording made from 0.2.0 on says
   whether the player had the lock on and how strong, and then that is what is played: where they had it off, the clone
   does not lock either.
@@ -1127,12 +1132,14 @@ lab cannot measure it. `blind_ab=tip_aim` tries it blind.
 ### How long it keeps to a move (stay)
 
 **`stay=0.5`** (0.25 to 1), not part of `rework=1`. At each look (five a second) the replay clone may go on with the move it is
-playing or take a closer fit. Going on is taken at `stay` of its cost: 0.75 when not set, as before. Lower keeps a move on
+playing or take a closer fit. Going on is taken at `stay` of its cost: 0.5 when not set from 0.7.4 (0.75 before). Lower keeps a move on
 longer, so a swing is played out instead of cut short; 1 gives the move playing no bonus. In 0.2.1's playtest the clone
 began a new move every 0.3 to 0.4 s and did almost no damage in most lives. In the lab 0.5 made clips run about 600 ms at
 the median and cost a little on the duel score, which cannot tell how hard a clone hits; so it is a setting to feel, not
-the default. `Fetch.log` shows it in the rework line (`clone: rework: ..., stay 0.50`), and each life's `moves begun (N s
-each)` says how long the moves ran. `blind_ab=stay` plays half the lives at 0.5 and half at 0.75.
+the default until 0.7.4. In play the 0.75 default cut a polearm player's 354 ms swings into pieces of 0.2 to 0.3 s and lost every
+fight, while a `blind_ab=stay` run at 0.5 held 35 of 38 attacks whole and won, so from 0.7.4 0.5 is the default. `Fetch.log`
+shows a set value in the rework line (`clone: rework: ..., stay 0.50`), and each life's `moves begun (N s each)` says how long
+the moves ran. `blind_ab=stay` plays half the lives at 0.5 and half at 0.75, as before.
 
 ### Whole swings and the player's clock (clone_intent, 0.5.0)
 
@@ -1188,18 +1195,32 @@ so the search stays exact), and whether the attack playing is held. Every input 
   steps are not held (this is not `stay`).
 - *The urge.* In reach and armed, a clock runs from the end of the last attack. Past the player's median wait, what is not
   the start of an attack costs more and more, up to 3 times at their 90th percentile; past that, 8 times, so an attack starts.
-  Which attack is still the recorded start that fits the moment best.
+  Which attack is still the recorded start that fits the moment best. From 0.7.4, a kick (the game's Jump input), a grab or a
+  thrust playing in reach stops the clock as an attack does: only a mouse swing counts as an attack here, so before, a kicker's
+  or grappler's own attacks ran the clock up and the clone was pushed off them into a swing. The attacks line says how long
+  (`N s of kicks, grabs or thrusts in reach (no wait)`).
 - *Finishing.* The foe down within 2.5 m: what is not the start of an attack on a foe down costs more, by as much as the
   player was keen to finish. Their keenness is their rate of attacks on a downed foe near them over their rate on a standing
   one in reach (`clone: moves: N attacks (M on a foe down, at S% of the rate on a standing foe in reach)`, at most 100%); the
   cost is 1 + 3 x that, so up to 4 times. A player who never struck a downed foe leaves a clone that does not either, and it
   never forces a strike: the closest moment of the recording still decides. (0.5.0 pushed 8 times for every recording with
   any such attack.) `clone_finish=0` (or `player`) leaves it out: `clone: rework:` then says `clone_intent (no finishing)`.
-- Far off, unarmed, on the ground, or holding a weapon type with too few attacks: none of it; the clone is as before.
+- *Getting up* (`clone_rise`, with the rework, from 0.7.4). On the ground, the rows of the player's last half second before they
+  got up (their own `GetUp` events) cost half, for both halves of the split: the clone gets up as they did instead of thrashing
+  about on the floor. `clone_rise=0`: off.
+- *Closing in* (`clone_close`, with the rework, from 0.7.4). The recording says how long the player stayed out of reach (armed,
+  both standing, the foe 0.3 m or more past their reach with that weapon) before closing in: `clone: moves: ... out of reach N ms
+  at the 90th percentile`. Past that long out of reach, rows of hanging back there (out of reach and not stepping towards the
+  foe) cost 1.5 times. It is the player's own patience: a rusher's clone closes in soon, a patient or baiting one's waits as long
+  as they did. A recording with fewer than 20 such times gets none of it. `clone_close=0`: off. On the three split recordings
+  the times out of reach are 3.4, 1.1 and 1.7 s at the median and 5.7, 3.7 and 4.7 s at the 90th percentile (153 to 226 of
+  them), and three in four of the rows out of reach are hanging back. Getting up is rare in a recording (one to three times in
+  each of them), so `clone_rise` leans on the few ways the player got up.
+- Far off, unarmed, on the ground, or holding a weapon type with too few attacks: none of the rest; the clone is as before.
 
 `Fetch.looks.csv` has three new columns at the end of each line: `intent`, what the director was doing (`off`, `calm`, `urge`,
 `forced`, `finish`, `held`); `row_kind`, the kind of row played (0 none, 1 an attack's start, 2 its middle, 3 and 4 the same on
-a foe down); and `idle_ms`, the time since the last attack. Each life's line in `Fetch.log` (now written for every
+a foe down; from 0.7.4, 5 getting up and 6 hanging back out of reach); and `idle_ms`, the time since the last attack. Each life's line in `Fetch.log` (now written for every
 life: when the clone goes down, when you do, and when the fight ends with it standing) ends with `attacks: N begun at the start
 (H held whole, C cut short, F forced by the clock, K finishing), E entered half way; grab presses: K kept back, P played; weapon
 left its hand N times`. `blind_ab=clone_intent` and `blind_ab=keep_weapon` work.
@@ -1220,13 +1241,21 @@ take:
 | Setting | What it does |
 |---|---|
 | `intent_breaks=1` | On unless 0. A whole swing `clone_intent` holds is let go when its foe goes down or steps out of reach. |
-| `axis_carry=1` | On unless 0. The game plays no more than a set amount of mouse in one frame. At a low frame rate the clone's frame can hold more than that: what is past it plays on the next two frames instead of being lost. |
+| `axis_carry=1` | On unless 0. The game plays no more than a set amount of mouse in one frame. At a low frame rate the clone's frame can hold more than that: what is past it plays on the next frames instead of being lost (from 0.7.4: up to six frames and two and a half frames' worth, and a turn back lets go of what is still to play; before, two frames and one frame's worth). |
+| `aim_overflow=1` | On unless 0, with `axis_carry` (from 0.7.4). While the clone aims (Combat Stance or a hand active), what a frame's mouse has past the game's limit goes straight into the game's aim target (`Aim Vector_0`), at the least the game would have put there (it moves the target two or three times a frame; this counts once), instead of being carried. So a fast swing of a recording made at a higher frame rate reaches as far as the player's did. `Fetch.log` says per life how many frames did. |
 | `keep_guard=1` | On unless 0. When the clone changes moves while guarding, a guard the new move raises again within 150 ms is held over the change, so the game does not see a release and a second press (a thrust) or flip the hand toggle. |
 | `mouse_scale=1` | On unless 0. A recording made at more than one mouse sensitivity is matched at the one most of it has. One sensitivity: the clone plays exactly as before. |
-| `combat_looks=1` | On unless 0. Grabbed, a hand stuck, or blades meeting: the clone looks again at once and lets go of a held swing. |
-| `recall_lives=1` | Off unless 1. A move the clone was hurt playing costs up to a quarter more in its next lives, halved each life. |
-| `hands_vel=` | Off unless set (0 to 1). With `split=1`, the weapon's half also minds how the clone itself is moving. |
-| `std_weights=1` | Off unless 1. What it matches on is weighed by how much each thing varies in the recording. |
+| `combat_looks=1` | On unless 0. Grabbed, a hand stuck, or blades meeting: the clone looks again at once and lets go of a held swing. Before 0.7.4 a replay clone, Fight for me and hired Fetches never read their fight, so it never happened (`looked again ...: 0 times` in every life); from 0.7.4 they all do. |
+| `swing_feet=1` | On unless 0, with `split=1` and `clone_intent` (from 0.7.4). While the clone holds a swing whole, its feet hold their move too, and are let go at the same moments (hurt, a clash, the swing's end). Before, the feet looked again every 200 ms mid-swing. The steps then come from the swing's own clip, whatever the weapon (or none), so the step and the swing are the pair the player made. The life line says how long (`swing_feet: N s`). From 0.7.4 the feet also see the weapon at half its usual weight, up from a quarter, so outside held swings too a step fits the swing better; this is part of `split` and stays with `swing_feet=0`. |
+| `recall_lives=1` | With `rework` from 0.7.4 (off unless 1 before). A move the clone was hurt playing costs up to a quarter more in its next lives, halved each life. `0`: off. |
+| `hands_vel=` | 0.5 with `rework` from 0.7.4 (off unless set before; 0 to 1). With `split=1`, the weapon's half also minds how the clone itself is moving. `0`: off. |
+| `std_weights=1` | Off unless 1. What it matches on is weighed by how much each thing varies in the recording: from 0.7.4 over the weights the rework gives (grip and reach included), shared only among the parts of one thing (a place's x, y and z, a movement, the two mouse turns); flags (the keys, the guards, the grip, armed) keep theirs, since a seldom-set flag would take its block's whole weight (a seldom-used guard took 3.5 of the pair's 4 on a real recording). |
+| `reach_weights=1` | With `rework` (from 0.7.4). The foe's pelvis (features 17, 18) counts 1.5, its head (19..21) and weapon tip (24..26) .75, all up from .25; the guards (39, 40) count 2 and Run (41) 1.5, down from 4. So the clone is matched first on where its foe is, and a player who sprints or guards a lot is not held in it out of reach by their own last input. On the lab's held-out match it copies the player's next input a little less (see "Weights, measured"); it is on for the fight, which the lab cannot score, and `blind_ab=reach_weights` decides it. `0`: off. |
+| `tip_aim=`, `sharpness=` | With `rework` from 0.7.4: `tip_aim` 0.6 (the tip comes at the foe's head only as near as the player's came at theirs, never nearer) and `sharpness` 0.25 (gentle: a kind of move's own worth changes its cost by at most a sixteenth). `0` turns either off; `blind_ab=` sets the ON side to these values. |
+| `clone_intercept=1` | With `rework` and `clone_intent` (from 0.7.4). In reach, and gone (`intent_breaks`), go by where the foe will be 250 ms on at the speed the two close (`PredMetres`: the foe's movement less the clone's, along the line between them; never under 0, never more than half a metre past where it is), against the player's reach measured the same way at the moves they began. A rushing foe is in reach a swing's start before it arrives; one backing off is not yet. The life line counts `in reach early ... not yet ...`. `0`: off. |
+| `anticipation=` | Off unless set (0 to 1, from 0.7.4; `shared/clone/hsm_clone_anticip.h`). Each row gets the foe's last 0.4 s as four values: how much nearer it came in 300 ms, whether its tip went faster than 3.5 m/s 120 to 400 ms ago and is now under 2 (it has just swung: an opening), and its tip's way in the last 150 ms with the camera's own turn taken out. Worked out at load from the rows of any recording (nothing is added to the file) and from the clone's own frames in play, at fixed times back, so a 30 Hz recording and a 60 Hz game agree (unit-tested). A row whose four differ costs anticipation x .5 x their squared difference more; a row or a clone without 0.4 s of unbroken play behind it, nothing. Seen v2 keeps no foe aim vector, so the wind-up's direction comes from `foe_windup`'s arms only. Off until `blind_ab=anticipation` says (lab: within noise, below). |
+| `grip_weights=1` | With `rework` (from 0.7.4). The weapon's half also matches the clone's own grip: the left hand on the shaft, the alt grip and the mordhau (features 46 to 48, weighed .5, 1 and 1). So a swing made in the alt grip is matched to one the player made in it. `0`: off. |
+| `foe_windup=` | Off unless set (0 to 1, from 0.7.4). The clone reads its foe's wind-up as a fighter does: a hand raised over the shoulder, drawn back, or thrust out, else neutral (`shared/clone/hsm_clone_windup.h`). Recordings from Fetch 0.7.1 on keep where the player's foe's arms were at each moment (the Seen block's version 2); moments of another wind-up than the clone's foe's now cost up to 1 + this times as much, so a raised arm is answered as the player answered one. A recording from before 0.7.1 has none and plays as before (`Fetch.log` says so). Its thresholds come from the body's proportions, not from recordings: none on the lab's machine has the arms, so it is off until `blind_ab=foe_windup` says. The life line counts looks by the foe's wind-up (`foe_windup: looks with the foe neutral N, raised N, ...`). |
 | `situ_weights=1` | Off unless 1. In reach, with you down, or when it is hurt, what matters there counts more. |
 | `clone_seat=1` | Off unless 1. The clone's own fight is recorded to `Clones/seat/<name>.seat.hsmclone` ([The clone's own fight](#the-clones-own-fight-clone_seat1-071-on)). |
 
@@ -1247,6 +1276,39 @@ on the odd ones (never the test split). Mean of the three:
 
 `std_weights` is the only one with a clear gain on held-out rows; `situ_weights` is no better than without. All three stay off by
 default until the blind steps say otherwise: how the clone feels to fight decides, not the lab alone.
+
+0.7.4, the same ruler (`measure`, train to val, each player on their own; J, key F1, guard F1, mouse r):
+
+| Weights | polearm player | grappler | kicker |
+|---|---|---|---|
+| base | .364 / .640 / .862 / .421 | .438 / .552 / .466 / .308 | .451 / .620 / .837 / .351 |
+| + own grip (46..48: .5, 1, 1) | .363 / .639 / .854 / .433 | .454 / .559 / .494 / .332 | .455 / .614 / .837 / .360 |
+| foe nearer weighed up (17, 18: 1.5; 19..21, 24..26: .75), guards 2, run 1.5 | .338 / .609 / .704 / .379 | .433 / .522 / .467 / .310 | .422 / .584 / .821 / .345 |
+| split (coupled) + vote | .392 / .721 / .934 / .424 | .489 / .628 / .500 / .309 | .468 / .676 / .864 / .365 |
+| split (coupled) + vote + own grip | .392 / .721 / .933 / .428 | .491 / .628 / .497 / .316 | .469 / .676 / .860 / .374 |
+
+The grip is about even for two of the three and better for the grappler. Under split, the default, it is within noise: mouse
++.004 to +.009, guard -.001 to -.004. It is on with the rework for the author to judge in play (`grip_weights=0` turns it off). Weighing the foe's distance up and the guards and run down, proposed
+to keep sprinters and guarders from being stuck in their own motion, is worse for all three on every score. The author asked for
+it anyway, for the fight rather than the copy: it is `reach_weights`, on with the rework, and `blind_ab=reach_weights` decides.
+
+Wave 4, the same ruler (`measure`, three split recordings; paired against the base over 15 s blocks, 95% intervals; "pooled"
+is the reliable summary, J on some variants carries an artefact). The lab's matcher is the 0.6 one, so "0.7.4 defaults" means:
+coupled split, sharpness .25, stay .5, grip and reach weights; `tip_aim`, `recall_lives`, `hands_vel` and `clone_intent` are not
+in the lab. Shape: the mean distance of the clone's hold, gap, swing and idle lengths from the player's (lower is closer).
+
+| Variant | pooled, polearm player | grappler | kicker | shape (base .231 / .220 / .131) |
+|---|---|---|---|---|
+| anticipation .5 | +.001 [-.008, +.010] | +.003 [-.004, +.010] | -.007 [-.016, +.001] | .222 / .238 / .114 |
+| anticipation 1 | +.001 | -.001 | -.008 | .229 / .260 / .135 |
+| anticipation 2 | -.010 | -.007 | -.009 | .227 / .250 / .119 |
+| 0.7.4 defaults | +.020 [-.006, +.044] | +.024 [-.002, +.051] | +.004 [-.014, +.020] | .217 / .192 / .103 |
+| 0.7.4 defaults + anticipation 1 | +.012 | +.027 | +.003 | .206 / .203 / .114 |
+| 0.7.4 defaults without reach_weights | +.040 [+.015, +.065] | +.051 [+.032, +.068] | +.020 [+.004, +.035] | .232 / .178 / .077 |
+
+Anticipation moves the match by under .01 either way at .5 and 1, and does not cut clips shorter (a clip's median length and the
+cuts a second stay within a few percent), so it stays off for the blind steps. `reach_weights` costs .02 to .03 of the pooled
+match against the same defaults without it, for all three, and brings the shape closer for one player of three.
 
 ## What has been measured
 

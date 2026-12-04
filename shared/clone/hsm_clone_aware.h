@@ -71,9 +71,15 @@ private:
     uint32_t hurts_ = 0;
 };
 
-// std_weights: each weighted feature of a group sharing one weight gets that weight times its own 1 / variance over the mean
-// 1 / variance of its group, so the group's total stays (a variance is taken no smaller than kStdFloor).
+// std_weights: the features that make up one thing (a place's x, y and z, a movement, the two mouse turns) share their total weight by
+// how little each varies over the recording: each gets its block's mean weight times its own 1 / variance over the block's mean
+// 1 / variance (a variance is taken no smaller than kStdFloor). A feature alone in its block, and every flag (the grip, armed),
+// keeps its weight: a flag rarely set would take its block's whole weight. Before 0.7.4 the blocks were the features of equal
+// weight, which mixed unrelated ones.
 constexpr float kStdFloor = 1e-4f;
+// The keys (35..38) and the guards (39, 40) are on or off, so flags: shared by variance, a guard the player seldom used took
+// 3.5 of the pair's 4 on a real recording.
+constexpr int kStdBlocks[][2] = {{0, 3}, {3, 6}, {6, 9}, {9, 11}, {17, 19}, {19, 22}, {22, 24}, {24, 27}, {27, 30}, {33, 35}};
 inline std::array<float, kFeatures> StdWeights(const Db& db, const float* base) {
     std::array<float, kFeatures> w{};
     std::copy(base, base + kFeatures, w.begin());
@@ -85,18 +91,18 @@ inline std::array<float, kFeatures> StdWeights(const Db& db, const float* base) 
         const float* f = db.row(r);
         for (int k = 0; k < kFeatures; ++k) if (base[k] > 0) { mu[size_t(k)] += f[k]; var[size_t(k)] += double(f[k]) * f[k]; }
     }
-    std::map<float, std::vector<int>> groups;
     for (int k = 0; k < kFeatures; ++k) {
         if (!(base[k] > 0)) continue;
         mu[size_t(k)] /= n;
         var[size_t(k)] = std::max(var[size_t(k)] / n - mu[size_t(k)] * mu[size_t(k)], double(kStdFloor));
-        groups[base[k]].push_back(k);
     }
-    for (const auto& [g, ks] : groups) {
-        double inv = 0;
-        for (int k : ks) inv += 1 / var[size_t(k)];
-        inv /= double(ks.size());
-        for (int k : ks) w[size_t(k)] = float(g * (1 / var[size_t(k)]) / inv);
+    for (const auto& blk : kStdBlocks) {
+        double inv = 0, total = 0;
+        int m = 0;
+        for (int k = blk[0]; k < blk[1]; ++k) if (base[k] > 0) { inv += 1 / var[size_t(k)]; total += base[k]; ++m; }
+        if (m < 2) continue;
+        inv /= m; total /= m;
+        for (int k = blk[0]; k < blk[1]; ++k) if (base[k] > 0) w[size_t(k)] = float(total * (1 / var[size_t(k)]) / inv);
     }
     return w;
 }

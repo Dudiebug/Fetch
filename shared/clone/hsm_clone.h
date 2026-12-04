@@ -37,7 +37,8 @@ constexpr int kMyOffhand = 46;       // the left hand on the shaft of a two hand
 constexpr int kParts = 7;            // VitalsMsg::partHealth: head, upper, lower, arm R, arm L, leg R, leg L
 constexpr int kUpperArmL = 10, kUpperArmR = 14;
 constexpr float kQueryMs = 200.f;    // how often the clone looks again; a swing longer than this goes on by the stay bonus
-constexpr float kStay = 0.75f;       // the row ahead of the one playing is taken at this share of its cost: no needless cuts
+constexpr float kStay = 0.50f;       // the row ahead of the one playing is taken at this share of its cost: no needless cuts
+                                     // (.75 before 0.7.4, which cut a polearm's 354 ms swings into 0.2-0.3 s pieces)
 constexpr uint32_t kStayReach = 15;  // samples ahead a row still counts as the same clip
 constexpr float kStayReachMs = 120.f;   // or this long ahead (from 0.7.1): a row is at least kRowMinMs after the last, which
                                         // is more than kStayReach samples above about 330 frames a second
@@ -362,9 +363,10 @@ struct NearTrace {
 // sorts: more ways of putting rows in kinds, each with what a row of each kind costs, times, in this search (1 or more); a sort
 // with no `of` is not used. Each part of the rework that needs one has its slot (kSortPhase and on).
 struct RowSort { const uint8_t* of = nullptr; const float* mult = nullptr; };
-constexpr int kRowSorts = 5;
+constexpr int kFoeHist = 4;   // anticipation's values a row (hsm_clone_anticip.h FoeHist)
+constexpr int kRowSorts = 6;
 constexpr int kSortPhase = 0;   // fight phases (hsm_clone_habits.h); 1 is the feet net's (hsm_clone_feetnet.h kSortFeet), 2 arena_edge's,
-                                // 3 clone_intent's, 4 habits' (hsm_clone_habits.h kSortHabits)
+                                // 3 clone_intent's, 4 habits' (hsm_clone_habits.h kSortHabits), 5 foe_windup's (hsm_clone_windup.h)
 struct Mind {
     const std::array<float, 2>* pain = nullptr; const Recall* recall = nullptr; float ms = 0; NearTrace* trace = nullptr;
     const float* weights = nullptr; float stay = kStay; int group = -1;
@@ -374,6 +376,9 @@ struct Mind {
     const uint8_t* kind = nullptr; const float* kindMult = nullptr;
     const uint8_t* veto = nullptr;
     std::array<RowSort, kRowSorts> sorts{};
+    // anticipation (hsm_clone_anticip.h): each row's kFoeHist values of the foe's last moments and whether it has them; the
+    // clone's own now. A row that has them adds histW times their squared difference to its cost; one that has not, nothing.
+    const float* hist = nullptr; const uint8_t* histKnown = nullptr; const float* histQ = nullptr; float histW = 0;
 };
 
 // A file name from a player's name or a clone= value: letters, digits, - and _ only, so it cannot leave Clones/.
@@ -867,6 +872,8 @@ public:
             float a = 0;
             if (mind.group >= 0 && group_[i] != uint8_t(mind.group)) a += kGateCost;
             if (mind.label && !(mind.allow >> (mind.label[i] & 31u) & 1u)) a += kOffLabel;
+            if (mind.histQ && mind.histKnown[i])
+                for (int k = 0; k < kFoeHist; ++k) { const float e = mind.hist[size_t(i) * kFoeHist + size_t(k)] - mind.histQ[k]; a += mind.histW * e * e; }
             return a;
         };
         // The packed rows when the weights read nothing else (PackHot); else the rows whole. The same costs either way.
@@ -1098,8 +1105,8 @@ private:
     // The packed rows (Nearest's scan): the features a weight set reads (0 to 41, and the loose weapon's 4), the foe's armour,
     // and whether the foe and the fighter are down and the armour known, kHot floats a row together, so a scan reads less than
     // half of each row, in one run. kWeights reads 42 of a row's 127 features; the rest are for other parts.
-    static constexpr int kHotPlain = 42, kHotLoose = 42, kHotArmour = 46, kHotFlags = 53, kHot = 54;
-    static constexpr int HotSlot(int k) { return k < kHotPlain ? k : k >= kLoose && k < kLoose + 4 ? kHotLoose + (k - kLoose) : -1; }
+    static constexpr int kHotPlain = 42, kHotLoose = 42, kHotArmour = 46, kHotFlags = 53, kHotGrip = 54, kHot = 57;
+    static constexpr int HotSlot(int k) { return k < kHotPlain ? k : k >= kLoose && k < kLoose + 4 ? kHotLoose + (k - kLoose) : k >= kMyOffhand && k < kMyOffhand + 3 ? kHotGrip + (k - kMyOffhand) : -1; }
     void PackHot() {
         hot_.assign(size_t(rows_) * kHot, 0.f);
         for (uint32_t r = 0; r < rows_; ++r) {
@@ -1108,6 +1115,7 @@ private:
             std::copy(f, f + kHotPlain, h);
             std::copy(f + kLoose, f + kLoose + 4, h + kHotLoose);
             std::copy(f + kFoeArmor, f + kFoeArmor + kParts, h + kHotArmour);
+            std::copy(f + kMyOffhand, f + kMyOffhand + 3, h + kHotGrip);
             h[kHotFlags] = float((FoeDown(f) ? 1u : 0u) | (MeDown(f) ? 2u : 0u) | (f[kArmorKnown] > .5f ? 4u : 0u));
         }
     }
@@ -1245,7 +1253,11 @@ struct Steer {
 
 // What the camera lock needs each frame, in the game's units: the clone's spine, head and eye, and the foe's spine. foeUp: the foe
 // stands (the game's lock lets go of a fallen fighter).
-struct LockAim { lockon::V3 body, head, eye, foe; bool foeUp = false; };
+// combatStance: the clone's own Willie_BP Combat Stance, which is what the game locks on (decomp :23908); guards up stand in when
+// it is not read.
+struct LockAim { lockon::V3 body, head, eye, foe; bool foeUp = false; bool combatStance = false; };
+// clone_lock: why the camera was or was not locked, for the life line (Brain::lockMs).
+enum LockState : uint8_t { kLockedOn, kLockFacing, kLockNoStance, kLockRecordedOff, kLockNoTarget, kLockWhys };
 
 class Brain {
 public:
@@ -1255,7 +1267,7 @@ public:
     void Reset(float yawDeg, float pitchDeg) {
         out_ = Output{}; out_.yaw = yawDeg; out_.pitch = pitchDeg;
         playing_ = false; cursor_ = 0; budgetMs_ = 0; givenMs_ = 0; sinceQueryMs_ = 0; fixDeg_ = 0; recent_.clear();
-        pain_.Forget(); recall_.Forget(); facing_ = false; faceSinceMs_ = 0; noFaceUntilMs_ = 0;   // a new fight: nothing minded
+        pain_.Forget(); recall_.Forget(); facing_ = false; faceSinceMs_ = 0; noFaceUntilMs_ = 0; lockMs_.fill(0);   // a new fight: nothing minded
         turns_ = hurtMoves_ = 0;
         held_.clear(); keys_.clear(); keyAt_ = 0;   // a new fighter: nothing of it is held
         moveFrom_ = 0;
@@ -1269,9 +1281,12 @@ public:
     void SetPlaySens(float sens) { playSens_ = sens; }
     // Samples whose mouse was past the game's limit and played at it (Steer::mouseCap), since Reset.
     uint32_t capped() const { return capped_; }
+    // clone_lock this fight (since Reset): how long the camera was locked, and how long it was not for each reason (LockState).
+    const std::array<float, kLockWhys>& lockMs() const { return lockMs_; }
     // Past a row's distance (Mind): what each feature counts, each row's multiplier (none under 1 / widen), each row's label and
     // the labels allowed now. The arrays are the caller's and outlive the brain's use of them; null: none.
     void SetWeights(const float* w) { weights_ = w; }
+    const float* weights() const { return weights_; }
     void SetMult(const float* m, float widen) { mult_ = m; widen_ = m ? std::max(1.f, widen) : 1.f; }
     void SetLabels(const uint8_t* l) { labels_ = l; }
     // Each row's kind (under `kinds` of them), and a table of kinds * kinds: what a row of kind b costs, times, when the move
@@ -1282,6 +1297,10 @@ public:
     // A sort of rows (Mind::sorts) in its slot: each row's kind, and what each kind costs, times, in the looks from now (never
     // under 1). The caller may change the table, or point it elsewhere, between looks. of null: the slot is not used.
     void SetSort(int slot, const uint8_t* of, const float* mult) { if (slot >= 0 && slot < kRowSorts) sorts_[size_t(slot)] = {of, of ? mult : nullptr}; }
+    // anticipation (Mind::hist): the rows' foe history and the clone's now, for the looks from now; q null: not minded.
+    void SetHist(const float* rows, const uint8_t* known, const float* q, float w) {
+        hist_ = rows; histKnown_ = known; histQ_ = rows && known && w > 0 ? q : nullptr; histW_ = w;
+    }
     // Stops the move playing, so the next look starts another (its row may have just been left out).
     void Stop() { if (playing_) { playing_ = false; ReleaseKeys(); } commit_ = false; }
     // Holds the move playing (clone_intent, hsm_clone_intent.h): while set, a look goes on with it and weighs nothing else.
@@ -1303,6 +1322,7 @@ public:
         Mind mind{&pain, &recall_, clockMs_, nullptr};
         mind.weights = weights_; mind.mult = mult_; mind.widen = widen_; mind.leaveOut = steer_.leaveOut; mind.stay = steer_.stay; mind.veto = veto_;
         mind.sorts = sorts_;
+        if (histQ_) { mind.hist = hist_; mind.histKnown = histKnown_; mind.histQ = histQ_; mind.histW = histW_; }
         if (steer_.weaponGate) { const uint8_t g = WeaponGroupOf(seen); if (db_.GroupRows(g) >= kGateMinRows) mind.group = g; }
         return db_.Nearest(seen, playing_ ? db_.RowAhead(cursor_) : db_.rows(), scan_, kScanRows, mind);
     }
@@ -1343,6 +1363,7 @@ public:
     uint32_t buttons() const { return out_.buttons; }
     float guardR() const { return out_.axes[kGuardR]; }
     float guardL() const { return out_.axes[kGuardL]; }
+    float axis(size_t a) const { return out_.axes[a]; }
     float yaw() const { return out_.yaw; }
     float pitch() const { return out_.pitch; }
     bool playing() const { return playing_; }
@@ -1397,6 +1418,7 @@ public:
         Mind mind{&pain, &recall_, clockMs_, trace_ ? &look_.weighed : steer_.vote > 0 ? &voted : nullptr};
         mind.weights = weights_; mind.mult = mult_; mind.widen = widen_; mind.label = labels_; mind.allow = allow_;
         mind.leaveOut = steer_.leaveOut; mind.veto = veto_; mind.sorts = sorts_;
+        if (histQ_) { mind.hist = hist_; mind.histKnown = histKnown_; mind.histQ = histQ_; mind.histW = histW_; }
         if (kinds_ && looks_ > 0 && row_ < db_.rows()) { mind.kind = kinds_; mind.kindMult = kindTable_ + size_t(kinds_[row_]) * size_t(kindCount_); }
         // Something happened: the swing playing is not held on to. Otherwise a swing under way is harder to cut.
         mind.stay = steer_.stay * (!byEvent && steer_.holdSwing != 1.f && playing_ && db_.MidSwing(cursor_) ? steer_.holdSwing : 1.f);
@@ -1439,11 +1461,13 @@ public:
         // turns were all the player's, and they are played. Not said: on, at the strength given.
         const RowSeen* said = playing_ && row_ < db_.rows() && db_.Seen(row_).known ? &db_.Seen(row_) : nullptr;
         const float strength = said ? (said->LockOn() ? said->lockStrength : 0.f) : steer_.lockStrength;
-        const bool lockOn = steer_.lock && aim && !facing_ &&
-                            lockon::Active(true, out_.axes[kGuardR] > .5f || out_.axes[kGuardL] > .5f, false, strength);
+        const bool engaged = aim && (aim->combatStance || out_.axes[kGuardR] > .5f || out_.axes[kGuardL] > .5f);
+        const bool lockOn = steer_.lock && aim && !facing_ && lockon::Active(true, engaged, false, strength);
         if (lock_.Due(lockOn, dtMs))
             lock_.Found(aim->foeUp ? lockon::Pick(aim->body, aim->eye, lockon::Forward({o.yaw, o.pitch}), {{1, aim->foe}}) : uint8_t(0));
         const bool locked = lockOn && lock_.target() != 0;
+        if (steer_.lock && aim)
+            lockMs_[locked ? kLockedOn : facing_ ? kLockFacing : !(strength > 0) ? kLockRecordedOff : !engaged ? kLockNoStance : kLockNoTarget] += dtMs;
         if (locked) fixDeg_ = 0;
         if (facing_) {   // turning to the foe: the guard as it was, everything else let go
             for (size_t a = 0; a < kAxisCount; ++a) if (a != kGuardR && a != kGuardL) o.axes[a] = 0;
@@ -1507,7 +1531,9 @@ private:
     struct Moved { float ms, turn, look; };
     void Mouse(Output& o, const Sample& s, uint32_t at, float share, bool count, Moved& moved) {
         const LookScale l = steer_.mouseCap ? db_.Look(at) : LookScale{};
-        const float cap = steer_.mouseCap ? MouseCapAt(l.known() ? l.sens : playSens_) : INFINITY;
+        // A sensitivity read off a pre12 recording's turns (LookGuess) can come out high and clip real flicks: the cap is the
+        // saved one's, and else the player's own.
+        const float cap = steer_.mouseCap ? MouseCapAt(l.known() && !l.guessed ? l.sens : playSens_) : INFINITY;
         const float rel = db_.MouseRel(at);
         for (size_t a : {kTurn, kLook}) {
             float v = s.axes[a];
@@ -1638,9 +1664,11 @@ private:
     bool haveSeen_ = false;
     float peekMs_ = 0;                          // when it last peeked, in the time since the last look
     lockon::Tracker lock_;
+    std::array<float, kLockWhys> lockMs_{};   // lockMs
     uint32_t looks_ = 0, eventLooks_ = 0, moves_ = 0;
     const uint8_t* veto_ = nullptr;
     std::array<RowSort, kRowSorts> sorts_{};
+    const float* hist_ = nullptr; const uint8_t* histKnown_ = nullptr; const float* histQ_ = nullptr; float histW_ = 0;
     float lastCost_ = 0;
     std::vector<uint16_t> held_, keys_;   // presses held; keys to play
     size_t keyAt_ = 0;                    // the clip's next press (Db::presses)

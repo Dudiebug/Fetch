@@ -2,6 +2,7 @@
 // shared/clone has the rules; docs/CLONE.md.
 #pragma once
 #include "clone/hsm_clone.h"
+#include "clone/hsm_clone_balance.h"
 #include "clone/hsm_clone_drill.h"
 #include "clone/hsm_clone_kitarm.h"
 #include "clone/hsm_clone_path.h"
@@ -43,12 +44,13 @@ struct Config {
     bool strikes = true;      // Deal Complex Damage is watched for Strike events (a script VM hook)
     bool parries = true;      // StopThatBlade is watched for Parried events (likewise)
     hsm::clone::HoldWin holdWin = hsm::clone::HoldWin::Quiet;   // hold_win=0, game or 1: the game's own win in a clone duel or a session (win_guard.h)
-    bool recordClones = true; // record_clones=: play against a clone (or with one in the fight) is recorded too
+    bool recordClones = false; // record_clones=: play against a clone (or with one in the fight) is recorded too
     bool recordOnline = true; // record_online=: play in a Steam lobby (a multiplayer fight) is recorded too
     uint8_t cloneWeapon = hsm::clone::kCloneKit;   // clone_weapon=: what the clone holds as it comes in (hsm_clone_drill.h)
     bool cutBuild = false;    // clone_build=cut: the clone's Weight cut to 0..1 as before 0.3.0; else its player's (hsm_clone_rules.h CloneBuildWeight)
     bool showMind = false;    // show_mind=: the overlay that shows the clone thinking (its brain keeps a trace of each look)
     bool mindOld = false;     // mind_style=old: 0.5.x's overlay on the left (0.6.1's, top right, by default)
+    bool balanceGuard = true; // balance_guard=: no reversed step or Run while its root is far off or low (hsm_clone_balance.h)
     bool crouchFix = true;    // crouch_fix=: a Crouch Hold the recorder never saw let go is not played (hsm_clone.h UnstickCrouch)
     bool smoothMouse = true;  // smooth_mouse=: a frame shorter than a recorded sample plays its share of its mouse (hsm_clone.h MouseRest)
     bool mouseScale = true;   // mouse_scale=: a recording of several mouse sensitivities is matched at its common one (Db::MouseRel)
@@ -114,7 +116,9 @@ public:
     void Tick(hsm::game::Adapter& a, bool mayFight, float dt, hsm::game::FightWatch& watch);
     // An event of the clone's fight, as it happens: a model of version 4 hears it (ModelBrain::Event). Game thread.
     void Event(const hsm::clone::FightEvent& e) { if (modelBrain_) modelBrain_->Event(e); else if (replay_) replay_->Event(e); }
-    bool watching() const { return watching_; }   // the clone's fight is being read: a hit now is its
+    bool watching() const { return watching_; }
+    // Its fight is read when a model hears events or the replay's combat_looks is on (it jolts on a grab, a stuck hand, a clash).
+    bool WantsEvents() const { return (modelBrain_ && model_.hearsEvents()) || (!modelBrain_ && replay_ && replay_->rework().combatLooks); }   // the clone's fight is being read: a hit now is its
     // The menu (game thread). Despawn takes the clone out of the fight; the next tick brings a new one (when there is a brain).
     void Despawn(hsm::game::Adapter& a);
     void SetDuel(bool on) { duel_ = on; }
@@ -204,6 +208,8 @@ private:
     bool wasFallen_ = false;
     // crouch_fix in builds whose Crouch Hold toggles (hsm_clone.h StandUp): no recorded crouch key, a tap to stand
     hsm::clone::StandUp standUp_;
+    hsm::clone::BalanceGuard balance_;   // balance_guard
+    bool balanceOn_ = true;
     bool crouchFix_ = true;
     void WatchFall(hsm::game::Adapter& a, hsm::ue::UObject* w, uint32_t now, float pitch, uint32_t buttons, bool locked);
     std::unique_ptr<hsm::clone::Veto> veto_;           // the moves left out with notme_key
@@ -221,6 +227,8 @@ private:
     hsm::InputApplier input_;
     hsm::clone::AxisCarry carry_[2];   // axis_carry: turn and look past the game's limit, played on the next frames (Drive)
     bool carryOn_ = false;
+    bool aimOn_ = false;               // aim_overflow (Drive): past the limit into Aim Vector_0 while it aims
+    uint32_t aimFrames_ = 0; double aimMoved_ = 0;   // aim_overflow this life: frames that pushed, how far the target moved
     hsm::LeanFeed lean_;
     uint32_t seq_ = 0, spawnAt_ = 0, duelAt_ = 0;
     bool watching_ = false;

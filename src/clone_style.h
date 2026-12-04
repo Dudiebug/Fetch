@@ -119,7 +119,7 @@ private:
     std::vector<std::string> keysSeen_;   // the keys of things other than the fighter logged once each (a few)
     FightWatch watch_{[this](const clone::FightEvent& e) { collector_.Note(e); }, [this] { return live_; }};
     clone::Tally tally_;
-    bool recordClones_ = true, cloneLogged_ = false, onlineLogged_ = false;
+    bool recordClones_ = false, cloneLogged_ = false, onlineLogged_ = false;
     size_t counted_ = 0;             // the collector's pending events tally_ has seen
 };
 

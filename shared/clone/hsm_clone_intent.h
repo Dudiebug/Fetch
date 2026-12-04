@@ -7,11 +7,18 @@
 //                 (kMoveReachM + kHoldLeaveM): no blow finished at a foe that is no longer there
 //   urge          in reach (the player's reach with the weapon type in hand, Attacks::ReachOf) and armed, a clock runs from the
 //                 end of the last move; past the player's median wait with that type, what is not the
-//                 start of a move costs more, up to 1 + urge at their 90th percentile, and past that kForce times as much
+//                 start of a move costs more, up to 1 + urge at their 90th percentile, and past that kForce times as much. A kick
+//                 (the game's Jump input in reach: Willie_BP :17333 Kick Event), a grab or a thrust playing is no wait (0.7.4): a
+//                 kicker's, grappler's or thruster's own attacks are not pushed aside for a mouse swing
 //   finish        the foe down within kWalkOffM: what is not the start of a move on a foe down costs more, by as much as the
 //                 player was keen to finish (Attacks::finishShare): up to IntentTune::finish times for one who struck a downed
 //                 foe as often as a standing one, nothing for one who never did. It never forces a strike: the closest moment
 //                 still decides, and a player who did not finish leaves a clone that does not
+//   rise (0.7.4, clone_rise) on the ground: the rows of the player getting up (RowKind::Rise) cost IntentTune::rise times,
+//                 so it gets up as they did instead of thrashing about on the floor
+//   close (0.7.4, clone_close) armed, standing, the foe out of the player's reach for longer than they stayed out at their 90th
+//                 percentile (Attacks::approachP90, their own): rows of hanging back (RowKind::Hang) cost IntentTune::close
+//                 times. A rusher's clone closes in soon, a patient one's waits as long as they did
 // Far off, unarmed, on the ground, or with a weapon type of under kMinMoves moves: nothing of it. Every input played is still
 // the player's own; what changes is where in the recording the clone comes in, and when.
 // Pure logic. Unit-tested in test_hsm_clone_intent.cpp.
@@ -35,6 +42,9 @@ struct IntentTune {
     float force = 8.f;    // past it, what is not a move start costs this, times
     float finish = kFinishMost;   // the foe down and near: what is not a move start on a foe down costs up to this, times (1: off)
     bool breaks = true;           // intent_breaks: a standing foe going down or out of reach drops the hold
+    float rise = .5f;             // clone_rise: on the ground, the player's rows of getting up cost this, times (1: off)
+    float close = 1.5f;           // clone_close: out of reach past the player's own wait, hanging back costs this, times (1: off)
+    bool intercept = false;       // clone_intercept: in reach and gone by the foe's distance kInterceptMs on (PredMetres)
 };
 enum class IntentState : uint8_t { Off, Calm, Urge, Forced, Finish, Held };
 inline const char* IntentName(IntentState s) {
@@ -49,7 +59,10 @@ inline const char* IntentName(IntentState s) {
     return "off";
 }
 // What it did in a life, for the life line.
-struct IntentCounts { uint32_t begun = 0, whole = 0, dropped = 0, enteredMid = 0, forced = 0, finishes = 0, broken = 0, hurt = 0; };
+struct IntentCounts { uint32_t begun = 0, whole = 0, dropped = 0, enteredMid = 0, forced = 0, finishes = 0, broken = 0, hurt = 0; float otherMs = 0; uint32_t rises = 0, closes = 0, early = 0, late = 0; };
+// Inputs that attack without a mouse swing (Db::MidSwing sees none of them): a kick (Jump), a grab, a thrust.
+constexpr uint32_t kOtherAttacks = (1u << uint32_t(Action::Jump)) | (1u << uint32_t(Action::GrabLeft)) | (1u << uint32_t(Action::GrabRight)) |
+                                   (1u << uint32_t(Action::Thrust)) | (1u << uint32_t(Action::ThrustGamepad));
 
 class Intent {
 public:
@@ -57,7 +70,7 @@ public:
     // moves: Attacks(db), which outlives this.
     Intent(const Db& db, const Attacks* moves, const IntentTune& tune) : db_(&db), m_(moves && moves->kind.size() == db.rows() ? moves : nullptr), tune_(tune) { table_.fill(1.f); }
     bool on() const { return m_ && m_->on(); }
-    void Reset() { lastFrom_ = kNoMove; held_ = false; heldMs_ = idleMs_ = 0; inReach_ = false; health_ = -1; state_ = IntentState::Off; counts_ = {}; table_.fill(1.f); }
+    void Reset() { lastFrom_ = kNoMove; held_ = false; heldMs_ = idleMs_ = outMs_ = 0; inReach_ = far_ = false; health_ = -1; state_ = IntentState::Off; counts_ = {}; table_.fill(1.f); }
     // Before the hands look. playing, cursor, clipFrom: the hands brain's (Brain::playing, cursor, clipFrom). Gives whether the move
     // playing is to be held (Brain::SetCommit); table() is then what each kind costs in that look.
     bool Before(const float* seen, bool playing, uint32_t cursor, uint32_t clipFrom) {
@@ -67,10 +80,20 @@ public:
         const bool hurt = health_ >= 0 && health_ - health >= kHurtLost;
         health_ = health;
         const uint8_t group = WeaponGroupOf(seen);
+        if (on() && tune_.rise < 1.f && MeDown(seen) && m_->riseRows) { table_[size_t(RowKind::Rise)] = tune_.rise; ++counts_.rises; }
+        far_ = on() && m_->approachP90 > 0 && m_->Far(seen);
+        if (far_ && tune_.close > 1.f && outMs_ > m_->approachP90) { table_[size_t(RowKind::Hang)] = tune_.close; ++counts_.closes; }
         const bool can = on() && Armed(seen) && !MeDown(seen) && m_->AttacksOf(group) >= kMinMoves;
-        inReach_ = can && !FoeDown(seen) && FoeMetres(seen) <= m_->ReachOf(group);
+        // clone_intercept: where the foe will be a swing's start from now, against the player's reach measured the same way.
+        const float dist = tune_.intercept ? PredMetres(seen) : FoeMetres(seen);
+        inReach_ = can && !FoeDown(seen) && dist <= (tune_.intercept ? m_->PredReachOf(group) : m_->ReachOf(group));
+        if (tune_.intercept && can && !FoeDown(seen)) {
+            const bool plain = FoeMetres(seen) <= m_->ReachOf(group);
+            if (inReach_ && !plain) ++counts_.early;
+            if (!inReach_ && plain) ++counts_.late;
+        }
         // intent_breaks: the foe of a standing attack went down or got clear away; what is held was for a foe no longer there.
-        const bool gone = tune_.breaks && held_ && !heldDowned_ && (FoeDown(seen) || FoeMetres(seen) > kMoveReachM + kHoldLeaveM);
+        const bool gone = tune_.breaks && held_ && !heldDowned_ && (FoeDown(seen) || dist > kMoveReachM + kHoldLeaveM);
         if (held_ && (!can || hurt || !playing || gone)) { held_ = false; ++counts_.dropped; if (gone) ++counts_.broken; else if (hurt && can && playing) ++counts_.hurt; }
         if (!can) { state_ = IntentState::Off; idleMs_ = 0; return false; }
         if (!held_ && playing) {   // the clip playing has run into the start of a move: that one is held from here
@@ -109,6 +132,7 @@ public:
     }
     // Each frame, after the hands step. Gives whether the hold goes on.
     bool Step(float dtMs, bool playing, uint32_t cursor) {
+        outMs_ = far_ ? outMs_ + dtMs : 0;
         if (held_) {
             heldMs_ += dtMs;
             if (!playing || cursor >= to_ || heldMs_ >= kHoldMostMs) { held_ = false; ++counts_.whole; idleMs_ = 0; }
@@ -116,7 +140,9 @@ public:
             return held_;
         }
         const Attack* mv = playing && m_ ? m_->AttackOf(RowAt(cursor)) : nullptr;
-        if (mv) idleMs_ = 0;   // a move under way, held or not
+        const bool other = playing && db_ && !mv && cursor < db_->samples() && (db_->sample(cursor).buttons & kOtherAttacks);
+        if (other && inReach_) counts_.otherMs += dtMs;
+        if (mv || other) idleMs_ = 0;   // a move under way, held or not, or a kick, grab or thrust
         else if (inReach_) idleMs_ += dtMs;
         else idleMs_ = 0;
         return false;
@@ -127,6 +153,7 @@ public:
     bool held() const { return held_; }
     IntentState state() const { return state_; }
     float idleMs() const { return idleMs_; }
+    float outMs() const { return outMs_; }
     const IntentCounts& counts() const { return counts_; }
     void ClearCounts() { counts_ = {}; }
     const Attacks* moves() const { return m_; }
@@ -143,8 +170,8 @@ private:
     const Attacks* m_ = nullptr;
     IntentTune tune_;
     std::array<float, kRowKinds> table_{};
-    bool held_ = false, inReach_ = false, heldDowned_ = false;
-    float heldMs_ = 0, idleMs_ = 0, health_ = -1;
+    bool held_ = false, inReach_ = false, heldDowned_ = false, far_ = false;
+    float heldMs_ = 0, idleMs_ = 0, outMs_ = 0, health_ = -1;   // outMs_: out of reach (Attacks::Far) this long
     uint32_t to_ = 0, lastFrom_ = kNoMove;   // lastFrom_: the move held last, never held twice in a row
     IntentState state_ = IntentState::Off;
     IntentCounts counts_;

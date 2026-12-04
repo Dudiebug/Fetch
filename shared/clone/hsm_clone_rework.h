@@ -25,6 +25,7 @@
 //   keep_weapon  a grab press that would drop or sheathe what a hand holds is not played (hsm_clone_grab.h); on by default
 //   axis_carry   a recorded sample's mouse plays no further than the game played it, and a frame's mouse past the game's
 //                limit is played on the next frames instead of lost (hsm_clone_axis.h); on by default
+//   aim_overflow with axis_carry, while the clone aims, the mouse past the game's limit goes into its aim target (PushAim)
 //   keep_guard   a guard the clone held, dropped at a cut to another moment and raised again at once, is held over the cut,
 //                so the game sees no release and press the player never made (hsm_clone_guard.h); on by default
 //   combat_looks, recall_lives, hands_vel, std_weights, situ_weights: hsm_clone_aware.h
@@ -42,6 +43,8 @@
 #include "hsm_clone_guard.h"
 #include "hsm_clone_habits.h"
 #include "hsm_clone_intent.h"
+#include "hsm_clone_windup.h"
+#include "hsm_clone_anticip.h"
 #include "hsm_clone_profile.h"
 #include "hsm_clone_purpose.h"
 #include "hsm_clone_tipaim.h"
@@ -62,12 +65,18 @@ struct Rework {
     float feetNet = 0;     // 0 to 1
     float edge = 0;        // arena_edge: 0 to 1
     float tipAim = 0;      // tip_aim: 0 to 1
+    float windup = 0;      // foe_windup: 0 to 1 (off unless set, 0.7.4)
+    float anticipation = 0;   // anticipation: 0 to 1 (hsm_clone_anticip.h, 0.7.4)
     float stay = 0;        // stay: what the row ahead of the move playing costs, kMinStay to 1; 0: kStay
     bool keepWeapon = false;   // keep_weapon (ReadRework has it on unless set to 0)
     bool axisCarry = false;    // axis_carry (likewise)
+    bool aimOverflow = false;  // aim_overflow (likewise, from 0.7.4): with axis_carry, the mouse past the game's limit goes into its aim target (PushAim)
     bool keepGuard = false;    // keep_guard (likewise)
     bool combatLooks = false;  // combat_looks (likewise)
+    bool swingFeet = false;    // swing_feet (likewise, from 0.7.4): a swing held whole holds the feet too, and plays its own clip's steps
     bool recallLives = false;  // recall_lives
+    bool reachWeights = false; // reach_weights (with rework, from 0.7.4): the foe's place, head and tip count more, guards and Run less (ReachWeigh)
+    bool gripWeights = false;  // grip_weights (with rework, from 0.7.4): the hands match the fighter's own grip (offhand, alt grip, mordhau)
     float handsVel = 0;        // hands_vel: 0 to 1
     bool stdWeights = false;   // std_weights
     bool situWeights = false;  // situ_weights
@@ -77,8 +86,22 @@ struct Rework {
 constexpr float kHoldSwingStay = .5f;    // hold_swing: the row ahead costs half as much again while mid-swing
 constexpr float kMinStay = .25f;         // stay=: the lowest; lower holds a move on longer, 1 gives it no bonus
 constexpr float kBlindStay = .5f;        // blind_ab=stay: the side that is on (the lab's .5: clips of about 600 ms)
+constexpr float kStayBefore = .75f;      // blind_ab=stay: the side that is off, kStay before 0.7.4
 constexpr float kEventPeekMs = 50.f;     // event_looks: how often it peeks
-constexpr float kCouple = .25f;          // split: what the feet see of the weapon, as a share of its usual weight
+constexpr float kGripWeights[3] = {.5f, 1.f, 1.f};   // grip_weights: offhand, alt grip, mordhau (features 46..48)
+// The defaults rework=1 gives these parts from 0.7.4 (0 before; set 0 to go back), and what blind_ab= turns on.
+constexpr float kTipAimOn = .6f, kSharpnessOn = .25f, kHandsVelOn = .5f;
+// reach_weights: the foe's pelvis (17, 18) counted at 1.5, its head (19..21) and weapon tip (24..26) at .75, both up from .25;
+// the guards (39, 40) at 2 and Run (41) at 1.5, down from 4. So a fighter is matched first on where its foe is, and a player
+// who guards or sprints a lot is not held in that by its own last input. The lab's match with the player's next input went
+// down 0.006 to 0.029 for three players (docs/CLONE.md); on for the fight, which the lab cannot score.
+inline void ReachWeigh(float* w) {
+    w[17] = w[18] = 1.5f;
+    for (int k : {19, 20, 21, 24, 25, 26}) w[k] = .75f;
+    w[39] = w[40] = 2.f;
+    w[41] = 1.5f;
+}
+constexpr float kCouple = .5f;           // split: what the feet see of the weapon, as a share of its usual weight (.25 before 0.7.4)
 constexpr float kLooseWeight = .25f;     // loose: the weapon on the ground counts as the foe's place does
 constexpr float kSharpMost = .25f;       // sharpness 1: a row's cost changes by at most this share
 constexpr float kLockStrength = .5f;     // clone_lock: the game's own default Lock On Strength, when the player's is off
@@ -104,20 +127,28 @@ Rework ReadRework(Get&& get) {
         const float x = v.empty() ? 0.f : std::strtof(v.c_str(), &end);
         return std::isfinite(x) && end != v.c_str() ? std::clamp(x, lo, hi) : 0.f;
     };
+    auto numOr = [&](const char* key, float lo, float hi, float recommended) {   // not set: the recommended value under rework
+        return std::string(get(key)).empty() ? (all ? recommended : 0.f) : num(key, lo, hi);
+    };
     Rework r;
     r.lock = on("clone_lock", true); r.loose = on("clone_loose", true); r.weaponGate = on("weapon_gate", true);
     r.leaveOut = on("leave_out", true); r.foeCut = on("foe_cut", true); r.holdSwing = on("hold_swing", true); r.split = on("split", true);
     r.eventLooks = onUnlessOff("event_looks"); r.purpose = on("clone_purpose", false); r.path = on("clone_path", false);
-    r.vote = num("vote", 0, 4); r.sharpness = num("sharpness", 0, 1); r.sequence = num("sequence", 0, 1);
+    r.vote = num("vote", 0, 4); r.sharpness = numOr("sharpness", 0, 1, kSharpnessOn); r.sequence = num("sequence", 0, 1);
     r.phases = num("phases", 0, 1); r.habits = num("habits", 0, 1); r.feetNet = num("feet_net", 0, 1);
-    r.edge = num("arena_edge", 0, 1); r.tipAim = num("tip_aim", 0, 1);
+    r.edge = num("arena_edge", 0, 1); r.tipAim = numOr("tip_aim", 0, 1, kTipAimOn); r.windup = num("foe_windup", 0, 1);
+    r.anticipation = num("anticipation", 0, 1);
     const float stay = num("stay", 0, 1);
     r.stay = stay > 0 ? std::max(stay, kMinStay) : 0.f;
     r.keepWeapon = std::string(get("keep_weapon")) != "0";
-    r.axisCarry = onUnlessOff("axis_carry"); r.keepGuard = onUnlessOff("keep_guard"); r.combatLooks = onUnlessOff("combat_looks");
-    r.recallLives = on("recall_lives", false); r.handsVel = num("hands_vel", 0, 1);
+    r.axisCarry = onUnlessOff("axis_carry"); r.aimOverflow = onUnlessOff("aim_overflow"); r.keepGuard = onUnlessOff("keep_guard"); r.combatLooks = onUnlessOff("combat_looks"); r.swingFeet = onUnlessOff("swing_feet");
+    r.recallLives = on("recall_lives", true); r.gripWeights = on("grip_weights", true); r.reachWeights = on("reach_weights", true);
+    r.handsVel = numOr("hands_vel", 0, 1, kHandsVelOn);
     r.stdWeights = on("std_weights", false); r.situWeights = on("situ_weights", false);
     r.intent = onUnlessOff("clone_intent");
+    if (!on("clone_rise", true)) r.intentTune.rise = 1.f;
+    if (!on("clone_close", true)) r.intentTune.close = 1.f;
+    r.intentTune.intercept = on("clone_intercept", true);
     const std::string fin = get("clone_finish");
     if (fin == "0" || fin == "player") r.intentTune.finish = 1.f;
     r.intentTune.breaks = std::string(get("intent_breaks")) != "0";
@@ -139,18 +170,22 @@ inline std::string Describe(const Rework& r) {
     if (r.feetNet > 0) { std::snprintf(b, sizeof b, "feet_net %.2f", double(r.feetNet)); add(true, b); }
     if (r.edge > 0) { std::snprintf(b, sizeof b, "arena_edge %.2f", double(r.edge)); add(true, b); }
     if (r.tipAim > 0) { std::snprintf(b, sizeof b, "tip_aim %.2f", double(r.tipAim)); add(true, b); }
+    if (r.windup > 0) { std::snprintf(b, sizeof b, "foe_windup %.2f", double(r.windup)); add(true, b); }
+    if (r.anticipation > 0) { std::snprintf(b, sizeof b, "anticipation %.2f", double(r.anticipation)); add(true, b); }
     if (r.stay > 0) { std::snprintf(b, sizeof b, "stay %.2f", double(r.stay)); add(true, b); }
     add(r.keepWeapon, "keep_weapon"); add(r.intent, r.intentTune.finish > 1.f ? "clone_intent" : "clone_intent (no finishing)");
-    add(r.intent && r.intentTune.breaks, "intent_breaks");
-    add(r.axisCarry, "axis_carry"); add(r.keepGuard, "keep_guard"); add(r.combatLooks, "combat_looks");
-    add(r.recallLives, "recall_lives");
+    add(r.intent && r.intentTune.breaks, "intent_breaks"); add(r.intent && r.intentTune.rise < 1.f, "clone_rise"); add(r.intent && r.intentTune.close > 1.f, "clone_close");
+    add(r.intent && r.intentTune.intercept, "clone_intercept");
+    add(r.axisCarry, "axis_carry"); add(r.axisCarry && r.aimOverflow, "aim_overflow"); add(r.keepGuard, "keep_guard"); add(r.combatLooks, "combat_looks"); add(r.split && r.intent && r.swingFeet, "swing_feet");
+    add(r.recallLives, "recall_lives"); add(r.gripWeights, "grip_weights"); add(r.reachWeights, "reach_weights");
     if (r.handsVel > 0) { std::snprintf(b, sizeof b, "hands_vel %.2f", double(r.handsVel)); add(true, b); }
     add(r.stdWeights, "std_weights"); add(r.situWeights, "situ_weights");
     return s.empty() ? "off" : s;
 }
 
-// One part on or off by its Fetch.ini key (blind_ab=): "rework" is the parts recommended together, vote on is .5, and sharpness,
-// sequence, phases, habits, feet_net, arena_edge, tip_aim and hands_vel on are 1, stay on is kBlindStay and off kStay. false: not a key of the rework.
+// One part on or off by its Fetch.ini key (blind_ab=): "rework" is the parts recommended together, vote on is .5, sharpness, tip_aim
+// and hands_vel on are their rework defaults (kSharpnessOn, kTipAimOn, kHandsVelOn), sequence, phases, habits, feet_net and
+// arena_edge on are 1, stay on is kBlindStay and off kStay. false: not a key of the rework.
 inline bool SetPart(Rework& r, const std::string& key, bool on) {
     if (key == "rework") r.lock = r.loose = r.weaponGate = r.leaveOut = r.foeCut = r.holdSwing = r.split = on;
     else if (key == "clone_lock") r.lock = on;
@@ -164,22 +199,31 @@ inline bool SetPart(Rework& r, const std::string& key, bool on) {
     else if (key == "clone_purpose") r.purpose = on;
     else if (key == "clone_path") r.path = on;
     else if (key == "vote") r.vote = on ? .5f : 0.f;
-    else if (key == "sharpness") r.sharpness = on ? 1.f : 0.f;
+    else if (key == "sharpness") r.sharpness = on ? kSharpnessOn : 0.f;
     else if (key == "sequence") r.sequence = on ? 1.f : 0.f;
     else if (key == "phases") r.phases = on ? 1.f : 0.f;
     else if (key == "habits") r.habits = on ? 1.f : 0.f;
     else if (key == "feet_net") r.feetNet = on ? 1.f : 0.f;
     else if (key == "arena_edge") r.edge = on ? 1.f : 0.f;
-    else if (key == "tip_aim") r.tipAim = on ? 1.f : 0.f;
-    else if (key == "stay") r.stay = on ? kBlindStay : 0.f;
+    else if (key == "tip_aim") r.tipAim = on ? kTipAimOn : 0.f;
+    else if (key == "foe_windup") r.windup = on ? 1.f : 0.f;
+    else if (key == "anticipation") r.anticipation = on ? 1.f : 0.f;
+    else if (key == "stay") r.stay = on ? kBlindStay : kStayBefore;
     else if (key == "keep_weapon") r.keepWeapon = on;
     else if (key == "clone_intent") r.intent = on;
     else if (key == "intent_breaks") r.intentTune.breaks = on;
+    else if (key == "clone_rise") r.intentTune.rise = on ? IntentTune{}.rise : 1.f;
+    else if (key == "clone_close") r.intentTune.close = on ? IntentTune{}.close : 1.f;
+    else if (key == "clone_intercept") r.intentTune.intercept = on;
     else if (key == "axis_carry") r.axisCarry = on;
+    else if (key == "swing_feet") r.swingFeet = on;
+    else if (key == "aim_overflow") r.aimOverflow = on;
     else if (key == "keep_guard") r.keepGuard = on;
     else if (key == "combat_looks") r.combatLooks = on;
     else if (key == "recall_lives") r.recallLives = on;
-    else if (key == "hands_vel") r.handsVel = on ? 1.f : 0.f;
+    else if (key == "grip_weights") r.gripWeights = on;
+    else if (key == "reach_weights") r.reachWeights = on;
+    else if (key == "hands_vel") r.handsVel = on ? kHandsVelOn : 0.f;
     else if (key == "std_weights") r.stdWeights = on;
     else if (key == "situ_weights") r.situWeights = on;
     else return false;
@@ -272,10 +316,14 @@ struct Notes {
     FeetNet feetNet;           // feet_net: the net, trained (not on: off)
     std::vector<uint8_t> footWay;   // arena_edge: each row's footwork (empty: off)
     Attacks moves;              // clone_intent: the player's attacks (empty: off)
+    WindupRows windup;          // foe_windup: each row's foe wind-up (off: the recording keeps no foe arms)
+    FoeHistRows hist;           // anticipation: each row's foe history
     Notes() = default;
     // withMoves: cut the moves even with clone_intent off (blind_ab=clone_intent turns it on and off a life at a time).
     Notes(const Db& db, const Rework& rw, bool withMoves = false) {
         if (rw.intent || withMoves) moves = Attacks(db);
+        windup = WindupRows(db);   // a byte a row; blind_ab=foe_windup needs it either side
+        hist = FoeHistRows(db);    // likewise for blind_ab=anticipation
         if (rw.purpose) purposes = Purposes(db);
         if (rw.feetNet > 0) feetNet = FeetNet(db, rw.feetNet);
         if (rw.edge > 0) footWay = rw.feetNet > 0 ? feetNet.way : FootWays(db);
@@ -377,8 +425,11 @@ public:
         if (notes.phases.on()) phases_ = &notes.phases;
         if (notes.feetNet.on()) feetNet_ = &notes.feetNet;
         if (notes.habits.on()) habits_ = &notes.habits;
+        if (rw.windup > 0 && notes.windup.on()) windup_ = &notes.windup;
+        if (rw.anticipation > 0 && notes.hist.on()) hist_ = &notes.hist;
         if (rw.edge > 0 && notes.footWay.size() == db.rows()) footWay_ = notes.footWay.data();
-        if (rw.stdWeights) { const auto w = StdWeights(db, kWeights); SetBaseWeights(w.data()); }   // std_weights: kept as copies
+        // std_weights: over the weights as the rework gives them (grip and reach included), kept as copies.
+        if (rw.stdWeights) { const auto w = StdWeights(db, Adjusted(kWeights).data()); SetBaseWeights(w.data(), false); }
         else SetBaseWeights(kWeights);
         Steer s;
         s.smoothMouse = smoothMouse;
@@ -406,7 +457,21 @@ public:
     Driver(const Driver&) = delete;
     Driver& operator=(const Driver&) = delete;
     // What each feature counts before the split and the loose weapon are worked in (kWeights unless the lab says otherwise).
-    void SetBaseWeights(const float* base) {
+    // The weights as the rework's parts change them. grip_weights: the fighter's own grip, so a swing made with the alt grip or
+    // mordhau is matched to one made so (measured on three players' held-out play: within noise; docs/CLONE.md). Weapon side
+    // only, as SplitWeights gives it. reach_weights: ReachWeigh.
+    std::array<float, kFeatures> Adjusted(const float* given) const {
+        std::array<float, kFeatures> b;
+        std::copy(given, given + kFeatures, b.begin());
+        if (rw_.gripWeights) for (int k = 0; k < 3; ++k) b[size_t(kMyOffhand + k)] = std::max(b[size_t(kMyOffhand + k)], kGripWeights[k]);
+        if (rw_.reachWeights) ReachWeigh(b.data());
+        return b;
+    }
+    // adjust false: given already has the rework's parts in it (Adjusted).
+    void SetBaseWeights(const float* given, bool adjust = true) {
+        std::array<float, kFeatures> b;
+        if (adjust) b = Adjusted(given); else std::copy(given, given + kFeatures, b.begin());
+        const float* base = b.data();
         std::copy(base, base + kFeatures, one_.begin());
         SplitWeights(base, feetW_.data(), handsW_.data());
         // hands_vel: the hands see the fighter's own movement too, at half its weight times the setting.
@@ -419,6 +484,14 @@ public:
         Weigh(false);
     }
     const Rework& rework() const { return rw_; }
+    // foe_windup: where the clone's foe's upper arms and hands are in its view (RowSeen::foeArms), before a look; known false: not read.
+    void SetFoeArms(const Arms& arms, bool known) { foeWindup_ = known ? WindupOf(arms) : Windup::Unknown; }
+    Windup foeWindup() const { return foeWindup_; }
+    // anticipation: the clone's foe as it sees it this frame (from the poses; called between looks too, so its history is full).
+    void SeeFoe(const sync::PoseFrame& me, const sync::PoseFrame& foe) { if (hist_) histLive_.Push(FoePointOf(me, foe, clockMs_, yaw())); }
+    void SeeFoe(const float* row) { if (hist_) histLive_.Push(FoePointOf(row, clockMs_, yaw())); }   // the same, from a row of Features
+    bool anticipating() const { return hist_ != nullptr; }
+    const FoeHistLive& foeHist() const { return histLive_; }
     // The player's mouse sensitivity: what a recording that keeps none plays at (axis_carry's limit).
     void SetPlaySens(float sens) { hands_.SetPlaySens(sens); feet_.SetPlaySens(sens); }
     // The game's Lock On Strength for the camera lock (the player's own setting; 0: no lock).
@@ -438,10 +511,11 @@ public:
         look_ = DriverLook{};
         chooser_.Reset(seed); sinceChooseMs_ = 0;
         hands_.SetAllow(~0u); feet_.SetAllow(~0u); hands_.SetAim(kFoePlace);
-        grab_.Reset(); intent_.Reset(); hands_.SetSort(kSortIntent, nullptr, nullptr);
+        grab_.Reset(); intent_.Reset(); hands_.SetSort(kSortIntent, nullptr, nullptr); feet_.SetSort(kSortIntent, nullptr, nullptr);
         habitHealth_ = -1;
         guard_.Reset(); guard_.ResetCounts(); guardMoves_ = 0;
-        jolts_ = 0; hurtSeen_ = 0;
+        jolts_ = 0; hurtSeen_ = 0; swingStepsMs_ = 0; windupSeen_.fill(0);
+        histLive_.Clear(); histRead_ = histSwung_ = histNot_ = 0;
         if (lifeRecall_.bound() && lives_++ > 0) lifeRecall_.NewLife();
         armed_ = false; seenOnce_ = false; losses_ = 0; lost_.clear(); clockMs_ = 0; letGoSeen_ = 0; letGoAtMs_ = -1;
     }
@@ -484,6 +558,19 @@ public:
             hands_.SetSort(kSortPhase, phases_->of.data(), now); feet_.SetSort(kSortPhase, phases_->of.data(), now);
             look_.phase = PhaseOf(seen);
         }
+        if (windup_) {   // foe_windup: rows of another foe wind-up than the foe's now cost more, for both brains
+            WindupRows::Table(foeWindup_, rw_.windup, windupCost_.data());
+            hands_.SetSort(kSortWindup, windup_->of(), windupCost_.data()); feet_.SetSort(kSortWindup, windup_->of(), windupCost_.data());
+            ++windupSeen_[size_t(foeWindup_)];
+        }
+        if (hist_) {   // anticipation: the foe's last moments as the clone saw them, matched with the rows'; not read: not minded
+            histLive_.Push(FoePointOf(seen, clockMs_, yaw()));
+            const bool read = histLive_.known();
+            const float w = kAnticipWeight * rw_.anticipation;
+            for (Brain* b : {&hands_, &feet_}) b->SetHist(read ? hist_->rows() : nullptr, hist_->knownRows(), histLive_.now(), w);
+            if (!read) ++histNot_;
+            else { ++histRead_; if (histLive_.now()[1] > .5f) ++histSwung_; }
+        }
         if (habits_) {   // habits: the habits of the kind of moment the clone is in now cost less (hurt: as the row's hits would say)
             float health = 0;
             for (int k = 1; k <= kParts; ++k) health += seen[kMyHealth + k];
@@ -504,8 +591,13 @@ public:
         if (hands_.NeedsLook()) {
             const uint32_t looks = hands_.looks(), moves = hands_.moves();
             if (intent_.on()) {   // whole swings and the urge: what each kind of row costs in this look, and whether the move is held
-                hands_.SetCommit(intent_.Before(seen, hands_.playing(), hands_.cursor(), hands_.clipFrom()));
+                Commit(intent_.Before(seen, hands_.playing(), hands_.cursor(), hands_.clipFrom()));
                 hands_.SetSort(kSortIntent, intent_.moves()->kind.data(), intent_.table());
+                if (rw_.split) {   // getting up and closing in are footwork: the feet are given those two
+                    feetIntent_.fill(1.f);
+                    for (RowKind k : {RowKind::Rise, RowKind::Hang}) feetIntent_[size_t(k)] = intent_.table()[size_t(k)];
+                    feet_.SetSort(kSortIntent, intent_.moves()->kind.data(), feetIntent_.data());
+                }
             }
             const uint32_t before = hands_.playing() ? RowOf(hands_.cursor()) : db_.rows();
             hands_.Look(seen);
@@ -513,7 +605,7 @@ public:
                 hurtSeen_ = hands_.hurtMoves();
                 lifeRecall_.Hurt(before);
             }
-            if (intent_.on()) { intent_.After(hands_.moves() != moves, hands_.playing(), hands_.cursor()); hands_.SetCommit(intent_.held()); }
+            if (intent_.on()) { intent_.After(hands_.moves() != moves, hands_.playing(), hands_.cursor()); Commit(intent_.held()); }
             if (hands_.looks() != looks || hands_.facing()) {
                 ++look_.seq;
                 look_.row = hands_.playing() ? RowOf(hands_.cursor()) : db_.rows();
@@ -531,11 +623,15 @@ public:
         if (both) { feet_.Delay(hands_.steer().queryMs / 2); return; }   // the two look in turn from here on
         if (feet_.NeedsLook()) { feet_.Look(seen); look_.feetRow = feet_.playing() ? RowOf(feet_.cursor()) : db_.rows(); }
     }
+    // A held swing (clone_intent) holds the hands' move; with swing_feet, the feet's too, let go at the same moments.
+    void Commit(bool on) { hands_.SetCommit(on); if (rw_.split) feet_.SetCommit(on && rw_.swingFeet); }
+    bool SwingSteps(float dtMs) { const bool on = rw_.swingFeet && intent_.on() && intent_.held() && hands_.playing(); if (on) swingStepsMs_ += dtMs; return on; }
     Output Step(float dtMs, const LockAim* aim = nullptr) {
         Output o = hands_.Step(dtMs, aim);
         if (rw_.split) {
             const Output f = feet_.Step(dtMs);
-            if (!hands_.facing()) {   // turning to the foe: everything is let go, the feet too
+            // swing_feet: a swing held whole (any weapon, or none) plays the steps the player made with it, from the same clip.
+            if (!hands_.facing() && !SwingSteps(dtMs)) {   // turning to the foe: everything is let go, the feet too
                 o.buttons = (o.buttons & ~kFootBits) | (f.buttons & kFootBits);
                 for (size_t a = 0; a < kAxisCount; ++a) if (IsMoveAxis(Axis(a))) o.axes[a] = f.axes[a];
             }
@@ -550,7 +646,7 @@ public:
             o.buttons = grab_.Filter(o.buttons, hands_.TakeGrabRises(), dtMs);
             if (grab_.letGo() != letGoSeen_) { letGoSeen_ = grab_.letGo(); letGoAtMs_ = clockMs_; }
         }
-        if (intent_.on()) hands_.SetCommit(intent_.Step(dtMs, hands_.playing(), hands_.cursor()));
+        if (intent_.on()) Commit(intent_.Step(dtMs, hands_.playing(), hands_.cursor()));
         clockMs_ += dtMs;
         look_.locked = hands_.locked();
         if (rw_.tipAim > 0) {
@@ -566,12 +662,12 @@ public:
     // whole swing it holds.
     void Event(const FightEvent& e) {
         if (!rw_.combatLooks || !JoltsOn(e)) return;
-        intent_.Drop(); hands_.SetCommit(false); hands_.Jolt();
+        intent_.Drop(); Commit(false); hands_.Jolt();
         ++jolts_;
     }
     // As Brain's.
     std::vector<uint16_t> TakeKeys() { return hands_.TakeKeys(); }
-    void ReleaseKeys() { hands_.ReleaseKeys(); grab_.Release(); intent_.Drop(); hands_.SetCommit(false); guard_.Reset(); }
+    void ReleaseKeys() { hands_.ReleaseKeys(); grab_.Release(); intent_.Drop(); Commit(false); guard_.Reset(); }
     // keep_weapon and clone_intent this life (since Reset): what they did.
     const GrabGuard& grab() const { return grab_; }
     const Intent& intent() const { return intent_; }
@@ -581,12 +677,16 @@ public:
     // What the life line adds for keep_weapon and clone_intent: "" with both off.
     std::string LifeNote() const {
         std::string out;
-        char b[260];
+        char b[400];
         if (intent_.on()) {
             const IntentCounts& c = intent_.counts();
-            std::snprintf(b, sizeof b, "; attacks: %u begun at the start (%u held whole, %u cut short: %u hurt, %u foe down or gone; %u forced by the clock, %u finishing), %u entered half way",
-                          c.begun, c.whole, c.dropped, c.hurt, c.broken, c.forced, c.finishes, c.enteredMid);
+            std::snprintf(b, sizeof b, "; attacks: %u begun at the start (%u held whole, %u cut short: %u hurt, %u foe down or gone; %u forced by the clock, %u finishing), %u entered half way; %.1f s of kicks, grabs or thrusts in reach (no wait); getting up favoured in %u looks, closing in urged in %u",
+                          c.begun, c.whole, c.dropped, c.hurt, c.broken, c.forced, c.finishes, c.enteredMid, double(c.otherMs) / 1000.0, c.rises, c.closes);
             out += b;
+            if (rw_.intentTune.intercept) {
+                std::snprintf(b, sizeof b, "; clone_intercept: in reach early (a foe rushing in) in %u looks, not yet (one backing off) in %u", c.early, c.late);
+                out += b;
+            }
         }
         if (rw_.keepWeapon) {
             std::snprintf(b, sizeof b, "; grab presses: %u kept back, %u played (%u with a weapon in hand: the player's throws, drops, sheathes)",
@@ -597,12 +697,37 @@ public:
             std::snprintf(b, sizeof b, "; guards dropped at a cut: %u held over it, %u let go late", guard_.kept(), guard_.letGo());
             out += b;
         }
+        if (rw_.lock) {
+            const auto& l = hands_.lockMs();
+            float all = 0;
+            for (float x : l) all += x;
+            if (all > 0) {
+                std::snprintf(b, sizeof b, "; camera lock: on %.0f%%, off turning to face %.0f%%, out of combat stance %.0f%%, off in the recording %.0f%%, no foe found %.0f%%",
+                              100.0 * l[kLockedOn] / all, 100.0 * l[kLockFacing] / all, 100.0 * l[kLockNoStance] / all, 100.0 * l[kLockRecordedOff] / all,
+                              100.0 * l[kLockNoTarget] / all);
+                out += b;
+            }
+        }
         if (rw_.axisCarry) {
             std::snprintf(b, sizeof b, "; mouse samples past the game's limit: %u", hands_.capped());
             out += b;
         }
         if (rw_.combatLooks) {
             std::snprintf(b, sizeof b, "; looked again on a grab, a stuck hand or a clash: %u times", jolts_);
+            out += b;
+        }
+        if (windup_) {
+            std::snprintf(b, sizeof b, "; foe_windup: looks with the foe neutral %u, raised %u, drawn back %u, thrust out %u, not read %u",
+                          windupSeen_[1], windupSeen_[2], windupSeen_[3], windupSeen_[4], windupSeen_[0]);
+            out += b;
+        }
+        if (hist_) {
+            std::snprintf(b, sizeof b, "; anticipation: looks with the foe's last %.1f s read %u (its weapon had just swung at %u), not read %u",
+                          double(kHistMs) / 1000.0, histRead_, histSwung_, histNot_);
+            out += b;
+        }
+        if (rw_.split && rw_.swingFeet && intent_.on()) {
+            std::snprintf(b, sizeof b, "; swing_feet: %.1f s of held swings played their own steps", double(swingStepsMs_) / 1000.0);
             out += b;
         }
         if (lifeRecall_.bound()) {
@@ -673,6 +798,15 @@ private:
     TipAim tip_;
     GuardBridge guard_;
     uint32_t guardMoves_ = 0;   // hands_.moves() at the last Step (keep_guard: a new one is a cut)
+    const WindupRows* windup_ = nullptr;          // foe_windup: the recording's rows (null: off)
+    Windup foeWindup_ = Windup::Unknown;          // the clone's foe's, at the last SetFoeArms
+    std::array<float, kWindups> windupCost_{};
+    std::array<uint32_t, kWindups> windupSeen_{};  // looks, by the foe's wind-up, this life
+    const FoeHistRows* hist_ = nullptr;           // anticipation: the recording's rows (null: off)
+    FoeHistLive histLive_;
+    uint32_t histRead_ = 0, histSwung_ = 0, histNot_ = 0;   // looks this life: read, of them just swung, not read
+    std::array<float, kRowKinds> feetIntent_{};   // clone_rise and clone_close's costs, for the feet
+    float swingStepsMs_ = 0;    // swing_feet: how long the steps came from the swing's own clip, this life
     float sinceChooseMs_ = 0;
     GrabGuard grab_;
     Intent intent_;

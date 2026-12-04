@@ -53,8 +53,9 @@ constexpr char kDefaultIni[] =
     "; into a .hsmpack beside it, about a third of the size, to keep or send. The .hsmclone stays as it was. A Fetch with no\r\n"
     "; .hsmclone of that name plays the .hsmpack; an older Fetch cannot (unpack it: tools/hsmpack.py unpack).\r\n"
     "pack=0\r\n"
-    "; record_clones=0 records nothing while a clone is in the fight. By default your fight against a clone is recorded too.\r\n"
-    "record_clones=1\r\n"
+    "; record_clones=1 records your fight against a clone too. By default (from 0.7.4) nothing is recorded while a clone is in the\r\n"
+    "; fight, so fighting a weaker clone does not water down your recording.\r\n"
+    "record_clones=0\r\n"
     "; record_online=0 records nothing in a Steam lobby (a multiplayer fight). By default your own play there is recorded too.\r\n"
     "record_online=1\r\n"
     "; name= names that file (the menu's Record to sets it, and Rename renames it). Empty: your Steam name.\r\n"
@@ -96,6 +97,9 @@ constexpr char kDefaultIni[] =
     "; crouch_fix=0 plays a recording's crouch keys as they are. By default the clone plays none (in this game they toggle, and one\r\n"
     "; held rests or dives it), and taps crouch to stand when the game has it crouched while it is up, so it does not crouch and fall.\r\n"
     "crouch_fix=1\r\n"
+    "; balance_guard=0 lets the clone step any way at any time. By default, while its body is yanked far off its feet or sinks low,\r\n"
+    "; it does not step the opposite way or run for a quarter second, so its legs come back under it and it does not fall.\r\n"
+    "balance_guard=1\r\n"
     "; show_mind=1 shows the clone thinking while it fights: what it plays and why, the moments it weighed, what they cost.\r\n"
     "show_mind=0\r\n"
     "; mind_style=new: the overlay top right, with the foe on a half disc in front of the clone (0.6.1). old: 0.5.x's, on the left.\r\n"
@@ -153,7 +157,8 @@ constexpr char kDefaultIni[] =
     "; event_looks=1 (on unless set to 0, with or without rework): it looks again at once when something happens.\r\n"
     "; Not part of rework=1, to try one at a time:\r\n"
     "; vote=0.5 (among the closest moments it takes the one most of them agree with; 0 to 4),\r\n"
-    "; sharpness=1 (kinds of move that paid off in that kind of moment are picked a little more; 0 to 1),\r\n"
+    "; sharpness=0.25 (kinds of move that paid off in that kind of moment are picked a little more; 0 to 1; with rework=1\r\n"
+    "; it is 0.25 unless set, from 0.7.4: set 0 to turn it off),\r\n"
     "; clone_purpose=1 (it has a purpose: closing, fighting, fetching a weapon, getting up, holding off or finishing,\r\n"
     "; taken from the moment that fits best and then kept to for a while, and it plays moments of that purpose),\r\n"
     "; sequence=1 (a kind of move the player rarely made after the one just played is picked a little less; 0 to 1),\r\n"
@@ -169,11 +174,17 @@ constexpr char kDefaultIni[] =
     "; clone_path=1: with you far off and out of its sight (round a wall or a fence), the clone asks the game's own navigation\r\n"
     "; (the one its fighters walk by) for the way to you, and sees you as if you stood along that way, so it comes round by\r\n"
     "; your own moves for closing in instead of walking into the wall. Not part of rework=1. Fetch.log says when it does.\r\n"
-    "; tip_aim=1: during a swing, the replay clone's camera turns a few degrees (8 at most) so its weapon's tip comes at your\r\n"
-    "; head as the player's came at their foe's, stood where you stand (0 to 1; not part of rework=1). With clone_lock on it adds\r\n"
-    "; to the lock's turn.\r\n"
+    "; tip_aim=0.6: during a swing, the replay clone's camera turns a few degrees (8 at most) so its weapon's tip comes at your\r\n"
+    "; head as the player's came at their foe's, stood where you stand: as near as the player's own came, never nearer (0 to 1;\r\n"
+    "; with rework=1 it is 0.6 unless set, from 0.7.4: set 0 to turn it off). With clone_lock on it adds to the lock's turn.\r\n"
+    "; foe_windup=1: the replay clone reads your wind-up (a hand raised, drawn back or thrust out) and answers it as its player\r\n"
+    "; answered one, from recordings made with Fetch 0.7.1 or later (0 to 1; off unless set; blind_ab=foe_windup tries it).\r\n"
+    "; anticipation=1: the replay clone minds your last 0.4 s too (closing in, a swing just made, your tip's way) and answers it\r\n"
+    "; as its player answered the same, from any recording (0 to 1; off unless set; blind_ab=anticipation tries it).\r\n"
+    "; clone_intercept=1 (with rework and clone_intent): it counts you in reach by where you will be a swing's start from now,\r\n"
+    "; so it swings as you rush in, not after. 0: by where you are, as before.\r\n"
     "; stay=0.5: how long the replay clone keeps to the move it is playing before it takes a better fit: lower keeps it on\r\n"
-    "; longer, so a swing is played out (0.25 to 1; not set: 0.75, as before). blind_ab=stay tries 0.5 against 0.75.\r\n"
+    "; longer, so a swing is played out (0.25 to 1; not set: 0.5, from 0.7.4; 0.75 before). blind_ab=stay tries 0.5 against 0.75.\r\n"
     "; clone_intent=1: it attacks as you did, in whole swings and on your clock: a swing is begun at its start and played to\r\n"
     "; its end (1.2 s at most; cut short at once if it is hurt), and in reach, once it has waited as long as you usually\r\n"
     "; did, a swing start is picked more and more, until it swings. With you down and near, its finishing blows are picked\r\n"
@@ -183,14 +194,21 @@ constexpr char kDefaultIni[] =
     "; intent_breaks=1 (on unless set to 0): a swing held to its end is let go when you go down or step well out of its reach.\r\n"
     "; axis_carry=1 (on unless set to 0): the clone's mouse goes no further in a frame than the game lets a mouse go (it held\r\n"
     "; yours to that as you recorded); at a low frame rate, what a frame cannot take is played on the next ones, not lost.\r\n"
+    "; aim_overflow=1 (on unless set to 0, with axis_carry): while the clone aims, what a frame cannot take goes straight into\r\n"
+    "; the game's aim target as the game would have put it there, so a fast swing reaches as far as yours did.\r\n"
     "; keep_guard=1 (on unless set to 0): where the clone cuts from a moment with its guard up to one that raises it again at\r\n"
     "; once, the guard is held over the cut, so the game sees no double press (a thrust you never made) and no let-go.\r\n"
     "; mouse_scale=1 (on unless set to 0): a recording made at more than one mouse sensitivity is matched at one of them.\r\n"
     "; combat_looks=1 (on unless set to 0): when the clone is grabbed, a hand of its gets stuck or blades meet, it looks again\r\n"
     "; at once, and lets go of a swing it was holding to its end.\r\n"
-    "; Not part of rework=1, to try one at a time (blind_ab= takes each):\r\n"
+    "; swing_feet=1 (on unless set to 0, with split): while a swing is held to its end, the feet hold their move too, and\r\n"
+    "; with any weapon, or none, the steps come from the swing's own moment, so the step and the swing are the pair you made.\r\n"
+    "; Part of rework=1 from 0.7.4 (set 0 to turn one off; blind_ab= takes each):\r\n"
     "; recall_lives=1: a move the clone was hurt playing is picked a little less in its next lives too (less each life).\r\n"
-    "; hands_vel=1: with split=1 the weapon's half also minds how the clone itself is moving (0 to 1).\r\n"
+    "; hands_vel=0.5: with split=1 the weapon's half also minds how the clone itself is moving (0 to 1).\r\n"
+    "; reach_weights=1: where you stand, your head and your weapon's tip count more in what it matches on, and its own guard\r\n"
+    "; and sprint less, so a player who guards or sprints a lot is not held in it out of reach.\r\n"
+    "; Not part of rework=1, to try one at a time (blind_ab= takes each):\r\n"
     "; std_weights=1: what it matches on is weighed by how much each thing varies in your recording.\r\n"
     "; situ_weights=1: in reach, with you down, or when it is hurt, what matters there counts more.\r\n"
     "; clone_seat=1: the clone's own fight is recorded too, to Clones/seat/<name>.seat.hsmclone (for study; never mixed into yours).\r\n"
@@ -431,7 +449,7 @@ Config LoadConfig() {
     c.strikes = ReadIni(ini, L"strikes", L"1") != "0";
     c.parries = ReadIni(ini, L"parries", L"1") != "0";
     c.holdWin = clone::ParseHoldWin(ReadIni(ini, L"hold_win", L"1"));
-    c.recordClones = ReadIni(ini, L"record_clones", L"1") != "0";
+    c.recordClones = ReadIni(ini, L"record_clones", L"0") == "1";
     c.recordOnline = ReadIni(ini, L"record_online", L"1") != "0";
     const std::string weapon = ReadIni(ini, L"clone_weapon", L"kit");
     c.cloneWeapon = clone::ParseCloneWeapon(weapon);
@@ -445,6 +463,7 @@ Config LoadConfig() {
     c.mindOld = clone::Lower(ReadIni(ini, L"mind_style", L"new")) == "old";
     c.smoothMouse = ReadIni(ini, L"smooth_mouse", L"1") != "0";
     c.crouchFix = ReadIni(ini, L"crouch_fix", L"1") != "0";
+    c.balanceGuard = ReadIni(ini, L"balance_guard", L"1") != "0";
     c.mouseScale = ReadIni(ini, L"mouse_scale", L"1") != "0";
     c.seat = ReadIni(ini, L"clone_seat", L"0") == "1";
     c.rework = clone::ReadRework([&](const char* key) { return ReadIni(ini, std::wstring(key, key + std::strlen(key)).c_str(), L""); });

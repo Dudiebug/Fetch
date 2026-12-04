@@ -32,6 +32,7 @@ void ClonePlayer::Load(const Config& cfg) {
     cloneWeapon_ = cfg.cloneWeapon;
     cutBuild_ = cfg.cutBuild;
     crouchFix_ = cfg.crouchFix;   // a model's clone too
+    balanceOn_ = cfg.balanceGuard;
     const std::wstring base = game::CloneFileBase(cfg.clone);
     if (base.empty()) { HSM_LOG("%s: nothing in Clones/ to fight", Tag()); return; }
     std::vector<uint8_t> bytes;
@@ -138,6 +139,21 @@ void ClonePlayer::Load(const Config& cfg) {
             if (!(rw[i].tipAim > 0)) continue;
             HSM_LOG("%s: tip_aim %.2f: during a swing in reach its camera turns up to %.0f degrees so the tip comes at your head as the player's came at their foe's (on top of clone_lock's turn)", Tag(),
                     double(rw[i].tipAim), double(rw[i].tipAim * clone::kTipMostDeg));
+            break;
+        }
+        for (int i = 0; i < 2; ++i) {   // foe_windup: said once
+            if (!(rw[i].windup > 0)) continue;
+            const clone::WindupRows& wr = notes_[i].windup;
+            if (wr.on()) HSM_LOG("%s: foe_windup %.2f: %u of %u rows know the foe's arms; rows of another wind-up than your arms' now cost up to %.0f%% more", Tag(),
+                                 double(rw[i].windup), wr.known(), db_.rows(), double(rw[i].windup * 100));
+            else HSM_LOG("%s: foe_windup: the recording keeps no foe arms (it is from before Fetch 0.7.1): it plays as without foe_windup", Tag());
+            break;
+        }
+        for (int i = 0; i < 2; ++i) {   // anticipation: said once
+            if (!(rw[i].anticipation > 0)) continue;
+            const clone::FoeHistRows& h = notes_[i].hist;
+            HSM_LOG("%s: anticipation %.2f: %u of %u rows have the foe's last %.1f s (closing in, a swing just made, its tip's way); the clone matches its own foe's with them",
+                    Tag(), double(rw[i].anticipation), h.known(), db_.rows(), double(clone::kHistMs) / 1000.0);
             break;
         }
         for (int i = 0; i < 2; ++i) {   // clone_intent: the player's attacks as the recording has them, said once
@@ -336,6 +352,12 @@ void ClonePlayer::SayLife(const char* how) {
     if (replay_->rework().axisCarry && carry_[0].over() + carry_[1].over() > 0)
         HSM_LOG("%s: axis_carry: %u frames' mouse past the game's limit: %.0f carried to the next frames, %.0f let go", Tag(),
                 carry_[0].over() + carry_[1].over(), carry_[0].carried() + carry_[1].carried(), carry_[0].dropped() + carry_[1].dropped());
+    if (aimFrames_) HSM_LOG("%s: aim_overflow: %u frames' mouse past the game's limit went into its aim target (moved it %.0f in all)", Tag(), aimFrames_, aimMoved_);
+    aimFrames_ = 0; aimMoved_ = 0;
+    if (balance_.spells())
+        HSM_LOG("%s: balance_guard: its root was far off or low %u times; %u frames' reversed steps or Run were not played (guarding %.0f%% of the life)",
+                Tag(), balance_.spells(), balance_.held(), 100.0 * balance_.guardedShare());
+    balance_.ResetCounts();
     for (auto& c : carry_) { c.ResetCounts(); c.Reset(); }
     if (side_ >= 0) HSM_LOG("%s: blind_ab: life %u had %s %s", Tag(), life_, blindKey_.c_str(), side_ ? "ON" : "OFF");
     if (lookLog_) std::fflush(lookLog_);
@@ -486,7 +508,7 @@ void ClonePlayer::BeginLife(UObject* lockFrom, uint32_t now) {
     path_.clear(); pathAt_ = 0; pathSaid_ = -1;
     score_ = clone::LifeScore{};
     lifeOpen_ = true; youDown_ = false;
-    fallHist_.clear(); fallSnapAt_ = fallsSaid_ = 0; wasFallen_ = false; standUp_ = {};
+    fallHist_.clear(); fallSnapAt_ = fallsSaid_ = 0; wasFallen_ = false; standUp_ = {}; balance_.Reset();
     // The camera lock turns at the player's own Lock On Strength: the clone's fighter has none (KeepRemoteFighter).
     const double* strength = lockFrom ? Field<double>(lockFrom, "Lock on Strength") : nullptr;
     const float lock = strength && *strength > 0 ? float(*strength) : clone::kLockStrength;
@@ -513,9 +535,26 @@ void ClonePlayer::Drive(Adapter& a, UObject* w, float dt) {
     InputApplier::Step s = input_.Tick(dt * 1000.f);
     // axis_carry: the game plays a frame's mouse times its sensitivity times 0.75 no further than 10 (hsm_clone_axis.h); here,
     // before the sensitivity comes out, that is kMouseCap. What is past it is played on the next frames.
+    // aim_overflow: while it aims (Combat Stance or a hand active, as Willie_BP moves Aim Vector_0, decomp :23959), what is past
+    // the limit goes into the aim target at once (hsm_clone_axis.h PushAim), and nothing is carried.
     if (carryOn_) {
-        s.axes[size_t(Axis::TurnMouse)] = carry_[0].Play(s.axes[size_t(Axis::TurnMouse)]);
-        s.axes[size_t(Axis::LookMouse)] = carry_[1].Play(s.axes[size_t(Axis::LookMouse)]);
+        float& turn = s.axes[size_t(Axis::TurnMouse)];
+        float& look = s.axes[size_t(Axis::LookMouse)];
+        FVector* aim0 = nullptr;
+        if (aimOn_) {
+            bool stance = false, right = false, left = false;
+            GetBool(w, "Combat Stance", stance); GetBool(w, "R Hand Active", right); GetBool(w, "L Hand Active", left);
+            if (stance || right || left) aim0 = Field<FVector>(w, "Aim Vector_0");
+        }
+        if (aim0 && std::isfinite(turn) && std::isfinite(look)) {
+            const float t = std::clamp(turn, -clone::kMouseCap, clone::kMouseCap), l = std::clamp(look, -clone::kMouseCap, clone::kMouseCap);
+            if (t != turn || l != look) { aimMoved_ += clone::PushAim(aim0->x, aim0->y, turn - t, look - l); ++aimFrames_; }
+            turn = t; look = l;
+            carry_[0].Reset(); carry_[1].Reset();
+        } else {
+            turn = carry_[0].Play(turn);
+            look = carry_[1].Play(look);
+        }
     }
     // The camera lock flips this machine's own setting, the middle mouse button runs a debug damage trace
     // (build 24185754) or spawns a fighter where the camera looks (26615445 alone).
@@ -545,6 +584,13 @@ void ClonePlayer::Drive(Adapter& a, UObject* w, float dt) {
 template <class B>
 void ClonePlayer::Play(Adapter& a, B& brain, game::FightWatch& watch, UObject* me, UObject* w, uint32_t now, float dt) {
     watch.ReadArmour(a, w, me);   // its side first: the player is its foe
+    if constexpr (std::is_same_v<B, clone::Driver>) {
+        // anticipation: the foe's last moments frame by frame, not only at looks (a look reads them back over kHistMs).
+        if (brain.anticipating() && !brain.NeedsLook() && rig_.Willie() == w && foeRig_.Willie() == me) {
+            sync::PoseFrame mine, theirs;
+            if (rig_.Read(now, 0, &mine, nullptr) && foeRig_.Read(now, 0, &theirs, nullptr)) brain.SeeFoe(mine, theirs);
+        }
+    }
     if (brain.NeedsLook()) {
         if (rig_.Willie() != w && !rig_.Bind(w)) return;
         if (foeRig_.Willie() != me && !foeRig_.Bind(me)) return;
@@ -581,6 +627,14 @@ void ClonePlayer::Play(Adapter& a, B& brain, game::FightWatch& watch, UObject* m
         clone::Features({&mine, &mv, watch.cover(clone::kMe), forged}, {&theirs, &tv, watch.cover(clone::kFoe), foeForged}, loose, brain.yaw(), brain.pitch(),
                         brain.PrevTurn(), brain.PrevLook(), brain.buttons(), brain.guardR(), brain.guardL(), seen);
         const auto t0 = std::chrono::steady_clock::now();
+        if constexpr (std::is_same_v<B, clone::Driver>) {
+            if (brain.rework().windup > 0) {   // foe_windup: where its foe's arms are in its view, as the recorder keeps them (Seen v2)
+                static constexpr int kArmBones[4] = {10, 12, 14, 16};   // upperarm_l, hand_l, upperarm_r, hand_r (kPoseBoneNames)
+                clone::Arms arms{};
+                for (int k = 0; k < 4; ++k) arms[size_t(k)] = clone::PlaceInView(mine.bones[0].pos, brain.yaw(), theirs.bones[kArmBones[k]].pos);
+                brain.SetFoeArms(arms, true);
+            }
+        }
         if constexpr (std::is_same_v<B, clone::Driver>) if (brain.rework().path) FollowPath(a, w, me, mine.bones[0].pos, brain.yaw(), now, seen);
         brain.Look(seen);
         if constexpr (std::is_same_v<B, clone::Driver>) {
@@ -611,11 +665,12 @@ void ClonePlayer::Play(Adapter& a, B& brain, game::FightWatch& watch, UObject* m
             have = a.BoneLocation(w, "spine_05", body) && a.BoneLocation(w, "head", head) && a.BoneLocation(me, "spine_05", foe);
             aim.body = {body.x, body.y, body.z}; aim.head = aim.eye = {head.x, head.y, head.z}; aim.foe = {foe.x, foe.y, foe.z};
             aim.foeUp = !(a.ReadVitals(me, 0, fv) && clone::VitalsDown(fv));   // fallen, knocked out or downed: the lock lets go
+            GetBool(w, "Combat Stance", aim.combatStance);   // what the game locks on (Willie_BP :23908); not read: the guards stand in
         }
         float playSens = 1.f; bool playInvert = false;
         a.MouseLook(playSens, playInvert);
         brain.SetPlaySens(playSens);   // axis_carry: the limit of a recording that keeps no sensitivity
-        carryOn_ = brain.rework().axisCarry;
+        carryOn_ = brain.rework().axisCarry; aimOn_ = brain.rework().aimOverflow;
         o = brain.Step(dt * 1000.f, have ? &aim : nullptr);
         PlayKeys(a, w, brain.TakeKeys());
     } else { carryOn_ = false; o = brain.Step(dt * 1000.f); }
@@ -641,6 +696,20 @@ void ClonePlayer::Play(Adapter& a, B& brain, game::FightWatch& watch, UObject* m
             HSM_LOG("%s: crouch_fix: the game has it %s while it is up: crouch tapped to stand (try %u, %.1f s into life %u)", Tag(),
                     crouched && rest ? "crouched and resting" : rest ? "resting" : "crouched", standUp_.tries(), (now - cameAt_) / 1000.0, life_);
         if (standUp_.stood() && standUp_.stoodUp <= 20) HSM_LOG("%s: crouch_fix: it stands", Tag());
+    }
+    if (balanceOn_) {   // balance_guard: its legs come back under it before it steps the other way (hsm_clone_balance.h)
+        bool fallen = false, crouchedNow = false, restNow = false;
+        GetBool(w, "Fallen", fallen);
+        if (!GetBool(w, "Is Crouched??", crouchedNow)) GetBool(w, "Is Crouched", crouchedNow);   // 26641406 on, then 24185754
+        if (GetBool(w, "Rest", restNow) && restNow) crouchedNow = true;
+        const FVector* disl = Field<FVector>(w, "Movement Dislocation");
+        const double* height = Field<double>(w, "Crouched Height");
+        const FVector* scale = Field<FVector>(w, "Character Scale (Set in BP)");
+        if (disl && height) {
+            const double sx = scale && scale->x > 0 ? scale->x : 1.0;
+            balance_.Step(float(std::sqrt(disl->x * disl->x + disl->y * disl->y + disl->z * disl->z)), float(*height / sx), crouchedNow, fallen,
+                          dt * 1000.f, f.buttons, f.axes[size_t(Axis::MoveForward)], f.axes[size_t(Axis::MoveRight)]);
+        }
     }
     f.axes[clone::kTurn] = std::clamp(o.axes[clone::kTurn] * sens, -kAxisLimit, kAxisLimit);
     f.axes[clone::kLook] = std::clamp(o.axes[clone::kLook] * (invert ? -sens : sens), -kAxisLimit, kAxisLimit);
@@ -678,15 +747,20 @@ void ClonePlayer::WatchFall(Adapter&, UObject* w, uint32_t now, float pitch, uin
     const FVector* scale = Field<FVector>(w, "Character Scale (Set in BP)");
     const float sx = scale && scale->x > 0 ? float(scale->x) : 1.f;
     const float ch = d("Crouched Height");
+    char guardNote[48];
+    if (!balanceOn_) std::snprintf(guardNote, sizeof guardNote, "off");
+    else if (balance_.sinceMs() > 1e8f) std::snprintf(guardNote, sizeof guardNote, "never held a step back");
+    else std::snprintf(guardNote, sizeof guardNote, "held a step back %.1f s before", std::min(double(balance_.sinceMs()) / 1000.0, 999.0));
     HSM_LOG("%s: fell (the game's Fallen on) %.1f s into life %u: Crouched Height %.0f (/scale %.3f = %.0f; the game drops it at <= %.0f, Fallen Rate %.2f), "
             "Root Height %.0f, low-HP sink %.0f, Bend Down On Attack %.0f, upper tilt %.0f, Is Crouched %d, Rest %d, Dolphin Dive %d, armour lowering R %d L %d, Give Up %d, kneel falling R %d L %d, "
             "tonus+consciousness %.0f, health %.0f, constraint power %.2f, step %.0f, get up %.2f, grab R %.2f (found %d) L %.2f (found %d), guarding %d, "
-            "camera pitch %.0f (locked %d), keys %x, Muscle Rate %.2f",
+            "camera pitch %.0f (locked %d), keys %x, Muscle Rate %.2f, balance_guard %s",
             Tag(), (now - cameAt_) / 1000.0, life_, ch, sx, ch / sx, 60 + 25 * std::clamp(d("Fallen Rate"), 0.f, 1.f), d("Fallen Rate"),
             d("Root Height"), d("Root Height Low HP"), d("Bend Down On Attack"), d("Upper Tilt Upright"), crouch(), b("Rest"), b("Dolphin Dive"),
             b("Putting Armor on R Hand Lower"), b("Putting Armor on L Hand Lower"), b("Give Up"),
             b("R Kneel Falling"), b("L Kneel Falling"), tonus, d("Health"), d("Root Linear Constraint Power"), step(), d("Get Up Rate"),
-            d("Grab R Rate"), b("Grab R Found"), d("Grab L Rate"), b("Grab L Found"), b("Any_Guarding"), double(pitch), locked ? 1 : 0, buttons, d("Muscle Rate"));
+            d("Grab R Rate"), b("Grab R Found"), d("Grab L Rate"), b("Grab L Found"), b("Any_Guarding"), double(pitch), locked ? 1 : 0, buttons, d("Muscle Rate"),
+            guardNote);
     std::string h;
     char one[120];
     for (const FallSnap& s : fallHist_) {
@@ -818,7 +892,7 @@ void ClonePlayer::Tick(Adapter& a, bool mayFight, float dt, game::FightWatch& wa
         LetGo(a, w);
         return;
     }
-    if (modelBrain_ && model_.hearsEvents()) {   // its fight from its side: the one it fights is its foe
+    if (WantsEvents()) {   // its fight from its side: the one it fights is its foe
         watch.Hook();
         watch.Read(w, foe);
         watching_ = true;
@@ -862,6 +936,11 @@ void ClonePlayer::TickBody(Adapter& a, UObject* body, UObject* foe, float dt, ga
         if (foe && lifeOpen_ && !youDown_) { youDown_ = true; HSM_LOG("%s: its foe went down; life %u goes on", Tag(), life_); }
         LetGo(a, body);
         return;
+    }
+    if (WantsEvents()) {   // as Tick: Fight for me and hired Fetches read their fight too (before 0.7.4 they never did)
+        watch.Hook();
+        watch.Read(body, foe);
+        watching_ = true;
     }
     if (modelBrain_) Play(a, *modelBrain_, watch, foe, body, now, dt);
     else Play(a, *replay_, watch, foe, body, now, dt);

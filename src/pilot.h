@@ -64,7 +64,9 @@ private:
     std::thread loader_;
     std::atomic<bool> loadDone_{false};
     bool loading_ = false;
-    hsm::game::FightWatch watch_{[](const hsm::clone::FightEvent&) {}, [] { return false; }};
+    // Your fighter's fight, read for combat_looks (ClonePlayer::WantsEvents). Lives as long as Fetch: a hooked watch is never unhooked.
+    hsm::game::FightWatch watch_{[this](const hsm::clone::FightEvent& e) { if (player_) player_->Event(e); },
+                                 [this] { return player_ && player_->watching(); }};
     hsm::clone::PilotViews views_;
     hsm::freecam::SpectateCam cam_;
     bool camShown_ = false, snap_ = true;

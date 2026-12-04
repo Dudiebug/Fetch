@@ -561,7 +561,7 @@ void StyleRecorder::Tick(Adapter& adapter, UObject* me, UObject* clone, bool fig
     if (foeThere && !paused && !skip) watch_.Read(me, foe_);   // before the check below: a death is the last event of a fight
     else watch_.Pause();
     if (!foeThere || adapter.IsDead(foe_) || adapter.IsDead(me) || paused || skip) { collector_.Break(); CountNew(); return; }
-    if (clone && foe_ == clone && !cloneLogged_) { cloneLogged_ = true; HSM_LOG("clone: recording your fight against the clone too (record_clones=0 stops it)"); }
+    if (clone && foe_ == clone && !cloneLogged_) { cloneLogged_ = true; HSM_LOG("clone: recording your fight against the clone too (record_clones=1)"); }
     if (online && !onlineLogged_) { onlineLogged_ = true; HSM_LOG("clone: recording in a Steam lobby too (record_online=0 stops it)"); }
     if (!Open(name)) { on_ = false; return; }
     if (!kitSeen_) {   // once a level: the kit the clone will wear is the one last fought in

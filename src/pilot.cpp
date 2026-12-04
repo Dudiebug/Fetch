@@ -227,6 +227,7 @@ void Pilot::Tick(Adapter& a, UObject* gameMode, UObject* me, UObject* clone, boo
     g_on = true;
     UObject* foe = Foe(a, me, clone);
     player_->TickBody(a, me, foe, dt, watch_);
+    if (!player_->watching()) watch_.Pause();
     Camera(a, me, foe, keys, dt);
     Rounds(a, gameMode, me, dt);
 }

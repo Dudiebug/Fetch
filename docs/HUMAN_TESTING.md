@@ -1197,3 +1197,94 @@ is up. In build 24185754 (where Crouch Hold is held) long holds while the player
 335. `crouch_fix=0` in `Fetch.ini`. Expected: no `crouch_fix` lines; the recording's crouch keys play as recorded (the clone may
      crouch and fall as before).
 
+
+### The clone fights at its player's strength (combat strength wave 1, after 0.7.3) — PENDING — HUMAN TESTING
+
+Five changes, each with its own `Fetch.ini` key: `aim_overflow` (a fast swing's mouse past the game's per-frame limit reaches
+the aim target), `stay` 0.5 and `swing_feet` (swings are played out and the feet hold during them), `balance_guard` (no reversed
+steps while its legs are out from under it), the camera lock following Combat Stance, and `combat_looks` for every clone. Use a
+recording made at a high frame rate with a two-handed weapon if you have one, and the game at 60 frames a second. Send
+`Fetch.log` after each step.
+
+336. Fight a clone 10 rounds, defaults otherwise. Expected: each life line has `moves begun (N s each)` with N about 0.5 to 0.8
+     (0.2 to 0.3 before), `swing_feet: N s of held swings played their own steps` with N above 0,
+     and `camera lock: on N%` above 90 for a recording made with the camera lock on. If it is lower, the same line says why.
+337. Same fights. Expected: `looked again on a grab, a stuck hand or a clash: N times` with N above 0 in lives with clashes (0 in
+     every life before). Note whether the clone still plays its swings out with these looks (moves begun stays above 0.4 s).
+338. Same fights. Expected: lines `aim_overflow: N frames' mouse past the game's limit went into its aim target`, and the
+     `axis_carry: ... let go` line, if any, shows far less let go than before (368 in 45 s before). The clone's fast swings
+     reach as far as the player's.
+339. Same fights. Expected: no `clone: fell` line with health above 80 and no hit before it. `balance_guard: its root was far off
+     or low N times` lines show it acting, guarding under 20% of the life. A `clone: fell` line says whether it had just acted
+     (`balance_guard held a step back N s before`); note falls where it had. The 20% is a guess from unit tests, not a hard
+     limit: report the share either way.
+340. Fight for me (pilot) 10 rounds against the game's fighters. Expected: as 336 to 339 for its life lines, including `looked
+     again ... N times` above 0 (always 0 before). Hire a Fetch (hire list) and fight beside it: no crash, its life lines say the same.
+341. `aim_overflow=0`, `swing_feet=0`, `balance_guard=0` in turn, a few rounds each. Expected: that change's line is gone and the
+     clone plays as before it; nothing else changes. (`swing_feet=0` keeps the feet's half-weight look from `split`.)
+342. With a recording of a player who kicks or grabs a lot (or yours, if you do), fight it 5 rounds. Expected: the life lines'
+     `attacks:` part ends `N s of kicks, grabs or thrusts in reach (no wait)` with N above 0, `forced by the clock` stays low,
+     and the clone still kicks and grabs as the player did instead of swinging every time.
+
+### The clone gets up and closes in as its player did (combat strength wave 2, after 0.7.3) — PENDING — HUMAN TESTING
+
+Defaults (`grip_weights`, `clone_rise`, `clone_close` on with the rework; `record_clones=0`). Send `Fetch.log` after each step.
+
+343. Fight a clone 10 rounds. Expected: the load lines say `out of reach N ms at the 90th percentile before closing in` and
+     `N rows of getting up`; the life lines end `getting up favoured in N looks, closing in urged in M`. When it is knocked down it
+     gets up about as fast as the player does, not thrashing on the floor; when you back off it closes in after about the
+     player's own wait (sooner for a rusher's recording, later for a patient one's).
+344. With a fresh `Fetch.ini` (or `record_clones=0` set: an INI written before keeps its `record_clones=1`), fight your own clone a
+     round. Expected: `fetch: record_clones=0: nothing is recorded while a clone is in the fight`, and the recording's size does not
+     change. With `record_clones=1` it is recorded again, as before.
+345. A recording where the player fights in the alt grip or mordhau (or yours, if you do): the clone uses that grip at the same
+     kinds of moments, and its swings in it look like the player's. `grip_weights=0` gives it as before.
+346. `clone_rise=0`, then `clone_close=0`, a few rounds each. Expected: that part's count stays 0 and the clone plays as before it.
+347. To decide whether these become defaults (the lab cannot: each moves the held-out match by .005 or less, docs/CLONE.md):
+     `blind_ab=phases`, `blind_ab=habits` and `blind_ab=sequence`, four lives each. Say for each whether the ON lives felt more
+     like the player, fought better, or neither. (`sharpness`, `recall_lives`, `hands_vel` and `tip_aim` became defaults in
+     wave 4: step 354.)
+
+### The clone reads your wind-up, and smoother arms at cuts (combat strength wave 3, after 0.7.3) — PENDING — HUMAN TESTING
+
+Needs a recording made with Fetch 0.7.1 or later (its foe arms are kept from then). Send `Fetch.log` after each step.
+
+348. `foe_windup=1`, fight the clone 5 rounds. Expected: the load line `foe_windup 1.00: N of M rows know the foe's arms` with N
+     most of M; the life lines `foe_windup: looks with the foe neutral N, raised N, drawn back N, thrust out N, not read 0`, with
+     raised and drawn back above 0 when you wind up big swings. Note whether it raises its guard, steps off or counters when you
+     wind up, as the player did, more than without. An older recording logs that it has no foe arms and plays as before.
+349. `blind_ab=foe_windup`, eight lives. Say whether the ON lives answered your wind-ups better, felt more like the player, or neither.
+350. `blind_ab=std_weights`, eight lives (the lab's best one-step gain, off by default since 0.7.1). Say whether the ON lives' arms
+     jump less at cuts between clips and feel more like the player, or neither.
+
+### Anticipation, reach weights and the new defaults (combat strength wave 4, after 0.7.3) — PENDING — HUMAN TESTING
+
+New defaults with the rework: `reach_weights` (where you stand, your head and your tip count more in what the clone matches on,
+its own guard and sprint less), `tip_aim=0.6`, `sharpness=0.25`, `hands_vel=0.5`, `recall_lives=1` and `clone_intercept` (it
+counts you in reach by where you will be a swing's start from now). Off unless set: `anticipation` (it matches your last 0.4 s:
+closing in, a swing just made, your tip's way). A recording from before pre12 now caps its mouse at your sensitivity, not the one
+read off its turns. Send `Fetch.log` after each step.
+
+351. The handoff's acceptance run: 10 rounds of Fight for me (pilot) against the game's fighters, then 10 rounds against a clone,
+     defaults otherwise. Expected, over the 20 life lines: no `axis_carry: ... let go` above a few (368 in 45 s before);
+     `moves begun (N s each)` with N 0.5 to 0.8 (0.2 to 0.3 before); `camera lock: on N%` above 90 for a recording made with the
+     lock on; `looked again on a grab, a stuck hand or a clash: N times` above 0 in lives with clashes (0 in all 12 before); and
+     no `clone: fell` line with health above 80 and no hit before it. Report each of the five as met or not, with its numbers.
+352. The load line `rework: ...` lists `sharpness 0.25, tip_aim 0.60`, `clone_intercept`, `recall_lives`, `reach_weights` and
+     `hands_vel 0.50`. Each set to 0 in `Fetch.ini` (or `rework=0`) drops it from the line.
+353. `blind_ab=reach_weights`, eight lives. On the lab's held-out match the ON side copies the player's next input a little less
+     (docs/CLONE.md); this decides it for the fight. Say whether the ON lives closed in and stayed in reach more, fought better,
+     felt less like the player, or neither. A sprint-heavy or guard-heavy recording shows it most.
+354. `blind_ab=sharpness`, `blind_ab=tip_aim`, `blind_ab=hands_vel`, `blind_ab=recall_lives`, four lives each (the ON side is the
+     new default: 0.25, 0.6, 0.5, on). Say for each whether the ON lives felt more like the player, fought better, or neither.
+     `tip_aim` must never aim nearer your head than the player aimed at theirs: note any swing that looks aimbot-like.
+355. `anticipation=1`, 5 rounds. Expected: the load line `anticipation 1.00: N of M rows have the foe's last 0.4 s` with N most of
+     M (any recording); life lines `anticipation: looks with the foe's last 0.4 s read N (its weapon had just swung at M), not
+     read K`, K small. Note whether it steps in after your whiffs and guards against your wind-ups more than without.
+356. `blind_ab=anticipation`, eight lives. Say whether the ON lives read your swings better, felt more like the player, or
+     neither, and whether its clips look choppier (the life lines' `moves begun` against the OFF lives').
+357. Same fights as 351. Expected: the life lines' `clone_intercept: in reach early (a foe rushing in) in N looks, not yet (one
+     backing off) in M`; when you rush it, it starts its swing as you arrive rather than after. `clone_intercept=0`: the part is
+     gone and it plays as before.
+358. A recording from before pre12 whose load line says `... read off its turns` (a guessed sensitivity): fight it 3 rounds.
+     Expected: its fast flicks play whole; the life lines' `mouse samples past the game's limit: N` is lower than on 0.7.3.

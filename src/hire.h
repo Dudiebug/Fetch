@@ -38,6 +38,8 @@ private:
         std::atomic<bool> done{false};
         bool loading = false, seqKnown = false;
         uint32_t seq = 0;            // its last life already passed on
+        // Its fight, read for combat_looks. Kept with the brain, which lives as long as Fetch: a hooked watch is never unhooked.
+        std::unique_ptr<hsm::game::FightWatch> watch;
     };
     // A hired fighter in this fight.
     struct Ally {
@@ -49,7 +51,6 @@ private:
         int32_t foeIndex = -1;
         uint64_t foeAt = 0, pickedAt = 0;
         hsm::clone::StickyFoe sticky;
-        std::unique_ptr<hsm::game::FightWatch> watch;
     };
     void Offer();
     void Find(hsm::game::Adapter& a, const Config& cfg);
