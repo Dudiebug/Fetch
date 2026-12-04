@@ -2086,6 +2086,29 @@ void Adapter::ConsoleCommand(const std::string& command) {
     Call(ksl, "ExecuteConsoleCommand").set<UObject*>("WorldContextObject", world_).set("Command", cmd.arg).set<UObject*>("SpecificPlayer", nullptr).invoke();
 }
 
+bool Adapter::OpenPhotoMode(UObject* willie) {
+    UObject** pm = willie ? Field<UObject*>(willie, "BPC_PhotoMode") : nullptr;
+    if (!pm || !*pm) { HSM_LOG("adapter: photo mode: the fighter has no BPC_PhotoMode"); return false; }
+    Call c(*pm, "Photo Mode");
+    if (!c.valid()) { HSM_LOG("adapter: photo mode: BPC_PhotoMode has no Photo Mode function"); return false; }
+    // Key: the key that opened it (FKey: its FName first, then details the engine looks up itself); the game's icons follow it.
+    if (void* k = c.paramPtr("Key")) *static_cast<FName*>(k) = MakeName("C");
+    return c.invoke();
+}
+
+bool Adapter::PhotoModeOpen(UObject* willie, bool& open) {
+    UObject** pm = willie ? Field<UObject*>(willie, "BPC_PhotoMode") : nullptr;
+    return pm && *pm && GetBool(*pm, "bIsUsingPhotoMode", open);
+}
+
+std::string Adapter::PhotoFolder(UObject* willie) {
+    UObject** pm = willie ? Field<UObject*>(willie, "BPC_PhotoMode") : nullptr;
+    bool custom = false;
+    if (!pm || !*pm || !GetBool(*pm, "bUseCustomScreenshotFolder", custom) || !custom) return {};
+    const void* path = FieldPtr(*pm, "CustomScreenshotFolderPath");
+    return path ? ReadFString(path) : std::string();
+}
+
 bool Adapter::IsDead(UObject* willie) { bool d = false; return GetBool(willie, "DED", d) && d; }
 
 // Every weapon Blueprint derives from ModularWeaponBP_C (re/out/bp/_class_summary.tsv); the Willie's weapon fields are

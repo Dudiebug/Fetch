@@ -93,6 +93,9 @@ constexpr char kDefaultIni[] =
     "; smooth_mouse=0 plays the clone's mouse as before: in lumps, a recorded sample (about 16 ms) at a time. By default each frame\r\n"
     "; gets its share, so at a high frame rate the clone's camera and weapon move every frame.\r\n"
     "smooth_mouse=1\r\n"
+    "; crouch_fix=0 plays a recording's crouch keys as they are. By default the clone plays none (in this game they toggle, and one\r\n"
+    "; held rests or dives it), and taps crouch to stand when the game has it crouched while it is up, so it does not crouch and fall.\r\n"
+    "crouch_fix=1\r\n"
     "; show_mind=1 shows the clone thinking while it fights: what it plays and why, the moments it weighed, what they cost.\r\n"
     "show_mind=0\r\n"
     "; mind_style=new: the overlay top right, with the foe on a half disc in front of the clone (0.6.1). old: 0.5.x's, on the left.\r\n"
@@ -263,9 +266,17 @@ std::vector<std::string> ListRecordings() {
     return out;
 }
 
-// The game's screenshots (HighResShot): Saved/Screenshots/<platform>/ beside the game, or under %LOCALAPPDATA%.
-std::vector<std::wstring> ShotDirs() {
-    std::vector<std::wstring> bases = {ModFilePath(L"..\\..\\Saved\\Screenshots\\")};
+// Where the game's photos land: its photo mode writes HalfswordUE5/Screenshots/ (BPC_PhotoMode's folder, "../../../HalfswordUE5/
+// Screenshots/" from the exe), a bare HighResShot Saved/Screenshots/<platform>/ beside the game or under %LOCALAPPDATA%.
+// extra: the game's own custom photo folder when it has one (Adapter::PhotoFolder; relative to the exe), looked at first.
+std::vector<std::wstring> ShotDirs(const std::wstring& extra) {
+    std::vector<std::wstring> bases = {ModFilePath(L"..\\..\\Screenshots\\"), ModFilePath(L"..\\..\\Saved\\Screenshots\\")};
+    if (!extra.empty()) {
+        std::wstring e = extra;
+        for (wchar_t& c : e) if (c == L'/') c = L'\\';
+        if (e.back() != L'\\') e += L'\\';
+        bases.insert(bases.begin(), e.size() > 1 && (e[1] == L':' || e[0] == L'\\') ? e : ModFilePath(e.c_str()));
+    }
     wchar_t local[MAX_PATH];
     if (DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH); n && n < MAX_PATH) bases.push_back(std::wstring(local) + L"\\HalfSwordUE5\\Saved\\Screenshots\\");
     std::vector<std::wstring> dirs;
@@ -275,28 +286,30 @@ std::vector<std::wstring> ShotDirs() {
         HANDLE h = FindFirstFileW((b + L"*").c_str(), &d);
         if (h == INVALID_HANDLE_VALUE) continue;
         do {
-            if ((d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && d.cFileName[0] != L'.') dirs.push_back(b + d.cFileName + L"\\");
+            if ((d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && d.cFileName[0] != L'.' && _wcsicmp(d.cFileName, L"thumbnails") != 0)
+                dirs.push_back(b + d.cFileName + L"\\");
         } while (FindNextFileW(h, &d));
         FindClose(h);
     }
     return dirs;
 }
-// The newest .png written after `after` in those, and its size; empty: none yet.
-std::wstring NewestShot(ULONGLONG after, uint64_t& size) {
+// The newest .png written after `after` in those (photo mode's thumbnails left out), its size and when it was written; empty: none yet.
+std::wstring NewestShot(ULONGLONG after, uint64_t& size, ULONGLONG& written, const std::wstring& extra) {
     std::wstring best;
     ULONGLONG bestAt = after;
-    for (const std::wstring& dir : ShotDirs()) {
+    for (const std::wstring& dir : ShotDirs(extra)) {
         WIN32_FIND_DATAW d;
         HANDLE h = FindFirstFileW((dir + L"*.png").c_str(), &d);
         if (h == INVALID_HANDLE_VALUE) continue;
         do {
             const ULONGLONG at = ULONGLONG(d.ftLastWriteTime.dwHighDateTime) << 32 | d.ftLastWriteTime.dwLowDateTime;
-            if (!(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && at > bestAt) {
+            if (!(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && at > bestAt && !wcsstr(d.cFileName, L"_thumbnail")) {
                 bestAt = at; best = dir + d.cFileName; size = uint64_t(d.nFileSizeHigh) << 32 | d.nFileSizeLow;
             }
         } while (FindNextFileW(h, &d));
         FindClose(h);
     }
+    written = bestAt;
     return best;
 }
 ULONGLONG FileTimeNow() {
@@ -431,6 +444,7 @@ Config LoadConfig() {
     c.showMind = ReadIni(ini, L"show_mind", L"0") == "1";
     c.mindOld = clone::Lower(ReadIni(ini, L"mind_style", L"new")) == "old";
     c.smoothMouse = ReadIni(ini, L"smooth_mouse", L"1") != "0";
+    c.crouchFix = ReadIni(ini, L"crouch_fix", L"1") != "0";
     c.mouseScale = ReadIni(ini, L"mouse_scale", L"1") != "0";
     c.seat = ReadIni(ini, L"clone_seat", L"0") == "1";
     c.rework = clone::ReadRework([&](const char* key) { return ReadIni(ini, std::wstring(key, key + std::strlen(key)).c_str(), L""); });
@@ -519,6 +533,7 @@ public:
         keys_.Watch(clone::kMenuKeyDefault); keys_.Watch(clone::kMindKeyDefault);
         hire_.Hook(adapter_);
         style_.SetRecordClones(cfg_.recordClones);
+        style_.SetCrouchFix(cfg_.crouchFix);
         style_.SetPack(cfg_.compress);
         HSM_LOG("fetch: compress=%d: %s", cfg_.compress ? 1 : 0, cfg_.compress ? "recordings are packed as they are written" : "recordings are written as before 0.4.0");
         if (!cfg_.recordClones) HSM_LOG("fetch: record_clones=0: nothing is recorded while a clone is in the fight");
@@ -614,7 +629,7 @@ public:
     // While Fetch has the game paused (menu_pause=), the GameMode's tick stops: the menu runs from the widgets' own ticks
     // instead (they go on), at most once a frame, and only while the GameMode's has not run for a moment.
     void PausedTick() {
-        if (!menuPaused_) return;
+        if (!menuPaused_ && !photoOpen_) return;   // the game's photo mode pauses the game too
         const ULONGLONG now = GetTickCount64();
         if (now - gameTickAt_ < 100 || now - pausedTickAt_ < 15) return;
         pausedTickAt_ = now;
@@ -862,6 +877,7 @@ private:
     void MenuTick(bool offline) {
         if (!cfg_.menuKey && !cfg_.mindKey && !cfg_.notMeKey && !cfg_.pilotKey) return;
         keys_.Poll();
+        if (photoOpen_) return;   // the game's photo mode has the keys (Take photo); the menu opens again when it closes
         if (menu_.capturing()) {   // the KEYS tab waits for a key: it has the keyboard
             if (const int vk = keys_.Captured()) Apply(menu_.Captured(vk, settings_, gameKeys_));
             return;
@@ -879,9 +895,6 @@ private:
         if (!cfg_.menuKey) return;
         if (menu_.typing()) { for (const clone::TypeKey& k : keys_.Typed()) Apply(menu_.Type(k, settings_, lists_)); }   // the menu key is a letter too
         else if (OnWeb() && web_.typing()) { for (const clone::TypeKey& k : keys_.Typed()) WebAct(web_.Type(k)); }
-        else if (OnWeb() && web_.photo()) {   // photo mode: the menu is hidden; Enter takes it, Esc keeps the last
-            if (!shotWait_) WebAct(web_.PhotoKey(keys_.Nav()));
-        }
         else if (keys_.Pressed(cfg_.menuKey)) { if (menu_.open()) CloseMenu(); else OpenMenu(offline); }
         else if (menu_.open()) {
             const clone::MenuKey k = keys_.Nav();
@@ -910,7 +923,6 @@ private:
             GameClock().Resume(GetTickCount64());
             HSM_LOG("fetch: menu: a Steam lobby; the game plays on");
         }
-        if (OnWeb() && web_.photo()) { ui::MenuTick(false, {}); return; }   // hidden for the photo
         if (OnWeb()) WantPhotos();
         const ui::MenuClick click = ui::MenuTick(true, View());
         using K = ui::MenuClick::Kind;
@@ -931,7 +943,7 @@ private:
     }
 
     // The online database (online_db=1): its answers, Keep it updated every hour, and the photo being taken.
-    static constexpr ULONGLONG kAutoUpdateEveryMs = 3600 * 1000, kShotWaitMs = 10000;
+    static constexpr ULONGLONG kAutoUpdateEveryMs = 3600 * 1000;
     void DbTick() {
         if (!db_) return;
         const ULONGLONG now = GetTickCount64();
@@ -939,7 +951,7 @@ private:
         web_.Working(db_->Busy());
         OnlineResult r;
         while (db_->Poll(r)) DbResult(r);
-        ShotTick(now);
+        PhotoTick(now);
     }
     void WebOpened() {
         web_.SetShared(db_->SharedList());
@@ -1021,53 +1033,86 @@ private:
             case A::SignOut: db_->SignOut(); break;
             case A::Remove: db_->Remove(c.id); break;
             case A::AutoSet: db_->SetAutoUpdate(c.id, web_.autoOn()); break;
-            case A::Photo: HSM_LOG("online: photo mode: the menu is hidden; Enter takes it, Esc keeps the last"); break;
-            case A::TakePhoto:
-                shotWait_ = true;
-                shotAt_ = GetTickCount64();
-                shotAfter_ = FileTimeNow();
-                shotSize_ = 0;
-                adapter_.ConsoleCommand("HighResShot 1");
-                HSM_LOG("online: photo: HighResShot 1 asked for");
-                break;
+            case A::Photo: StartPhoto(); break;
             case A::Cancel: db_->Cancel(); web_.WaitDone(); break;
             case A::Me: web_.SetShared(db_->SharedList()); if (db_->SignedIn()) db_->Me(); break;
         }
     }
-    // The screenshot HighResShot writes: waited for until its size stops changing, then cut to the photo.
-    void ShotTick(ULONGLONG now) {
-        if (!shotWait_) return;
-        uint64_t size = 0;
-        const std::wstring f = NewestShot(shotAfter_, size);
-        if (!f.empty() && size > 0 && size == shotSize_) {
-            shotWait_ = false;
-            std::string bytes;
-            if (FILE* h = _wfopen(f.c_str(), L"rb")) {
-                bytes.resize(size_t(size));
-                bytes.resize(fread(bytes.data(), 1, bytes.size(), h));
-                fclose(h);
-            }
-            std::string png = clone::online::ShotToPhoto(bytes);
-            DeleteFileW(f.c_str());   // made only for this
-            if (png.empty()) {
-                HSM_LOG("online: photo: %ls (%llu bytes) could not be read", f.c_str(), (unsigned long long)size);
-                web_.PhotoLeft();
-                web_.Say("The photo could not be read; the last one stays");
-                return;
-            }
-            photoPng_ = std::move(png);
-            web_.PhotoTaken();
-            web_.Say("Photo taken");
-            HSM_LOG("online: photo: taken (%zu bytes)", photoPng_.size());
+    // Take photo: the menu closes (and the game plays on: the game's photo mode does not open on a paused game, which is
+    // why the old hidden-menu shot looked frozen) and the game's own photo mode opens, as its C key does. Each photo taken
+    // there is the share's photo (the newest wins); the game keeps it in its gallery. When photo mode closes, the menu opens
+    // again on the share form.
+    static constexpr ULONGLONG kPhotoOpenWaitMs = 3000, kPhotoWriteWaitMs = 2000, kPhotoReopenMs = 3000, kPhotoPollMs = 250;
+    void StartPhoto() {
+        if (!lobby.Offline()) {   // in a Steam lobby HSMMod owns photo mode (its own rules, unpaused, matches only): C there
+            web_.Say("Take photo works offline: take it before joining a lobby");
+            HSM_LOG("online: photo: not in a Steam lobby (HSMMod owns the game's photo mode there)");
             return;
         }
-        shotSize_ = size;
-        if (now - shotAt_ > kShotWaitMs) {
-            shotWait_ = false;
-            web_.PhotoLeft();
-            web_.Say("The photo could not be taken (no screenshot came); the last one stays");
-            HSM_LOG("online: photo: no screenshot under Saved/Screenshots after %llu s", (unsigned long long)(kShotWaitMs / 1000));
+        UObject* me = adapter_.PlayerWillie(0);
+        const std::string folder = adapter_.PhotoFolder(me);
+        photoDir_ = std::wstring(folder.begin(), folder.end());
+        if (!folder.empty()) HSM_LOG("online: photo: the game's photo folder is its own: %s", folder.c_str());
+        CloseMenu();
+        if (!adapter_.OpenPhotoMode(me)) {
+            HSM_LOG("online: photo: the game's photo mode would not open");
+            OpenMenu(lobby.Offline());
+            web_.Say("The game's photo mode would not open; the last photo stays");
+            return;
         }
+        const ULONGLONG now = GetTickCount64();
+        photoOpen_ = true; photoSeen_ = false; photoGot_ = false; photoBad_ = false;
+        photoAt_ = now; photoCheckAt_ = now + kPhotoPollMs; photoClosedAt_ = 0; photoReopenUntil_ = 0;
+        shotAfter_ = FileTimeNow(); shotSize_ = 0;
+        HSM_LOG("online: photo: the game's photo mode asked for; its shutter takes the share's photo");
+    }
+    void PhotoTick(ULONGLONG now) {
+        if (photoReopenUntil_) {   // the menu again, once the HUD is back
+            if (menu_.open() || now > photoReopenUntil_) {
+                if (!menu_.open()) HSM_LOG("online: photo: the menu could not open again; %s with the menu key", photoGot_ ? "the photo is kept: share it" : "open it");
+                photoReopenUntil_ = 0;
+                return;
+            }
+            OpenMenu(lobby.Offline());
+            if (menu_.open()) {
+                web_.Say(photoGot_ ? "Photo taken"
+                         : photoBad_ ? "The photo could not be read (not an 8-bit PNG?); take another"
+                         : photoSeen_ ? "No photo was taken: Take photo, then the game's shutter" : "The game's photo mode did not open");
+                photoReopenUntil_ = 0;
+            }
+            return;
+        }
+        if (!photoOpen_ || now < photoCheckAt_) return;
+        photoCheckAt_ = now + kPhotoPollMs;
+        uint64_t size = 0;
+        ULONGLONG written = 0;
+        const std::wstring f = NewestShot(shotAfter_, size, written, photoDir_);
+        if (!f.empty() && size > 0 && size == shotSize_) TakeShot(f, size, written);   // written whole: its size held for a poll
+        else shotSize_ = f.empty() ? 0 : size;
+        bool open = false;
+        if (adapter_.PhotoModeOpen(adapter_.PlayerWillie(0), open) && open) { photoSeen_ = true; photoClosedAt_ = 0; return; }
+        if (!photoSeen_ && now - photoAt_ < kPhotoOpenWaitMs) return;   // the game opens it a moment after the call
+        if (!photoClosedAt_) photoClosedAt_ = now;
+        if (!f.empty() && now - photoClosedAt_ < kPhotoWriteWaitMs) return;   // a photo taken as it closed is still being written
+        photoOpen_ = false;
+        HSM_LOG("online: photo: photo mode %s; %s", photoSeen_ ? "closed" : "never opened", photoGot_ ? "a photo is kept for the share" : "no photo came");
+        photoReopenUntil_ = now + kPhotoReopenMs;
+    }
+    void TakeShot(const std::wstring& f, uint64_t size, ULONGLONG written) {
+        shotAfter_ = written;   // the next one must be newer
+        shotSize_ = 0;
+        std::string bytes;
+        if (FILE* h = _wfopen(f.c_str(), L"rb")) {
+            bytes.resize(size_t(size));
+            bytes.resize(fread(bytes.data(), 1, bytes.size(), h));
+            fclose(h);
+        }
+        std::string png = clone::online::ShotToPhoto(bytes);
+        if (png.empty()) { photoBad_ = true; HSM_LOG("online: photo: %ls (%llu bytes) could not be read", f.c_str(), (unsigned long long)size); return; }
+        photoPng_ = std::move(png);
+        photoGot_ = true;
+        web_.PhotoTaken();
+        HSM_LOG("online: photo: taken from %ls (%zu bytes)", f.c_str(), photoPng_.size());
     }
 
     void Apply(clone::MenuChange c) {
@@ -1465,8 +1510,11 @@ private:
     std::map<std::string, std::pair<int64_t, std::string>> photos_;
     std::map<std::string, int64_t> askedPhotos_;
     std::string photoPng_;              // the photo taken for the next Share
-    bool shotWait_ = false;
-    ULONGLONG shotAt_ = 0, shotAfter_ = 0;
+    // Take photo (the game's photo mode): open, seen open, a photo got; when asked, polled, closed, and the menu's reopening.
+    bool photoOpen_ = false, photoSeen_ = false, photoGot_ = false, photoBad_ = false;
+    std::wstring photoDir_;             // the game's custom photo folder, if it has one
+    ULONGLONG photoAt_ = 0, photoCheckAt_ = 0, photoClosedAt_ = 0, photoReopenUntil_ = 0;
+    ULONGLONG shotAfter_ = 0;
     uint64_t shotSize_ = 0;
     // The link with HSMMod: when it was last ticked, Fetch's half as last written, and what the log has said of HSMMod.
     ULONGLONG linkAt_ = 0, menuTailUntil_ = 0;
@@ -1530,7 +1578,8 @@ DWORD WINAPI Main(void*) {
         return false;
     });
     // The menu while Fetch has the game paused (menu_pause=): widgets tick on through a pause, the GameMode does not.
-    if (cfg.menuPause) HookFunctionsMatching([](const std::string& n) { return n == "Tick"; }, [](UObject*, UFunction*, void*) {
+    // Also with online_db=: the game's photo mode (Take photo) pauses the game while Fetch waits for its photo.
+    if (cfg.menuPause || cfg.onlineDb) HookFunctionsMatching([](const std::string& n) { return n == "Tick"; }, [](UObject*, UFunction*, void*) {
         if (g_mod) g_mod->PausedTick();
         return false;
     });

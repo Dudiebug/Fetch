@@ -49,6 +49,7 @@ struct Config {
     bool cutBuild = false;    // clone_build=cut: the clone's Weight cut to 0..1 as before 0.3.0; else its player's (hsm_clone_rules.h CloneBuildWeight)
     bool showMind = false;    // show_mind=: the overlay that shows the clone thinking (its brain keeps a trace of each look)
     bool mindOld = false;     // mind_style=old: 0.5.x's overlay on the left (0.6.1's, top right, by default)
+    bool crouchFix = true;    // crouch_fix=: a Crouch Hold the recorder never saw let go is not played (hsm_clone.h UnstickCrouch)
     bool smoothMouse = true;  // smooth_mouse=: a frame shorter than a recorded sample plays its share of its mouse (hsm_clone.h MouseRest)
     bool mouseScale = true;   // mouse_scale=: a recording of several mouse sensitivities is matched at its common one (Db::MouseRel)
     bool seat = false;        // clone_seat=1: the clone's own fight goes to Clones/seat/<name>.seat.hsmclone (game::SeatRecorder)
@@ -196,6 +197,15 @@ private:
     hsm::clone::LifeScore score_;                      // how this life is going, said when it ends
     bool lifeOpen_ = false;                            // a life is under way and its line not yet said (SayLife)
     bool youDown_ = false;                             // the player went down in this life
+    // fall_log: the game's own fall inputs the moment its Fallen goes on, and the second before (WatchFall)
+    struct FallSnap { uint32_t ms; float crouched, sink, pitch, step, health, tonus; uint32_t buttons; int crouch, rest; };
+    std::vector<FallSnap> fallHist_;
+    uint32_t fallSnapAt_ = 0, fallsSaid_ = 0;
+    bool wasFallen_ = false;
+    // crouch_fix in builds whose Crouch Hold toggles (hsm_clone.h StandUp): no recorded crouch key, a tap to stand
+    hsm::clone::StandUp standUp_;
+    bool crouchFix_ = true;
+    void WatchFall(hsm::game::Adapter& a, hsm::ue::UObject* w, uint32_t now, float pitch, uint32_t buttons, bool locked);
     std::unique_ptr<hsm::clone::Veto> veto_;           // the moves left out with notme_key
     std::wstring vetoPath_;                            // Clones/<name>.notme
     bool lockLogged_ = false;

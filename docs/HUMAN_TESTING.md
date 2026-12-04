@@ -1161,3 +1161,39 @@ step, fight four lives without looking at the log, note which lives felt more li
      recording (`Clones/<you>.hsmclone`) holds only your play. Post the `.seat.hsmclone` and `Fetch.log`.
 326. With `clone_seat=1`, end the fight (leave the level) and fight the clone again. Expected: the same `.seat.hsmclone` grows (play
      goes on its end), and no `clone_seat: ... failed` line.
+
+### Take photo opens the game's photo mode, and a photo is needed to share (after 0.7.2) — PENDING — HUMAN TESTING
+
+Up to 0.7.2, Take photo hid the menu and left the game paused, waiting for Enter, with nothing on screen saying so: it looked frozen,
+and the game's own photo mode (C) does not open on a paused game. Now Take photo opens the game's photo mode itself.
+
+327. Offline, ONLINE > Share one of mine: choose a recording, Keep it updated, then Take photo. Expected: the Fetch menu closes and
+     the game's photo mode opens with its own UI, as C opens it (`online: photo: the game's photo mode asked for`). The game is
+     not frozen: the camera moves as in photo mode.
+328. Take a picture with the game's shutter, then close photo mode (C or Esc). Expected: `online: photo: taken from
+     ...\HalfswordUE5\Screenshots\<date>_<w>x<h>.png (... bytes)`, `online: photo: photo mode closed; a photo is kept for the share`,
+     and the Fetch menu opens again on the share form with "Photo taken" and Take photo showing `taken: again?`. The picture also
+     stays in the game's gallery. Take two pictures before closing: the last one is used.
+329. Take photo, then close photo mode without a picture. Expected: the menu comes back saying "No photo was taken"; Take photo
+     still says `needed`.
+330. Without a photo, press Share it. Expected: nothing is sent; the form says "Take a photo first". With one, Share it works as
+     in step 277 and the tile shows the photo.
+331. In a Steam lobby, Take photo. Expected: the menu stays and says "Take photo works offline" (`online: photo: not in a Steam
+     lobby`); photo mode is not opened (HSMMod owns it there).
+
+### The clone no longer crouches to the floor and falls (crouch_fix, after 0.7.2) — PENDING — HUMAN TESTING
+
+Cause: in game builds 26641406 on, Crouch Hold toggles. A press let go within 0.2 s toggles crouch, and one held longer
+rests the fighter on the floor (standing still) or dives it (moving). The clone played the recording's crouch keys cut where its
+clips change, so it was left crouched or resting with nothing to stand it up, and the game dropped it at full health. In these
+builds the clone now plays no recorded crouch key, and taps crouch once to stand when the game has it crouched or resting while it
+is up. In build 24185754 (where Crouch Hold is held) long holds while the player stood are still left out when the recording loads.
+
+333. Fight a clone (any recording, old or new). Expected: the clone does not sink to the floor and fall at full health. If the game
+     ever has it crouched, `Fetch.log` says `clone: crouch_fix: the game has it crouched while it is up: crouch tapped to stand`
+     and then `clone: crouch_fix: it stands`. Any `clone: fell` line shows `Is Crouched 0` and `Rest 0`, with health below 100 or
+     a hit before it.
+334. Record a few fights and crouch now and then. Expected: you crouch and stand as before; recording is unchanged.
+335. `crouch_fix=0` in `Fetch.ini`. Expected: no `crouch_fix` lines; the recording's crouch keys play as recorded (the clone may
+     crouch and fall as before).
+

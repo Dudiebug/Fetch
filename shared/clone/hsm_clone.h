@@ -457,14 +457,114 @@ private:
     std::vector<Vote> votes_;
 };
 
+// crouch_fix: a Crouch Hold the recorder saw pressed and never saw let go. The recorder keeps a key held from the game's press
+// event to its release event; a release that never reached the player's fighter (a menu had the keys, the fighter changed)
+// left Crouch Hold held for minutes while the player stood (2026-12-03: 30,000 rows of one player's file, at standing height),
+// and the clone played it: crouched until the game dropped it (Willie_BP: Crouched Height at most 60, nearly still). A crouch
+// the player really held stands them low (Height under kStandHeight); a stuck one does not. On the ground (Fallen or Downed)
+// the height tells nothing, and Crouch Hold does nothing to a fallen fighter's height (Root Height takes 35 off for Is
+// Crouched or Fallen alike), while a clone playing it upright crouches. So a run of Crouch Hold at least kStuckCrouchMs long
+// whose rows off the ground stand at least kStuckStandShare of the time, or that is all on the ground, is not played as held.
+// The file is not changed.
+constexpr float kStuckCrouchMs = 2000.f, kStandHeight = .5f, kStuckStandShare = .8f;
+constexpr int kHeightFeature = 11;   // Features: detail::Height, the pelvis over the lower foot in metres
+struct CrouchFix { uint32_t runs = 0; float ms = 0; };
+// samples: the play's, in order; rowAt: each row's first sample, in order; heights: each row's Height; ground: each row's player
+// on the ground (Features kMyFallen or kMyDowned).
+inline CrouchFix UnstickCrouch(Sample* samples, uint32_t count, const uint32_t* rowAt, const float* heights, const uint8_t* ground, uint32_t rows) {
+    constexpr uint32_t bit = 1u << uint32_t(Action::CrouchHold);
+    CrouchFix fix;
+    uint32_t r = 0;
+    for (uint32_t a = 0; a < count;) {
+        if (!(samples[a].buttons & bit)) { ++a; continue; }
+        uint32_t b = a;
+        float ms = 0;
+        while (b < count && (samples[b].buttons & bit)) ms += samples[b++].dtMs;
+        while (r < rows && rowAt[r] < a) ++r;
+        uint32_t in = 0, up = 0, standing = 0;
+        for (uint32_t k = r; k < rows && rowAt[k] < b; ++k) {
+            ++in;
+            if (ground[k]) continue;
+            ++up;
+            if (heights[k] >= kStandHeight) ++standing;
+        }
+        if (ms >= kStuckCrouchMs && in > 0 && float(standing) >= kStuckStandShare * float(up)) {
+            for (uint32_t i = a; i < b; ++i) samples[i].buttons &= ~bit;
+            ++fix.runs; fix.ms += ms;
+        }
+        a = b;
+    }
+    return fix;
+}
+
+// The recorder's side of crouch_fix: Crouch Hold pressed crouches the fighter at once (Willie_BP InpActEvt_Crouch_Hold: Is
+// Crouched, unless its Body Skill is under 0.25), so Crouch Hold held while the fighter has not been crouched for
+// kCrouchUnseenMs is a release the recorder missed (or a press the game did nothing with): Step says to let it go.
+constexpr float kCrouchUnseenMs = 500.f;
+class CrouchCheck {
+public:
+    bool Step(bool held, bool crouched, float dtMs) {
+        ms_ = held && !crouched ? ms_ + dtMs : 0.f;
+        if (ms_ < kCrouchUnseenMs) return false;
+        ms_ = 0;
+        return true;
+    }
+private:
+    float ms_ = 0;
+};
+
+// crouch_fix, builds 26641406 on (Willie_BP InpActEvt_Crouch Hold, the field Is Crouched??): Crouch Hold is no longer held.
+// A press let go within 0.2 s toggles Is Crouched??; one held past 0.2 s (at once after a jump: Dolphin Dive Interval) rests
+// the fighter on the floor (Rest, Is Crouched?? on) when it stands still, or dives it (Dolphin Dive) when it moves. A recording's
+// crouch keys, cut where its clips change, play as such presses: a tap leaves the clone crouched and nothing taps it up again, and
+// a hold rests or dives it. Crouched or resting and nearly still, it drops (Crouched Height at most 60..85), at full health.
+// So in these builds StandUp plays no crouch key from the recording. When the game has the clone crouched or resting while it is
+// up for kStandWaitMs, it taps Crouch Hold for one frame (the press clears Rest, the release toggles crouch off), at most
+// kStandTries times, then waits kStandBackOffMs (a ceiling over it keeps it crouched). A frame is far under 0.2 s.
+constexpr uint32_t kCrouchBits = (1u << uint32_t(Action::CrouchHold)) | (1u << uint32_t(Action::CrouchKey));
+constexpr float kStandWaitMs = 600.f, kStandBackOffMs = 5000.f;
+constexpr uint32_t kStandTries = 3;
+class StandUp {
+public:
+    // buttons: what the clone would play. crouched: Is Crouched?? or Rest. hold: the clone is down (fallen, knocked out, downed)
+    // or a press now would rest or dive it (Dolphin Dive Interval). The buttons to play.
+    uint32_t Step(uint32_t buttons, bool crouched, bool hold, float dtMs) {
+        buttons &= ~kCrouchBits;
+        tapped_ = stood_ = false;
+        if (tapping_) { tapping_ = false; return buttons; }   // the release: one frame after the press
+        if (!crouched) {
+            if (tries_) { stood_ = true; ++stoodUp; }
+            tries_ = 0; waitMs_ = 0;
+            return buttons;
+        }
+        if (hold) { waitMs_ = 0; return buttons; }
+        waitMs_ += dtMs;
+        if (waitMs_ < (tries_ >= kStandTries ? kStandBackOffMs : kStandWaitMs)) return buttons;
+        if (tries_ >= kStandTries) tries_ = 0;
+        waitMs_ = 0; ++tries_; ++taps; tapping_ = tapped_ = true;
+        return buttons | (1u << uint32_t(Action::CrouchHold));
+    }
+    bool tapped() const { return tapped_; }   // this Step pressed
+    bool stood() const { return stood_; }     // this Step saw it stand after its taps
+    uint32_t tries() const { return tries_; }
+    uint32_t taps = 0, stoodUp = 0;           // this life
+private:
+    float waitMs_ = 0;
+    uint32_t tries_ = 0;
+    bool tapping_ = false, tapped_ = false, stood_ = false;
+};
+
 class Db {
 public:
+    // crouch_fix (UnstickCrouch): on unless turned off before Load.
+    void SetCrouchFix(bool on) { crouchFixOn_ = on; }
+    const CrouchFix& crouchFix() const { return crouchFix_; }
     // false: not a clone file of this version, or no play in it. A bad or cut block ends the reading; what came before stands.
     // Everything played is forced within what a player's input can be.
     bool Load(const uint8_t* data, size_t size) {
         rows_ = 0; armourUnread_ = 0; feats_.clear(); hot_.clear(); starts_.clear(); samples_.clear(); name_.clear(); kit_.clear(); events_.clear(); blockStart_.clear(); blockKnown_.clear(); out_.clear(); leftOut_.fill(0); pain_.clear();
         blockLook_.clear(); keys_.clear(); presses_.clear(); sources_.clear(); blockSource_.clear(); seen_.clear(); seenRows_ = 0;
-        blockRel_.clear(); relLow_ = relHigh_ = 1;
+        blockRel_.clear(); relLow_ = relHigh_ = 1; crouchFix_ = CrouchFix{};
         // Whose play each Play block is: the Name in effect when it loads. A merged file has each source's Name before its play
         // (hsm_clone_merge.h); a Name with no play after it (the merged name, a rename) starts no source.
         std::string nameNow;
@@ -565,6 +665,15 @@ public:
         closePlay();
         rows_ = uint32_t(starts_.size());
         seen_.resize(rows_);
+        if (crouchFixOn_ && !samples_.empty()) {   // over the whole play: a hold that runs on from one block into the next is one run
+            std::vector<float> height(rows_);
+            std::vector<uint8_t> ground(rows_);
+            for (uint32_t i = 0; i < rows_; ++i) {
+                const float* f = &feats_[size_t(i) * kFeatures];
+                height[i] = f[kHeightFeature]; ground[i] = f[kMyFallen] > .5f || f[kMyDowned] > .5f ? 1 : 0;
+            }
+            crouchFix_ = UnstickCrouch(samples_.data(), uint32_t(samples_.size()), starts_.data(), height.data(), ground.data(), rows_);
+        }
         ForgetUnreadArmour();
         GuessLooks();
         ScaleMouse();
@@ -1042,6 +1151,8 @@ private:
         samples_.back().end = 1;   // play never runs on into the next block
         return true;
     }
+    bool crouchFixOn_ = true;
+    CrouchFix crouchFix_;
     uint32_t rows_ = 0;
     std::string name_;
     std::vector<uint8_t> kit_;

@@ -7,11 +7,12 @@
 //           shown; Down past the last row loads the next page.
 //   Card    one listing: Get it, Like, Report..., and on one's own Keep it updated and Remove.
 //   Report  four reasons.
-//   Share   recording, name, description, tags, Keep it updated, Take photo, Share.
+//   Share   recording, name, description, tags, Keep it updated, Take photo, Share. A photo is needed to share.
 //   Tags    the fixed tags, three at most.
 //   Trim    "this recording is over 100 MB: share it without its oldest fights?"
 //   Wait    sign-in in the browser, or anything else under way; Esc cancels.
-// Photo mode (photo()): the menu hides, Enter takes the shot, Esc keeps the last one.
+// Take photo (OnlineAct::Photo): the game side closes the menu and opens the game's own photo mode (its C key); a photo
+// taken there comes back through PhotoTaken, and the menu opens again on this page when photo mode closes.
 #pragma once
 #include <algorithm>
 #include <cstdint>
@@ -37,7 +38,7 @@ enum class OnlineView : uint8_t { Browse, Card, Report, Share, Tags, Trim, Wait,
 
 // What the game side is asked to do; the details are read from the menu (card(), share(), reason()).
 enum class OnlineAct : uint8_t {
-    None, List, More, Open, Get, Like, Report, Share, TrimYes, SignIn, SignOut, Remove, AutoSet, Photo, TakePhoto, Cancel, Me,
+    None, List, More, Open, Get, Like, Report, Share, TrimYes, SignIn, SignOut, Remove, AutoSet, Photo, Cancel, Me,
 };
 
 struct Tile {
@@ -96,7 +97,6 @@ public:
 
     OnlineView view() const { return view_; }
     bool typing() const { return entry_.on(); }
-    bool photo() const { return photoMode_; }
     bool signedIn() const { return signedIn_; }
     const std::string& note() const { return note_; }
     void Say(std::string s) { note_ = std::move(s); }
@@ -137,8 +137,7 @@ public:
         back_ = view_ == OnlineView::Wait ? back_ : view_;
         Go(OnlineView::Wait);
     }
-    void PhotoTaken() { form_.photo = true; photoMode_ = false; }
-    void PhotoLeft() { photoMode_ = false; }
+    void PhotoTaken() { form_.photo = true; }
     void SameAs(const std::string& sameAs) { form_.replace = sameAs; }   // "already yours": the next Share updates it
     void ShareDone() { form_ = ShareForm{}; Go(OnlineView::Browse); }
 
@@ -174,18 +173,10 @@ public:
         return OnlineAct::None;
     }
 
-    // Photo mode: Enter takes it, Esc keeps the last one.
-    OnlineAct PhotoKey(MenuKey k) {
-        if (!photoMode_) return OnlineAct::None;
-        if (k == MenuKey::Enter) return OnlineAct::TakePhoto;
-        if (k == MenuKey::Close) { photoMode_ = false; return OnlineAct::None; }
-        return OnlineAct::None;
-    }
-
     // A key on the tab (not Tab or Shift+Tab, which the menu takes). Esc on Browse closes the menu (closes = true).
     OnlineAct Key(MenuKey k, const std::vector<std::string>& recordings, bool& closes) {
         closes = false;
-        if (entry_.on() || photoMode_ || k == MenuKey::None) return OnlineAct::None;
+        if (entry_.on() || k == MenuKey::None) return OnlineAct::None;
         note_.clear();
         wasArmed_ = removeArmed_; removeArmed_ = false;
         recordings_ = &recordings;
@@ -217,7 +208,7 @@ public:
         return OpenCard();
     }
     OnlineAct ClickLine(int i, const std::vector<std::string>& recordings) {
-        if (view_ == OnlineView::Browse || i < 0 || i >= LineCount() || photoMode_) return OnlineAct::None;
+        if (view_ == OnlineView::Browse || i < 0 || i >= LineCount()) return OnlineAct::None;
         note_.clear();
         recordings_ = &recordings;
         wasArmed_ = removeArmed_ && i + ListFirst() == line_; removeArmed_ = false;
@@ -475,13 +466,12 @@ private:
                 if (enter || side) form_.autoUpdate = !form_.autoUpdate;
                 return OnlineAct::None;
             case LPhoto:
-                if (!enter) return OnlineAct::None;
-                photoMode_ = true;
-                return OnlineAct::Photo;
+                return enter ? OnlineAct::Photo : OnlineAct::None;
             case LShare:
                 if (!enter) return OnlineAct::None;
                 if (form_.recording.empty()) { note_ = "Choose a recording first"; return OnlineAct::None; }
                 if (form_.name.empty()) { note_ = "Give it a name first"; return OnlineAct::None; }
+                if (!form_.photo) { note_ = "Take a photo first: Take photo opens the game's photo mode"; return OnlineAct::None; }
                 if (busy_) { note_ = "Wait for what is under way to finish"; return OnlineAct::None; }
                 return OnlineAct::Share;
             case LBack:
@@ -574,8 +564,8 @@ private:
         p.lines.push_back(Make("Tags", tags.empty() ? "none" : tags, line_ == LTags, LineKind::Choice, false, true, "Three at most"));
         p.lines.push_back(Make("Keep it updated", "", line_ == LAuto, LineKind::Toggle, form_.autoUpdate, true,
                                "Shares it again as your recording grows (every 6 hours at most)"));
-        p.lines.push_back(Make("Take photo", form_.photo ? "taken: again?" : "none", line_ == LPhoto, LineKind::Button, false, true,
-                               "The menu hides; aim the camera at your fighter, Enter takes it, Esc keeps the last one"));
+        p.lines.push_back(Make("Take photo", form_.photo ? "taken: again?" : "needed", line_ == LPhoto, LineKind::Button, false, true,
+                               "Opens the game's photo mode: take a picture of your fighter there, then close it to come back"));
         p.lines.push_back(Make(form_.replace.empty() ? "Share it" : "Update it", busy_ ? "wait..." : "", line_ == LShare));
         p.lines.push_back(Make("Back", "", line_ == LBack));
     }
@@ -605,7 +595,7 @@ private:
     OnlineView view_ = OnlineView::Browse, back_ = OnlineView::Browse;
     int cur_ = 0, top_ = 0, tool_ = 0, line_ = 0, field_ = LName;
     bool onTools_ = false, listed_ = false, loading_ = false, more_ = false, signedIn_ = false, busy_ = false;
-    bool photoMode_ = false, removeArmed_ = false, wasArmed_ = false, autoOn_ = false;
+    bool removeArmed_ = false, wasArmed_ = false, autoOn_ = false;
     std::string sort_ = "new", note_, reason_, busyText_, trimText_;
     std::vector<Card> cards_;
     std::vector<Shared> shared_;

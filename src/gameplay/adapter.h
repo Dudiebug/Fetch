@@ -232,6 +232,13 @@ public:
     void SetGamePaused(bool paused);
     // World time back to normal speed (slow motion and photo mode change it on one machine only). True if it was not 1.
     bool ResetTimeDilation();
+    // The game's own photo mode (Willie_BP.BPC_PhotoMode, what its C key opens): OpenPhotoMode opens it as that key does
+    // (false: no component or the call failed); PhotoModeOpen reads BPC_PhotoMode.bIsUsingPhotoMode (false: not readable).
+    bool OpenPhotoMode(ue::UObject* willie);
+    bool PhotoModeOpen(ue::UObject* willie, bool& open);
+    // BPC_PhotoMode.CustomScreenshotFolderPath when bUseCustomScreenshotFolder is on: where its shutter writes instead of
+    // ProjectDir/Screenshots/ (empty: the default, or not readable). As the game keeps it: may be relative to the exe.
+    std::string PhotoFolder(ue::UObject* willie);
     void ConsoleCommand(const std::string& command);      // KismetSystemLibrary.ExecuteConsoleCommand                                 // GI_Settings.Free Mode Activated (false = Progression)
     bool IsDead(ue::UObject* willie);
     ue::UObject* FighterOf(ue::UObject* actor);            // the Willie an actor belongs to (itself, a held weapon, worn armor)

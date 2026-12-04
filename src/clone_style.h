@@ -67,6 +67,7 @@ public:
     void Tick(Adapter& adapter, ue::UObject* me, ue::UObject* clone, bool fightLevel, bool online, bool paused, float dt, const std::string& name);
     // Fetch.ini record_clones=: whether play while a clone is in the fight is recorded. Game thread.
     void SetRecordClones(bool on) { recordClones_ = on; }
+    void SetCrouchFix(bool on) { crouchFix_ = on; }   // crouch_fix=: a Crouch Hold the game is not crouching for is let go
     // The menu's record switch: off writes what is kept and stops; on starts again (the same file). Game thread.
     void SetOn(bool on);
     // The menu's Record to: what is kept goes into the file it was going to; the next play goes into the one of the name the next
@@ -108,6 +109,9 @@ private:
     uint8_t forged_[2] = {}, foeForged_[2] = {};
     FighterRig rig_, foeRig_;
     InputCapture input_;
+    hsm::clone::CrouchCheck crouchCheck_;
+    bool crouchFix_ = true;
+    int crouchLetGo_ = 0;
     clone::Collector collector_;
     std::vector<uint8_t> kit_;
     bool live_ = false;

@@ -543,6 +543,16 @@ void StyleRecorder::Tick(Adapter& adapter, UObject* me, UObject* clone, bool fig
     }
     Hook(adapter, me);
     me_ = me;
+    bool toggles = false;   // 26641406 on: Crouch Hold toggles, and a held one rests or dives the fighter, never crouching it as held
+    if (crouchFix_ && !GetBool(me, "Is Crouched??", toggles)) {   // crouch_fix, build 24185754: a Crouch Hold the game is not crouching for is let go (hsm_clone.h CrouchCheck)
+        VitalsMsg v{};
+        const bool held = (input_.buttons() & (1u << uint32_t(Action::CrouchHold))) != 0;
+        if (held && adapter.ReadVitals(me, 0, v) && crouchCheck_.Step(true, (v.state & kVitalsStateCrouched) != 0, dt * 1000.f)) {
+            input_.OnAction(Action::CrouchHold, false);
+            if (crouchLetGo_++ < 5) HSM_LOG("clone: crouch_fix: Crouch Hold was held with your fighter standing for %.1f s: its release never came, so it is let go",
+                                           double(clone::kCrouchUnseenMs) / 1000.0);
+        } else if (!held) crouchCheck_.Step(false, false, 0);
+    }
     const InputFrame f = input_.Take(0);
     const double now = SteadyMs();
     if (now >= nextFoeMs_) { nextFoeMs_ = now + kFindFoeMs; FindFoe(adapter, me, online); }

@@ -31,6 +31,7 @@ void ClonePlayer::Load(const Config& cfg) {
     targetLogged_ = false;
     cloneWeapon_ = cfg.cloneWeapon;
     cutBuild_ = cfg.cutBuild;
+    crouchFix_ = cfg.crouchFix;   // a model's clone too
     const std::wstring base = game::CloneFileBase(cfg.clone);
     if (base.empty()) { HSM_LOG("%s: nothing in Clones/ to fight", Tag()); return; }
     std::vector<uint8_t> bytes;
@@ -49,7 +50,11 @@ void ClonePlayer::Load(const Config& cfg) {
         if (game::ReadRecordingFile(file_, bytes)) fileBytes_ = size;
         else if (!game::ReadPackFile(base + L".hsmpack", bytes)) return;
         db_.SetScaleMouse(cfg.mouseScale);
+        db_.SetCrouchFix(cfg.crouchFix);
         haveReplay = db_.Load(bytes.data(), bytes.size());
+        if (haveReplay && db_.crouchFix().runs)
+            HSM_LOG("%s: crouch_fix: %u Crouch Hold presses held %.0f s in all while the player stood are not played (held "
+                    "upright, they crouch the clone; crouch_fix=0 plays them)", Tag(), db_.crouchFix().runs, db_.crouchFix().ms / 1000.0);
         if (!haveReplay) HSM_LOG("%s: the recording was refused: not a clone file of this version, or nothing played in it", Tag());
         else if (db_.MouseRelLow() != 1.f || db_.MouseRelHigh() != 1.f)
             HSM_LOG("%s: mouse_scale: its play was recorded at mouse sensitivities from %.2f to %.2f times the one most of it has; "
@@ -481,6 +486,7 @@ void ClonePlayer::BeginLife(UObject* lockFrom, uint32_t now) {
     path_.clear(); pathAt_ = 0; pathSaid_ = -1;
     score_ = clone::LifeScore{};
     lifeOpen_ = true; youDown_ = false;
+    fallHist_.clear(); fallSnapAt_ = fallsSaid_ = 0; wasFallen_ = false; standUp_ = {};
     // The camera lock turns at the player's own Lock On Strength: the clone's fighter has none (KeepRemoteFighter).
     const double* strength = lockFrom ? Field<double>(lockFrom, "Lock on Strength") : nullptr;
     const float lock = strength && *strength > 0 ? float(*strength) : clone::kLockStrength;
@@ -625,12 +631,70 @@ void ClonePlayer::Play(Adapter& a, B& brain, game::FightWatch& watch, UObject* m
     if (o.look.known()) { sens = o.look.sens; invert = o.look.invert; }
     InputFrame f;
     f.seq = ++seq_; f.clientTimeMs = now; f.buttons = o.buttons; f.controlYaw = o.yaw; f.controlPitch = o.pitch; f.axes = o.axes;
+    bool crouched = false, rest = false, dive = false;
+    if (crouchFix_ && GetBool(w, "Is Crouched??", crouched)) {   // a build whose Crouch Hold toggles (hsm_clone.h StandUp)
+        GetBool(w, "Rest", rest); GetBool(w, "Dolphin Dive Interval", dive);
+        VitalsMsg v{};
+        const bool down = a.ReadVitals(w, 0, v) && clone::VitalsDown(v);
+        f.buttons = standUp_.Step(o.buttons, crouched || rest, down || dive, dt * 1000.f);
+        if (standUp_.tapped() && standUp_.taps <= 20)
+            HSM_LOG("%s: crouch_fix: the game has it %s while it is up: crouch tapped to stand (try %u, %.1f s into life %u)", Tag(),
+                    crouched && rest ? "crouched and resting" : rest ? "resting" : "crouched", standUp_.tries(), (now - cameAt_) / 1000.0, life_);
+        if (standUp_.stood() && standUp_.stoodUp <= 20) HSM_LOG("%s: crouch_fix: it stands", Tag());
+    }
     f.axes[clone::kTurn] = std::clamp(o.axes[clone::kTurn] * sens, -kAxisLimit, kAxisLimit);
     f.axes[clone::kLook] = std::clamp(o.axes[clone::kLook] * (invert ? -sens : sens), -kAxisLimit, kAxisLimit);
     input_.Receive(f);
     Drive(a, w, dt);
-    if (seat_) seat_->Tick(a, w, me, clone::Played{dt * 1000.f, o.axes, o.buttons, o.yaw, o.pitch}, clone::MakeLook(sens, invert),
+    WatchFall(a, w, now, o.pitch, f.buttons, replay_ && replay_->look().locked);
+    if (seat_) seat_->Tick(a, w, me, clone::Played{dt * 1000.f, o.axes, f.buttons, o.yaw, o.pitch}, clone::MakeLook(sens, invert),
                            watch.cover(clone::kMe), watch.cover(clone::kFoe));
+}
+
+// fall_log: the clone "crouches to the floor and falls for no reason" (2026-12-03). The game drops a fighter (Willie_BP
+// ExecuteUbergraph, W:18755) when its Crouched Height over its scale is at most 60..85 (by Fallen Rate) while it is nearly
+// still, or when it is slow and its tonus + consciousness is 75 or less, a knee gives (Kneel Falling) or it gives up. Crouched
+// Height follows Root Height (W:18700): 85, less 35 crouched, up to 45 a hand reaching low with nothing to grab, the low-HP
+// sink, the upper body's tilt and Bend Down On Attack (which looking down lets grow). So when Fallen goes on, this says each
+// of those, and the second before every 100 ms, so the log shows which of them took it down.
+void ClonePlayer::WatchFall(Adapter&, UObject* w, uint32_t now, float pitch, uint32_t buttons, bool locked) {
+    if (!w) return;
+    const auto d = [w](const char* n) { const double* p = Field<double>(w, n); return p ? float(*p) : std::nanf(""); };
+    const auto b = [w](const char* n) { bool v = false; return GetBool(w, n, v) ? (v ? 1 : 0) : -1; };
+    const auto step = [w]() { const FVector* v = Field<FVector>(w, "Movement Dislocation"); return v ? float(std::sqrt(v->x * v->x + v->y * v->y + v->z * v->z)) : std::nanf(""); };
+    const auto crouch = [&b]() { const int v = b("Is Crouched??"); return v >= 0 ? v : b("Is Crouched"); };   // 26641406 on, then 24185754
+    const float tonus = d("All Body Tonus") + d("Consciousness");
+    if (now >= fallSnapAt_) {
+        fallSnapAt_ = now + 100;
+        fallHist_.push_back({now, d("Crouched Height"), d("Root Height Low HP"), pitch, step(), d("Health"), tonus, buttons, crouch(), b("Rest")});
+        if (fallHist_.size() > 11) fallHist_.erase(fallHist_.begin());
+    }
+    bool fallen = false;
+    if (!GetBool(w, "Fallen", fallen)) return;
+    const bool rose = fallen && !wasFallen_;
+    wasFallen_ = fallen;
+    if (!rose || fallsSaid_ >= 20) return;   // 20 a life at most: one on the ground getting up and falling again says enough
+    ++fallsSaid_;
+    const FVector* scale = Field<FVector>(w, "Character Scale (Set in BP)");
+    const float sx = scale && scale->x > 0 ? float(scale->x) : 1.f;
+    const float ch = d("Crouched Height");
+    HSM_LOG("%s: fell (the game's Fallen on) %.1f s into life %u: Crouched Height %.0f (/scale %.3f = %.0f; the game drops it at <= %.0f, Fallen Rate %.2f), "
+            "Root Height %.0f, low-HP sink %.0f, Bend Down On Attack %.0f, upper tilt %.0f, Is Crouched %d, Rest %d, Dolphin Dive %d, armour lowering R %d L %d, Give Up %d, kneel falling R %d L %d, "
+            "tonus+consciousness %.0f, health %.0f, constraint power %.2f, step %.0f, get up %.2f, grab R %.2f (found %d) L %.2f (found %d), guarding %d, "
+            "camera pitch %.0f (locked %d), keys %x, Muscle Rate %.2f",
+            Tag(), (now - cameAt_) / 1000.0, life_, ch, sx, ch / sx, 60 + 25 * std::clamp(d("Fallen Rate"), 0.f, 1.f), d("Fallen Rate"),
+            d("Root Height"), d("Root Height Low HP"), d("Bend Down On Attack"), d("Upper Tilt Upright"), crouch(), b("Rest"), b("Dolphin Dive"),
+            b("Putting Armor on R Hand Lower"), b("Putting Armor on L Hand Lower"), b("Give Up"),
+            b("R Kneel Falling"), b("L Kneel Falling"), tonus, d("Health"), d("Root Linear Constraint Power"), step(), d("Get Up Rate"),
+            d("Grab R Rate"), b("Grab R Found"), d("Grab L Rate"), b("Grab L Found"), b("Any_Guarding"), double(pitch), locked ? 1 : 0, buttons, d("Muscle Rate"));
+    std::string h;
+    char one[120];
+    for (const FallSnap& s : fallHist_) {
+        std::snprintf(one, sizeof one, " | -%.1fs ch %.0f sink %.0f pitch %.0f step %.0f hp %.0f t+c %.0f keys %x crouch %d rest %d", (now - s.ms) / 1000.0, double(s.crouched),
+                      double(s.sink), double(s.pitch), double(s.step), double(s.health), double(s.tonus), s.buttons, s.crouch, s.rest);
+        h += one;
+    }
+    HSM_LOG("%s: fell: the second before%s", Tag(), h.c_str());
 }
 
 // The clone has looked: the life's score, and with look_log=1 a line.
