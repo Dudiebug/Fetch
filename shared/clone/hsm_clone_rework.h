@@ -674,6 +674,7 @@ public:
     // The last time the weapon left the clone's hand, said once ("" when it has not since the last call), and how many times.
     std::string TakeLoss() { std::string s; s.swap(lost_); return s; }
     uint32_t losses() const { return losses_; }
+    uint32_t jolts() const { return jolts_; }   // combat_looks: looks again this life on a grab, a stuck hand or a clash
     // What the life line adds for keep_weapon and clone_intent: "" with both off.
     std::string LifeNote() const {
         std::string out;

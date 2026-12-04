@@ -550,9 +550,52 @@ Willie_BP's Aim Vector check) and for telling builds apart.
 
 With `clone_seat=1` the clone's own fight is recorded as the recorder keeps a player's, with the clone as "me" and the player as
 its foe: what the clone played (its axes before the sensitivity, its buttons, its camera), both fighters' rows and the Seen rows,
-to `Clones/seat/<name>.seat.hsmclone`, `<name>` being the recording it plays. There are no events (a second FightWatch would hook
-the game twice) and no kit. It is never mixed into the player's recording and is not in the menu's list. The lab reads it as any
-recording, to compare what the clone did with what its player did in the same spots. Off by default.
+to `Clones/seat/<name>.seat.hsmclone`, `<name>` being the recording it plays. No kit. It is never mixed into the player's
+recording and is not in the menu's list. The lab reads it as any recording, to compare what the clone did with what its player did
+in the same spots. Off by default.
+
+After 0.7.4-beta1 it also keeps the events of the clone's fight (kicks, grabs, thrusts, clashes, falls, deaths, hits, strikes,
+parries and the damage read off both fighters' health), as its own watch reads them for `combat_looks`, in the same Events, More
+and Later blocks the player's recorder writes: no new block kind, so every Fetch reads the file as before (an older one skips no
+more than it skips in a player's recording). A seat file from before has only what the recorder reads off health (damage, cuts,
+giving up); `tools/lab_compare.py` says so and shows the rest as n/a. Fight for me
+(the pilot) keeps its own file, `<name>-pilot.seat.hsmclone`, so a clone of the same recording in the fight never writes into the
+same one. With `blind_ab=` set, each side has its own file, `<name>[-pilot]-<key>-off` and `-on`, so each side is held against
+the player apart; a side that never played a life writes nothing, and both files are written out whenever the fighter leaves.
+
+### The lab gauntlet (`lab_gauntlet=`, after 0.7.4-beta1)
+
+For testing settings in the game's own physics, which the offline lab has none of (no mouse limit, no falls, no camera lock, no
+clashes or grabs): unattended rounds of Fight for me, one after another, each round's figures in a row of `Fetch.gauntlet.csv`
+beside `Fetch.ini`. It is for testers, so it has no menu row: offline, in a fight, with the menu shut, the arrow keys **Up Up Down
+Down Left Right Left Right**, each within 2 s of the one before (the menu's arrows, pressed slowly, never make it; the menu being
+open resets it), start `lab_gauntlet=` rounds (40 by default; at most 1000; `0` turns the code off). A line at the top of the
+screen says `LAB GAUNTLET: 12/40 - F8 stops`. `pilot_key` (F8) or the code again stops it and gives the fighter back. It needs a
+recording to play (`pilot_clone=`, else yours) and one of Fetch's keys set (the keys are read with the menu's).
+
+While it runs, Fight for me plays with `pilot_rounds=next` whatever the setting, keeps `blind_ab=` (Fight for me otherwise plays
+without it) and records its fight as `clone_seat=1` does, and its lives go on from round to round, so `blind_ab`'s two sides take
+turns across the rounds as a clone's lives do. Its foe is the clone while one is in (`clone=`), else the game's fighters: set
+`clone=0` for rounds against the game's own. Each round ends the game's way (the win declared, or given up when down; the
+next-fight menu clicked) and its row is written once Fight for me has let go of the body, so a won round's life is never missed and
+a lost one's never counted twice. It stops by itself, with the rows so far kept, when the last round is done, when the game ends
+the run (Progression's reward or tavern after a loss: run it in a mode where a loss leads to the next fight), when a round's end
+brings no next level in 20 s, when one round lasts 10 minutes (those two count game time only: a menu left open pauses them), in
+a Steam lobby, or when Fight for me stops for another reason. A round stopped by F8 or the code gets no row. `Fetch.log` says each
+round's figures and why it stopped (`lab_gauntlet: ...`).
+
+`Fetch.gauntlet.csv` (`shared/clone/hsm_clone_gauntlet.h`): `run` (the gauntlet's start time; runs append to one file),
+`round`, `side` (`off`, `on`, empty without `blind_ab`), `won`, `duration_s`, `dmg_dealt`, `dmg_taken` (body parts' worth),
+`self_falls` (falls with more than 80 health), `disarms` (times its weapon left its hand), `axis_dropped` (mouse past the game's
+limit let go), `avg_move_ms`, `cam_lock_pct`, `in_reach_pct`, `jolts` (`combat_looks` looks again) and `pick_cost`.
+
+`tools/lab_compare.py HUMAN.hsmclone SEAT.hsmclone [SEAT2.hsmclone]` puts the player's recording beside one seat file, or beside
+both of `blind_ab`'s: strength (kills, damage dealt and taken an hour and their ratio, self-falls an hour) and style (kicks,
+grabs of the foe, thrusts and clashes an hour; sprint, crouch keys and W/S/A/D as shares of the time; where its blows landed;
+the mouse's 90th percentile over 125 ms windows, times the sensitivity it was played at, so a 133 Hz recording and a 60 Hz clone
+compare like for like), each with its ratio to the player's, and a style distance (the mean |ln| of those ratios: 0 is the same).
+`--csv Fetch.gauntlet.csv [--run RUN]` sums the newest run (or the one named) by side: rounds, won, damage ratio, and the rest
+of the columns a round or weighted by time.
 
 **What a recording covers.** As a clone loads, `Fetch.log` says what its recording has to go by:
 
@@ -834,7 +877,11 @@ a `.hsmpack`, so `pack=1` packs only the ones that are not.
 ## The rework
 
 The replay clone is being reworked in parts. The rule is unchanged: what it plays is the player's own recorded input. What
-changes is how the moment to play from is chosen, and where the camera points. Each part is a key in `Fetch.ini`. **From 0.6.2,
+changes is how the moment to play from is chosen, and where the camera points. The fidelity goal is **style-faithful competence**,
+not 1:1 frame-for-frame input reproduction: the clone should fight *in the spirit* of the player's recorded habits (spacing,
+aggression, weapon and stance choices, swing cadence, kick/grab/thrust rate, mouse intensity, and human-like margin of error) while
+adapting to the live fight. Offline held-out `J/F1` is a regression guardrail against style drift, not a veto on changes that
+improve live combat and match the player's behavioral distribution in game (`blind_ab` and life stats). Each part is a key in `Fetch.ini`. **From 0.6.2,
 `rework=1`, `event_looks=1` and `clone_intent=1` are on by default**; the other parts are off unless you set them. `rework=0`,
 `event_looks=0` and `clone_intent=0` give the clone as it played before the rework (a unit test holds it to that, frame for frame).
 A `Fetch.ini` that already says `rework=0` (written by 0.2.0 to 0.6.1) keeps it off.
@@ -1258,6 +1305,7 @@ take:
 | `foe_windup=` | Off unless set (0 to 1, from 0.7.4). The clone reads its foe's wind-up as a fighter does: a hand raised over the shoulder, drawn back, or thrust out, else neutral (`shared/clone/hsm_clone_windup.h`). Recordings from Fetch 0.7.1 on keep where the player's foe's arms were at each moment (the Seen block's version 2); moments of another wind-up than the clone's foe's now cost up to 1 + this times as much, so a raised arm is answered as the player answered one. A recording from before 0.7.1 has none and plays as before (`Fetch.log` says so). Its thresholds come from the body's proportions, not from recordings: none on the lab's machine has the arms, so it is off until `blind_ab=foe_windup` says. The life line counts looks by the foe's wind-up (`foe_windup: looks with the foe neutral N, raised N, ...`). |
 | `situ_weights=1` | Off unless 1. In reach, with you down, or when it is hurt, what matters there counts more. |
 | `clone_seat=1` | Off unless 1. The clone's own fight is recorded to `Clones/seat/<name>.seat.hsmclone` ([The clone's own fight](#the-clones-own-fight-clone_seat1-071-on)). |
+| `lab_gauntlet=40` | The rounds the lab gauntlet's arrow-key code starts (after 0.7.4-beta1; [The lab gauntlet](#the-lab-gauntlet-lab_gauntlet-after-074-beta1)). `0`: the code does nothing. |
 
 `tip_aim` now also works while `clone_lock` holds the camera: its turn adds to the lock's. The search for the closest moment reads
 a packed copy of the features it weighs, 1.3 to 1.5 times faster on the three test recordings, and picks the same moments to the bit.

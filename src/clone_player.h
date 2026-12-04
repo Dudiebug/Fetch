@@ -54,6 +54,7 @@ struct Config {
     bool crouchFix = true;    // crouch_fix=: a Crouch Hold the recorder never saw let go is not played (hsm_clone.h UnstickCrouch)
     bool smoothMouse = true;  // smooth_mouse=: a frame shorter than a recorded sample plays its share of its mouse (hsm_clone.h MouseRest)
     bool mouseScale = true;   // mouse_scale=: a recording of several mouse sensitivities is matched at its common one (Db::MouseRel)
+    int labGauntlet = 40;     // lab_gauntlet=: the rounds the arrow-key code starts (hsm_clone_gauntlet.h); 0: the code does nothing
     bool seat = false;        // clone_seat=1: the clone's own fight goes to Clones/seat/<name>.seat.hsmclone (game::SeatRecorder)
     hsm::clone::Rework rework;   // the rework's settings, each its own key (hsm_clone_rework.h ReadRework); all off: the clone as it was
     std::string blindAb;      // blind_ab=<a rework key>: each life of the clone has that part on or off, and only the log says which
@@ -80,6 +81,12 @@ struct LifeResult {
     uint32_t seq = 0, life = 0, moves = 0;
     float seconds = 0, dealt = 0, taken = 0, armed = 0, reach = 0;   // armed, reach: shares of the life, 0 to 1
     std::string who, how;   // the recording's name; how the life ended
+    // For the lab gauntlet (hsm_clone_gauntlet.h GauntletLife): blind_ab's side (-1 none); falls at more than kSelfFallHp; times its
+    // weapon left its hand; looks again on a grab, a stuck hand or a clash; mouse past the game's limit let go; shares of the life
+    // with the camera locked; its looks' mean pick cost.
+    int side = -1;
+    uint32_t selfFalls = 0, disarms = 0, jolts = 0;
+    float axisDropped = 0, locked = 0, pickCost = 0;
 };
 
 // Fetch's game time (ms): wall time less the spans the menu paused the game (menu_pause=). Game thread.
@@ -115,10 +122,14 @@ public:
     // kMe), read before the brain looks; its sink calls Event.
     void Tick(hsm::game::Adapter& a, bool mayFight, float dt, hsm::game::FightWatch& watch);
     // An event of the clone's fight, as it happens: a model of version 4 hears it (ModelBrain::Event). Game thread.
-    void Event(const hsm::clone::FightEvent& e) { if (modelBrain_) modelBrain_->Event(e); else if (replay_) replay_->Event(e); }
+    void Event(const hsm::clone::FightEvent& e) {
+        if (modelBrain_) modelBrain_->Event(e); else if (replay_) replay_->Event(e);
+        if (seat_) seat_->Note(e);
+    }
     bool watching() const { return watching_; }
     // Its fight is read when a model hears events or the replay's combat_looks is on (it jolts on a grab, a stuck hand, a clash).
-    bool WantsEvents() const { return (modelBrain_ && model_.hearsEvents()) || (!modelBrain_ && replay_ && replay_->rework().combatLooks); }   // the clone's fight is being read: a hit now is its
+    // clone_seat=1 keeps them in its file too.
+    bool WantsEvents() const { return (modelBrain_ && model_.hearsEvents()) || (!modelBrain_ && replay_ && replay_->rework().combatLooks) || seat_; }   // the clone's fight is being read: a hit now is its
     // The menu (game thread). Despawn takes the clone out of the fight; the next tick brings a new one (when there is a brain).
     void Despawn(hsm::game::Adapter& a);
     void SetDuel(bool on) { duel_ = on; }
@@ -204,7 +215,7 @@ private:
     // fall_log: the game's own fall inputs the moment its Fallen goes on, and the second before (WatchFall)
     struct FallSnap { uint32_t ms; float crouched, sink, pitch, step, health, tonus; uint32_t buttons; int crouch, rest; };
     std::vector<FallSnap> fallHist_;
-    uint32_t fallSnapAt_ = 0, fallsSaid_ = 0;
+    uint32_t fallSnapAt_ = 0, fallsSaid_ = 0, selfFalls_ = 0;   // selfFalls_: this life's falls at more than kSelfFallHp
     bool wasFallen_ = false;
     // crouch_fix in builds whose Crouch Hold toggles (hsm_clone.h StandUp): no recorded crouch key, a tap to stand
     hsm::clone::StandUp standUp_;
@@ -219,7 +230,9 @@ private:
     std::vector<uint8_t> kit_;   // the player's, when it passes
     std::string name_;           // the clone's, from its file
     std::wstring file_;          // Clones/<name>.hsmclone
-    std::unique_ptr<hsm::game::SeatRecorder> seat_;   // clone_seat=1
+    // clone_seat=1: one file, or with blind_ab one for each side (hsm_clone_gauntlet.h SeatStem); seat_: this life's.
+    std::unique_ptr<hsm::game::SeatRecorder> seats_[2];
+    hsm::game::SeatRecorder* seat_ = nullptr;
     long long fileBytes_ = -1;   // its size as it was read (reload=)
     hsm::ue::UObject* fighter_ = nullptr;
     int32_t fighterIndex_ = -1;

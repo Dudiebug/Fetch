@@ -1,5 +1,6 @@
 #include "clone_player.h"
 #include "clone/hsm_clone_cover.h"
+#include "clone/hsm_clone_gauntlet.h"
 #include "clone/hsm_fetch_menu.h"
 #include "clone/hsm_pilot.h"
 #include "clone_style.h"
@@ -40,11 +41,10 @@ void ClonePlayer::Load(const Config& cfg) {
     // Replay is the standard: the recording is read first, and a model only when brain=model asks for it or there is no
     // recording to play. Neither file is read when it will not be used (a recording is big).
     file_ = base + L".hsmclone";
-    if (cfg.seat) {   // clone_seat=1: named after the recording it plays
+    std::string seatStem;   // clone_seat=1: named after the recording it plays (the recorders are made once blind_ab is known)
+    if (cfg.seat) {
         const size_t slash = base.find_last_of(L"\\/");
-        std::string stem;
-        for (wchar_t c : base.substr(slash == std::wstring::npos ? 0 : slash + 1)) stem += c < 128 ? char(c) : '_';
-        seat_ = std::make_unique<game::SeatRecorder>(stem);
+        for (wchar_t c : base.substr(slash == std::wstring::npos ? 0 : slash + 1)) seatStem += c < 128 ? char(c) : '_';
     }
     const auto readReplay = [&] {
         const long long size = game::FileBytes(file_);   // before the read: play written while it reads is read again next time
@@ -181,6 +181,14 @@ void ClonePlayer::Load(const Config& cfg) {
             if (lookLog_ && _ftelli64(lookLog_) == 0) std::fputs(clone::LookLogHeader(), lookLog_);
             HSM_LOG("%s: look_log=1: %s", Tag(), lookLog_ ? "each look of the clone goes to Fetch.looks.csv" : "Fetch.looks.csv could not be opened; no look log");
         }
+    }
+    if (cfg.seat) {
+        // A pilot's file is its own (a clone of the same recording keeps another), and with blind_ab each side has one, so the
+        // lab compares each side with the player (hsm_clone_gauntlet.h SeatStem). A side that never plays a life writes no file.
+        const bool pilot = role_ == Role::Pilot;
+        if (blindKey_.empty()) seats_[0] = std::make_unique<game::SeatRecorder>(clone::SeatStem(seatStem, pilot, "", -1));
+        else for (int i = 0; i < 2; ++i) seats_[i] = std::make_unique<game::SeatRecorder>(clone::SeatStem(seatStem, pilot, blindKey_, i));
+        seat_ = seats_[0].get();
     }
     HSM_LOG("%s: smooth_mouse=%d: %s", Tag(), cfg.smoothMouse ? 1 : 0, cfg.smoothMouse ? "each frame plays its share of the recorded mouse" : "the mouse plays a whole recorded sample at a time");
     SetMind(cfg.showMind);
@@ -347,6 +355,12 @@ void ClonePlayer::SayLife(const char* how) {
     r.armed = score_.ms ? float(score_.armedMs) / float(score_.ms) : 0.f;
     r.reach = score_.ms ? float(score_.reachMs) / float(score_.ms) : 0.f;
     r.who = name_; r.how = how;
+    r.side = side_; r.selfFalls = selfFalls_;
+    r.locked = score_.ms > 0 ? score_.lockedMs / score_.ms : 0.f;
+    r.pickCost = score_.looks ? score_.costSum / float(score_.looks) : 0.f;
+    r.axisDropped = float(carry_[0].dropped() + carry_[1].dropped());
+    r.disarms = replay_ ? replay_->losses() : 0;
+    r.jolts = replay_ ? replay_->jolts() : 0;
     if (!replay_) return;
     HSM_LOG("%s: %s (%s)%s", Tag(), score_.Line(life_, replay_->hands().moves(), replay_->chooser().on()).c_str(), how, replay_->LifeNote().c_str());
     if (replay_->rework().axisCarry && carry_[0].over() + carry_[1].over() > 0)
@@ -365,7 +379,7 @@ void ClonePlayer::SayLife(const char* how) {
 
 void ClonePlayer::Forget() {
     if (fighter_) SayLife(youDown_ ? "you went down, then the fight ended" : "the fight ended with it standing");
-    if (seat_) { seat_->Break(); seat_->Flush(); }
+    for (auto& s : seats_) if (s) { s->Break(); s->Flush(); }   // both sides' files, not only this life's
     fighter_ = nullptr; fighterIndex_ = -1;
     rig_.Unbind(); foeRig_.Unbind();
     input_.ReleaseAll();
@@ -504,11 +518,15 @@ void ClonePlayer::BeginLife(UObject* lockFrom, uint32_t now) {
     if (!sides_[0]) return;
     side_ = blindKey_.empty() ? -1 : clone::BlindSide(blindSeed_, life_) ? 1 : 0;
     replay_ = sides_[side_ > 0 ? 1 : 0].get();
+    if (seats_[1]) {   // blind_ab with clone_seat: this life goes to its side's file
+        if (seat_) { seat_->Break(); seat_->Flush(); }
+        seat_ = seats_[side_ > 0 ? 1 : 0].get();
+    }
     ++life_; cameAt_ = lookedAt_ = now; loggedLook_ = 0; looseThere_ = false; looseAt_ = 0; edgeAt_ = 0; edgeSaid_ = -2;
     path_.clear(); pathAt_ = 0; pathSaid_ = -1;
     score_ = clone::LifeScore{};
     lifeOpen_ = true; youDown_ = false;
-    fallHist_.clear(); fallSnapAt_ = fallsSaid_ = 0; wasFallen_ = false; standUp_ = {}; balance_.Reset();
+    fallHist_.clear(); fallSnapAt_ = fallsSaid_ = selfFalls_ = 0; wasFallen_ = false; standUp_ = {}; balance_.Reset();
     // The camera lock turns at the player's own Lock On Strength: the clone's fighter has none (KeepRemoteFighter).
     const double* strength = lockFrom ? Field<double>(lockFrom, "Lock on Strength") : nullptr;
     const float lock = strength && *strength > 0 ? float(*strength) : clone::kLockStrength;
@@ -742,6 +760,7 @@ void ClonePlayer::WatchFall(Adapter&, UObject* w, uint32_t now, float pitch, uin
     if (!GetBool(w, "Fallen", fallen)) return;
     const bool rose = fallen && !wasFallen_;
     wasFallen_ = fallen;
+    if (rose && clone::SelfFall(d("Health"))) ++selfFalls_;   // no blow took it down (the gauntlet's self_falls); before the log's cap
     if (!rose || fallsSaid_ >= 20) return;   // 20 a life at most: one on the ground getting up and falling again says enough
     ++fallsSaid_;
     const FVector* scale = Field<FVector>(w, "Character Scale (Set in BP)");

@@ -4,6 +4,7 @@
 #include <windows.h>
 #include "clone_player.h"
 #include "clone_style.h"
+#include "clone/hsm_clone_gauntlet.h"
 #include "clone/hsm_clone_merge.h"
 #include "clone/hsm_clone_reload.h"
 #include "clone/hsm_clone_rules.h"
@@ -21,6 +22,7 @@
 #include "win_guard.h"
 #include "ui/clone_overlay.h"
 #include "ui/fetch_menu.h"
+#include "ui/gauntlet_hud.h"
 #include "ui/life_card.h"
 #include "ue/engine.h"
 #include "ue/hook.h"
@@ -28,6 +30,7 @@
 #include <array>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -212,6 +215,10 @@ constexpr char kDefaultIni[] =
     "; std_weights=1: what it matches on is weighed by how much each thing varies in your recording.\r\n"
     "; situ_weights=1: in reach, with you down, or when it is hurt, what matters there counts more.\r\n"
     "; clone_seat=1: the clone's own fight is recorded too, to Clones/seat/<name>.seat.hsmclone (for study; never mixed into yours).\r\n"
+    "; lab_gauntlet=40: for testing settings, not play. Offline in a fight, with the menu shut, the arrow keys Up Up Down Down Left\r\n"
+    "; Right Left Right (each within 2 s) start that many rounds of Fetch fighting for you, one after another, each round's figures\r\n"
+    "; going to Fetch.gauntlet.csv, with blind_ab= if set and the fight recorded to Clones/seat/. The code again, or pilot_key, stops\r\n"
+    "; it. tools/lab_compare.py reads both. 0: the code does nothing.\r\n"
     "; notme_key=<a key, such as F7>: press it when the replay clone does something you would not. The move it is playing stops\r\n"
     "; and is never played again. The list is kept in Clones/<name>.notme; delete that file to take it all back. 0: no key.\r\n"
     "notme_key=0\r\n";
@@ -466,6 +473,7 @@ Config LoadConfig() {
     c.balanceGuard = ReadIni(ini, L"balance_guard", L"1") != "0";
     c.mouseScale = ReadIni(ini, L"mouse_scale", L"1") != "0";
     c.seat = ReadIni(ini, L"clone_seat", L"0") == "1";
+    c.labGauntlet = clone::GauntletRounds(std::atoi(ReadIni(ini, L"lab_gauntlet", L"40").c_str()));
     c.rework = clone::ReadRework([&](const char* key) { return ReadIni(ini, std::wstring(key, key + std::strlen(key)).c_str(), L""); });
     c.blindAb = clone::Lower(ReadIni(ini, L"blind_ab", L""));
     if (c.blindAb == "0") c.blindAb.clear();
@@ -589,7 +597,12 @@ public:
             pilotBack_ = pilot_.roundOver() && fightLevel_;
             pilotBackUntil_ = GetTickCount64() + kPilotBackMs;
             if (pilot_.roundOver() && !fightLevel_) HSM_LOG("pilot: rounds: no fight in this level: your fighter is yours");
+            const bool gauntletRound = gauntlet_.on() && pilot_.roundOver();
             pilot_.Stop(adapter_, pilotBack_ ? "the next round's level" : "the level changed");
+            if (gauntlet_.on()) {   // lab_gauntlet: the round's row, after Stop said the life a win leaves open
+                if (gauntletRound) GauntletRow(clone::GauntletWhy::Round, !fightLevel_ ? "the next level is no fight" : nullptr);
+                else StopGauntlet("the level changed before the round ended");
+            }
             if (fightLevel_) GameKeysRead();
             hire_.LevelChanged(adapter_);
             if (clone::IsMenuLevel(level_)) adapter_.MenuInputBack();   // the menus' cursor, if the Fetch menu ever held the keys
@@ -638,6 +651,7 @@ public:
         if (!player_->watching()) cloneWatch_.Pause();
         MenuTick(offline);
         PilotTick(offline, dt);
+        GauntletTick(offline, dt);
         hire_.Tick(adapter_, cfg_, name_, offline, fightLevel_, dt);
         settings_.hireStatus = hire_.Status();
         MindTick(offline);
@@ -802,7 +816,8 @@ private:
     }
 
     // Fetch fights for you (pilot_key=, the menu's Fight for me). by: what asked, for the log.
-    void StartPilot(bool offline, const char* by) {
+    // lab: the lab gauntlet's (Pilot::Start), with its rounds going on to the next.
+    void StartPilot(bool offline, const char* by, bool lab = false) {
         clone::PilotAsk ask;
         ask.offline = offline;
         ask.fightLevel = fightLevel_;
@@ -811,7 +826,9 @@ private:
         ask.youAlive = me && !adapter_.IsDead(me);
         ask.recording = RecordingThere(cfg_.pilotClone.empty() ? name_ : cfg_.pilotClone);
         clone::PilotWhy why = clone::PilotWhy::Ok;
-        if (!pilot_.Start(adapter_, cfg_, name_, ask, why)) {
+        Config c = cfg_;
+        if (lab) c.pilotRounds = uint8_t(clone::PilotRounds::Next);
+        if (!pilot_.Start(adapter_, c, name_, ask, why, lab)) {
             if (why != clone::PilotWhy::Ok) HSM_LOG("pilot: cannot start (%s): %s", by, clone::PilotWhyText(why));
         } else {
             pilot_.SetMind(cfg_.showMind);
@@ -827,7 +844,7 @@ private:
                 HSM_LOG("pilot: rounds: the next round did not come in time: your fighter is yours");
             } else if (me && !adapter_.IsDead(me) && !menu_.open()) {
                 pilotBack_ = false;
-                StartPilot(offline, "the next round");
+                StartPilot(offline, "the next round", gauntlet_.on());
             }
         }
         PilotKeys k;
@@ -868,6 +885,101 @@ private:
         LifeSeenCheck(pilotSeen_, &pilot_, pilot_.lastLife(), "FETCH FOR YOU");
         LifeSeenCheck(hireSeen_, &hire_, hire_.lastLife(), "HIRED FETCH");
         ui::LifeCardTick(cfg_.lifeCard && !menu_.open() && GetTickCount64() < cardUntil_, card_);
+        ui::GauntletHudTick(gauntlet_.on() && !menu_.open(), gauntlet_.on() ? gauntlet_.Status(cfg_.pilotKey ? clone::MenuKeyName(cfg_.pilotKey) : std::string()) : std::string());
+    }
+
+    // ---- lab_gauntlet (hsm_clone_gauntlet.h) ----
+    static clone::GauntletLife GauntletLifeOf(const LifeResult& r) {
+        clone::GauntletLife l;
+        l.life = r.life; l.moves = r.moves; l.selfFalls = r.selfFalls; l.disarms = r.disarms; l.jolts = r.jolts; l.side = r.side;
+        l.seconds = r.seconds; l.dealt = r.dealt; l.taken = r.taken; l.axisDropped = r.axisDropped;
+        l.lockedShare = r.locked; l.reachShare = r.reach; l.pickCost = r.pickCost;
+        return l;
+    }
+    // The pilot's lives said since the last look: a loss's when it goes down, a win's only once Stop has let go of its body.
+    void GauntletDrain() { if (const LifeResult* r = pilot_.lastLife()) gauntletTally_.Add(GauntletLifeOf(*r)); }
+
+    // The code, offline in a fight with the menu shut: on, or off again.
+    void GauntletCode(bool offline) {
+        if (!cfg_.labGauntlet || menu_.open() || Typing()) { if (menu_.open()) cheat_.Reset(); return; }
+        const ULONGLONG now = GetTickCount64();
+        bool got = false;
+        for (const auto& [vk, arrow] : {std::pair<int, clone::Arrow>{VK_UP, clone::Arrow::Up}, {VK_DOWN, clone::Arrow::Down},
+                                        {VK_LEFT, clone::Arrow::Left}, {VK_RIGHT, clone::Arrow::Right}})
+            if (keys_.Pressed(vk)) got = cheat_.Feed(arrow, now) || got;
+        if (!got) return;
+        if (gauntlet_.on()) { StopGauntlet("the code again"); return; }
+        StartGauntlet(offline);
+    }
+
+    void StartGauntlet(bool offline) {
+        if (!offline || !fightLevel_) { HSM_LOG("lab_gauntlet: not here: it runs offline, in a fight"); return; }
+        const std::string who = cfg_.pilotClone.empty() ? name_ : cfg_.pilotClone;
+        if (!RecordingThere(who)) { HSM_LOG("lab_gauntlet: no recording of %s to fight with (pilot_clone= chooses one)", who.c_str()); return; }
+        if (pilot_.on()) pilot_.Stop(adapter_, "the lab gauntlet takes over");
+        SYSTEMTIME t{};
+        GetLocalTime(&t);
+        char run[32];
+        std::snprintf(run, sizeof run, "%04u%02u%02u-%02u%02u%02u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+        gauntletRun_ = run;
+        const std::wstring path = ModFilePath(L"Fetch.gauntlet.csv");
+        gauntletCsv_ = _wfopen(path.c_str(), L"ab");
+        if (gauntletCsv_ && _ftelli64(gauntletCsv_) == 0) { const std::string h = clone::GauntletCsvHeader(); std::fwrite(h.data(), 1, h.size(), gauntletCsv_); }
+        gauntlet_.Start(cfg_.labGauntlet);
+        gauntletTally_.Reset();
+        if (const LifeResult* r = pilot_.lastLife()) gauntletTally_.Skip(r->life);   // Fight for me's lives before: not the gauntlet's
+        gauntletWatch_.Reset();
+        pilotBack_ = false;
+        StartPilot(offline, "the lab gauntlet", true);
+        if (!pilot_.on()) { StopGauntlet("Fetch could not fight for you (the pilot line above says why)"); return; }
+        HSM_LOG("lab_gauntlet: on (run %s): %u rounds of %s fighting for you, pilot_rounds=next, blind_ab=%s, clone_seat on (Clones/seat/); "
+                "a row a round to Fetch.gauntlet.csv%s. %s or the code again stops it", run, gauntlet_.target(), who.c_str(),
+                cfg_.blindAb.empty() ? "(none)" : cfg_.blindAb.c_str(), gauntletCsv_ ? "" : " (it could not be opened: the rows go to this log only)",
+                cfg_.pilotKey ? clone::MenuKeyName(cfg_.pilotKey).c_str() : "the code");
+    }
+
+    // A round is over: the pilot let go (its open life said), the row written. last: why the gauntlet ends here too (null: it goes
+    // on unless that was the last round).
+    void GauntletRow(clone::GauntletWhy why, const char* last) {
+        pilot_.Stop(adapter_, "the lab gauntlet's round ended");
+        GauntletDrain();
+        const clone::GauntletRound r = gauntletTally_.Take(gauntlet_.current(), pilot_.roundWon());
+        const std::string row = clone::GauntletCsvRow(gauntletRun_, r);
+        if (gauntletCsv_) { std::fwrite(row.data(), 1, row.size(), gauntletCsv_); std::fflush(gauntletCsv_); }
+        HSM_LOG("lab_gauntlet: round %u of %u (%s): %s, %u li%s, %.0f s, dealt %.1f took %.1f, self-falls %u, cam locked %.0f%%, moves %.0f ms",
+                r.round, gauntlet_.target(), clone::GauntletWhyText(why), r.won ? "won" : "not won", r.lives, r.lives == 1 ? "fe" : "ves",
+                double(r.seconds), double(r.dealt), double(r.taken), r.selfFalls, double(r.camLockPct), double(r.avgMoveMs));
+        gauntletWatch_.Reset();
+        if (gauntlet_.RoundDone()) { StopGauntlet("all its rounds are done"); return; }
+        if (last) StopGauntlet(last);
+    }
+
+    // why: for the log. The round under way, if any, gets no row: it did not end.
+    void StopGauntlet(const char* why) {
+        if (!gauntlet_.on()) return;
+        const uint32_t done = gauntlet_.done();
+        gauntlet_.Stop();
+        pilotBack_ = false;
+        if (pilot_.on()) pilot_.Stop(adapter_, "the lab gauntlet stopped");
+        if (gauntletCsv_) { std::fclose(gauntletCsv_); gauntletCsv_ = nullptr; }
+        cheat_.Reset();
+        settings_.pilot = pilot_.on();
+        HSM_LOG("lab_gauntlet: off (%s): %u of %u rounds in Fetch.gauntlet.csv (run %s); your fighter is yours", why, done, gauntlet_.target(), gauntletRun_.c_str());
+    }
+
+    // Each tick while on: lives said, and the rounds' ends the level change does not bring (hsm_clone_gauntlet.h GauntletWatch).
+    void GauntletTick(bool offline, float dt) {
+        if (!gauntlet_.on()) return;
+        if (!offline) { StopGauntlet("a Steam lobby"); return; }
+        GauntletDrain();
+        if (!pilot_.on() && !pilotBack_) { StopGauntlet("Fetch stopped fighting for you (the pilot lines above say why)"); return; }
+        clone::GauntletSeen seen;
+        seen.over = pilot_.on() && pilot_.roundOver();
+        seen.runOver = pilot_.on() && pilot_.runOver();
+        seen.paused = menu_.open() || menuPaused_ || adapter_.PauseMenuOpen() || !pilot_.on();   // between rounds: the next level's wait is pilotBack_'s
+        const clone::GauntletStep st = gauntletWatch_.Step(seen, dt);
+        if (st.what == clone::GauntletDo::Wait) return;
+        GauntletRow(st.why, st.what == clone::GauntletDo::RowStop ? clone::GauntletWhyText(st.why) : nullptr);
     }
 
     // by: what turned it, to say in the log (null: the menu, which says so itself).
@@ -904,9 +1016,11 @@ private:
         // Fetch fights for you, or gives your fighter back: not with the menu open (its row does it there).
         if (cfg_.pilotKey && !menu_.open() && !Typing() && keys_.Pressed(cfg_.pilotKey)) {
             pilotBack_ = false;
-            if (pilot_.on()) pilot_.Stop(adapter_, "its key");
+            if (gauntlet_.on()) StopGauntlet("pilot_key");
+            else if (pilot_.on()) pilot_.Stop(adapter_, "its key");
             else StartPilot(offline, "its key");
         }
+        GauntletCode(offline);   // lab_gauntlet's arrow-key code
         // "That is not me", offline, with no menu open.
         if (cfg_.notMeKey && offline && !menu_.open() && !Typing() && keys_.Pressed(cfg_.notMeKey)) player_->NotMe();
         // The overlay's key, offline, but not while a name is typed.
@@ -1508,6 +1622,12 @@ private:
     bool pilotWanted_ = false;          // the menu's Fight for me: it starts as the menu closes
     std::vector<clone::GameKey> gameKeys_;   // the game's own keys (GameKeysRead), for the KEYS tab
     bool gameKeysRead_ = false;
+    clone::CheatCode cheat_;            // lab_gauntlet: the arrow-key code
+    clone::Gauntlet gauntlet_;
+    clone::GauntletTally gauntletTally_;
+    clone::GauntletWatch gauntletWatch_;
+    std::string gauntletRun_;           // its start time, the CSV's run column
+    FILE* gauntletCsv_ = nullptr;       // Fetch.gauntlet.csv while it runs
     bool pilotBack_ = false;            // pilot_rounds=: it starts again once the next round's fighter is in
     uint64_t pilotBackUntil_ = 0;
     static constexpr uint64_t kPilotBackMs = 120000;   // ...or not at all, if no fighter comes in this long after the level

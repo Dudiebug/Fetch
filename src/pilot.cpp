@@ -69,7 +69,7 @@ void Pilot::Hook(Adapter& a, UObject* me) {
             a.Bindings().size() - kept, kept);
 }
 
-bool Pilot::Start(Adapter& a, const Config& cfg, const std::string& own, const clone::PilotAsk& ask, clone::PilotWhy& why) {
+bool Pilot::Start(Adapter& a, const Config& cfg, const std::string& own, const clone::PilotAsk& ask, clone::PilotWhy& why, bool lab) {
     (void)a;
     why = clone::PilotMayStart(ask);
     if (why != clone::PilotWhy::Ok) return false;
@@ -78,7 +78,9 @@ bool Pilot::Start(Adapter& a, const Config& cfg, const std::string& own, const c
     name_ = cfg.pilotClone.empty() ? own : cfg.pilotClone;
     Config c = cfg;
     c.clone = name_;
-    c.blindAb.clear();
+    if (!lab) c.blindAb.clear();
+    else c.seat = true;
+    lab_ = lab;
     c.lookLog = false;
     c.brain = clone::BrainSetting::Auto;
     on_ = true; readySaid_ = false;
@@ -93,7 +95,7 @@ bool Pilot::Start(Adapter& a, const Config& cfg, const std::string& own, const c
     views_.Start(cfg.pilotView);
     SetRounds(cfg.pilotRounds);
     steps_.Reset();
-    roundsDt_ = 0; menuSaid_ = false;
+    roundsDt_ = 0; menuSaid_ = false; wonSeen_ = runOver_ = false;
     camKeys_.clear();
     for (const auto& [vk, what] : {std::pair<int, const char*>{cfg.viewKey, "first person or orbit"}, {cfg.targetKey, "its foe or you"},
                                    {cfg.freeKey, "free flight"}})
@@ -207,6 +209,7 @@ void Pilot::Tick(Adapter& a, UObject* gameMode, UObject* me, UObject* clone, boo
     if (loading_ && loadDone_.load(std::memory_order_acquire)) {
         loader_.join();
         loading_ = false;
+        if (lab_ && player_ && loaded_->ready()) loaded_->Continue(*player_);   // the gauntlet's lives go on across its rounds
         player_ = std::move(loaded_);
         player_->SetMind(mind_);
         if (on_ && !player_->ready()) {
@@ -248,6 +251,8 @@ void Pilot::Rounds(Adapter& a, UObject* gameMode, UObject* me, float dt) {
     clone::RoundSeen seen;
     a.ReadRound(gameMode, me, false, seen);
     if (steps_.holding() || seen.won || seen.youDead || !seen.youStanding) a.ReadRound(gameMode, me, true, seen);
+    wonSeen_ = wonSeen_ || seen.won;
+    runOver_ = seen.nextMenu && !seen.nextIsNext;   // as of this read (the gauntlet waits for it to hold: GauntletWatch)
     switch (steps_.Step(rounds_, seen, step)) {
         case clone::RoundDo::Press:
             TalkKey(a, me, true);

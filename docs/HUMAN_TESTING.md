@@ -1288,3 +1288,36 @@ read off its turns. Send `Fetch.log` after each step.
      gone and it plays as before.
 358. A recording from before pre12 whose load line says `... read off its turns` (a guessed sensitivity): fight it 3 rounds.
      Expected: its fast flicks play whole; the life lines' `mouse samples past the game's limit: N` is lower than on 0.7.3.
+
+### The lab gauntlet and lab_compare (after 0.7.4-beta1) — PENDING — HUMAN TESTING
+
+For testers: unattended rounds of Fight for me with their figures in `Fetch.gauntlet.csv`, started by an arrow-key code, and
+`tools/lab_compare.py` to hold the Fetch's own fight (`Clones/seat/`) against its player's recording (docs/CLONE.md, "The lab
+gauntlet"). Use a mode where a loss leads to the next fight; `clone=0` for rounds against the game's own fighters. Send
+`Fetch.log`, `Fetch.gauntlet.csv` and the files in `Clones/seat/` after each step.
+
+359. Offline in a fight, menu shut: Up Up Down Down Left Right Left Right. Expected: Fight for me starts, the line
+     `LAB GAUNTLET: 1/40 - F8 stops` shows at the top, and the log says `lab_gauntlet: on (run ...)`.
+360. The same keys with a pause of 3 s or more between two of them: nothing starts. With the menu open the arrows move in the
+     menu and the gauntlet never starts.
+361. `lab_gauntlet=3`: let it run. Expected: three rounds, the line counting 1/3, 2/3, 3/3, a `lab_gauntlet: round N of 3` line
+     after each, then `lab_gauntlet: off (all its rounds are done)` and your fighter back. `Fetch.gauntlet.csv` has a header and
+     three rows of one run, `won` 1 for the rounds it won.
+362. Start it again and press F8 mid-round. Expected: it stops at once (`off (pilot_key)`), that round has no row, your fighter
+     is yours. Start it again and enter the code again: the same, `off (the code again)`.
+363. Open the game's pause menu, or Fetch's, for 30 s in a round that has ended: the gauntlet goes on when it closes (no
+     `no next level came in 20 s`).
+364. Progression: lose a round. Expected: `off (the game ended the run ...)` with the rows so far kept.
+365. `blind_ab=anticipation` (or any rework key), `lab_gauntlet=8`. Expected: the CSV's `side` column is `off` and `on` about
+     four times each; `Clones/seat/` gets `<name>-pilot-anticipation-off.seat.hsmclone` and `-on`; a side that never played writes
+     no file. Stop one run with F8 in round 1 (one side only played): only that side's file, and `tools/hsmclone.py info` reads it
+     whole. Stop another with F8 after both sides played: both files are whole (nothing lost from the side not playing then).
+366. `python tools/lab_compare.py Clones/<name>.hsmclone Clones/seat/<name>-pilot-<key>-off.seat.hsmclone Clones/seat/<name>-pilot-<key>-on.seat.hsmclone`
+     prints a table with kicks, grabs, clashes and self-falls filled in for the seat files (not n/a), and a style distance for each
+     side. `python tools/lab_compare.py --csv Fetch.gauntlet.csv` prints the newest run by side.
+367. The acceptance figures of step 351 read off a 10-round gauntlet's CSV: `axis_dropped` 0 or near it, `avg_move_ms` 500 to 800,
+     `cam_lock_pct` above 90 for a recording made with the lock on, `jolts` above 0 in rounds with clashes, `self_falls` 0.
+     Report each as met or not, with its numbers.
+368. With `clone_seat=1` and a clone in while Fight for me also plays the same recording: the clone's file and the pilot's
+     (`<name>-pilot.seat.hsmclone`) are both written, `tools/hsmclone.py info` reads each with its events, and neither has the
+     other's play in it.

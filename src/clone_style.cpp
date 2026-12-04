@@ -661,7 +661,7 @@ bool SeatRecorder::Open() {
         size_ = (long long)(first.size());
         writer_->Post(path_, std::move(first), false);
     }
-    HSM_LOG("clone_seat: the clone's own fight goes to Clones/seat/%s.seat.hsmclone (its inputs, both fighters, what it sees; no events)", stem.c_str());
+    HSM_LOG("clone_seat: the clone's own fight goes to Clones/seat/%s.seat.hsmclone (its inputs, both fighters, what it sees, its fight's events)", stem.c_str());
     return true;
 }
 

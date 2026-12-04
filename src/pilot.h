@@ -32,7 +32,10 @@ public:
     bool holds() const { return on_; }
     // Start: the recording is read (pilot_clone=, else `own`), and plays your fighter once it is in. False, with why, when it
     // cannot start now (hsm_pilot.h PilotMayStart).
-    bool Start(hsm::game::Adapter& a, const Config& cfg, const std::string& own, const hsm::clone::PilotAsk& ask, hsm::clone::PilotWhy& why);
+    // lab: the lab gauntlet's (hsm_clone_gauntlet.h): blind_ab= is kept (else the pilot plays without it), clone_seat is on, and
+    // its lives go on from the round before's (ClonePlayer::Continue), so blind_ab's sides take turns across the rounds.
+    bool Start(hsm::game::Adapter& a, const Config& cfg, const std::string& own, const hsm::clone::PilotAsk& ask, hsm::clone::PilotWhy& why,
+               bool lab = false);
     // Your fighter back, its view and settings as they were. how: why, for the log.
     void Stop(hsm::game::Adapter& a, const char* how);
     // Per tick. me: your fighter; clone: the clone's fighter (null: none in). keys: the camera's, read by the caller only while
@@ -47,6 +50,11 @@ public:
     std::string Describe() const;
     // pilot_rounds= (hsm_pilot.h PilotRounds), changed from the menu while it is on.
     void SetRounds(uint8_t mode) { rounds_ = hsm::clone::PilotRounds(mode < hsm::clone::kPilotRoundsCount ? mode : 0); }
+    uint8_t rounds() const { return uint8_t(rounds_); }
+    // This round: the game said it was won (Match Won) and it was not given up; the next-fight menu offers no next fight (the
+    // reward or the tavern: the game has ended the run), as of the last look at the game's screens.
+    bool roundWon() const { return wonSeen_ && !steps_.gaveUp(); }
+    bool runOver() const { return runOver_; }
     // The round ended while it fought for you, with pilot_rounds= on: it fights the next level's round too.
     bool roundOver() const { return on_ && rounds_ != hsm::clone::PilotRounds::Off && steps_.over(); }
 private:
@@ -79,6 +87,8 @@ private:
     std::string camKeys_;   // the camera's keys, for the log ("V first person or orbit, C its foe or you, X free flight")
     float roundsDt_ = 0;
     bool menuSaid_ = false;
+    bool wonSeen_ = false, runOver_ = false;
+    bool lab_ = false;   // Start's lab
 };
 
 // The recording a name plays (Clones/<name>.hsmclone, .hsmpack or .hsmmodel) is there.
