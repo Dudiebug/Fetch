@@ -201,6 +201,8 @@ constexpr char kDefaultIni[] =
     "; the game's aim target as the game would have put it there, so a fast swing reaches as far as yours did.\r\n"
     "; keep_guard=1 (on unless set to 0): where the clone cuts from a moment with its guard up to one that raises it again at\r\n"
     "; once, the guard is held over the cut, so the game sees no double press (a thrust you never made) and no let-go.\r\n"
+    "; splice_guards=1 (on unless set to 0, with keep_guard): at a cut, no second guard press within 0.5 s of the last (a\r\n"
+    "; thrust), no two-handed weapon let go by one hand just after a cut, and Swap Hands only from where you pressed it.\r\n"
     "; mouse_scale=1 (on unless set to 0): a recording made at more than one mouse sensitivity is matched at one of them.\r\n"
     "; combat_looks=1 (on unless set to 0): when the clone is grabbed, a hand of its gets stuck or blades meet, it looks again\r\n"
     "; at once, and lets go of a swing it was holding to its end.\r\n"

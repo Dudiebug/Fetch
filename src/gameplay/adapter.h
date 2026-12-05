@@ -77,11 +77,9 @@ public:
     // widgets are only searched for a moment after Esc or a pause, and then at most four times a second.
     bool PauseMenuOpen();
     // The pause menu widget PauseMenuOpen found (nullptr: none on screen).
-    ue::UObject* PauseMenu();
     // Closes the pause menu the way its Continue button does (that button's click handler, found by name on the widget's
     // class); when none is found or the menu stays up, removes it, unpauses and gives the game its input back. True when
     // the menu is gone.
-    bool ContinueFromPauseMenu();
     // Game-and-UI input with the mouse cursor shown, so the pause menu can be clicked (the game's own menus do the same).
     void ShowPauseCursor();
     // A menu level loaded after the mod took the cursor: game-and-UI input, cursor shown, as ShowPauseCursor. Leaving a
@@ -102,13 +100,11 @@ public:
     bool TraceLine(const ue::FVector& start, const ue::FVector& end, const std::vector<ue::UObject*>& ignore, ue::FVector* impact,
                    std::string* hitName);
     // Where the player's camera is (the game's, or our follow camera while spectating); false when there is none.
-    bool CameraLocation(ue::FVector& out);
     // The actors a fighter carries or wears: weapons (held and sheathed), quiver, feet and fists, attached armour.
     std::vector<ue::UObject*> CarriedActors(ue::UObject* willie);
     // Where a bone (socket) of the fighter's Mesh is in the world; false without a Mesh or a finite position.
     bool BoneLocation(ue::UObject* willie, const char* bone, ue::FVector& out);
     // A navmesh point within `tolerance` of `aim` that the navmesh connects to `from`; false: none found.
-    bool ReachablePointNear(const ue::FVector& from, const ue::FVector& aim, double tolerance, ue::FVector& out);
     // The navmesh path from `from` to `to` (UNavigationSystemV1::FindPathToLocationSynchronously, as the game's AI walks it),
     // its points from start to end, read off the UNavigationPath at once; partial: it stops short of `to`. False: no path,
     // no navigation in this level, or the call is not as expected in this build (said once in Fetch.log).
@@ -141,60 +137,43 @@ public:
     // BP_SpawnerPoint_Willies actors in the loaded level that the level kept: BP_LevelManager::Spawn_Combatants destroys
     // every spawner not made for the current game, combat and play modes or the number of combatants (the Pit's bridge
     // and outer ring in Free Mode), and a destroyed one reads (0,0,0), the middle of the Pit.
-    std::vector<ue::FVector> SpawnCandidates();
     // Pit Bridge Duels: the world bounds (centre, half extents) of every BP_Structure_Board_Destructible_1X6M_C in the level, the
     // Pit's bridge (shared/match/hsm_pitbridge.h works the ends out). Empty when the level has none.
     struct ActorBox { ue::FVector origin, extent; };
-    std::vector<ActorBox> BridgeBoards();
     // role=server spawn anchor fallbacks, tried in this order after the spawners (shared/session/hsm_spawn_anchor.h): the
     // level's PlayerStart actors; a navmesh point (the origin or a NavMeshBoundsVolume projected onto the navmesh); the floor
     // a downward trace finds under the static meshes nearest the origin. The last two return false when there is none.
-    std::vector<ue::FVector> PlayerStarts();
-    bool NavigablePoint(ue::FVector& out);
-    bool StaticMeshFloor(const std::vector<ue::UObject*>& ignore, ue::FVector& out);
     ue::FVector ActorLocation(ue::UObject* actor);
     double ActorYaw(ue::UObject* actor);
     double WorldSeconds();                                 // game seconds since this world began play, -1 unreadable
-    void Teleport(ue::UObject* actor, const ue::FVector& to);
     ue::UObject* ControllerOf(ue::UObject* pawn);
 
     // Match support (Phase 3)
     bool IsWillie(ue::UObject* o);
     bool WillieClassKnown() const { return willieClass_ != nullptr; }   // until then IsWillie answers false for everything
     bool FreeModeActive();
-    void PrepareFreeModeFight(int foes = -1);
     // Game Mode 2 (the Tavern errands: Alley drunk escort, Cellar barrel) cannot finish in a session (audit item 40):
     // set it to 1, a normal fight. True if it was 2.
-    bool EndErrandMode();
     void ClearFreeMode();                       // the stock Progression: Free Mode off
     // Combat scenarios (match/hsm_scenarios.h): the world settings on the game instance, set before a travel (they reach the
     // clients with its settings). The host's own values are kept the first time and put back by RestoreScenario.
     // False when none of the fields it needed could be set.
-    bool ApplyScenario(const hsm::ScenarioWorld& w);
-    void RestoreScenario();
     // The Fenced-ring scenario's lose condition back on the game instance (hsm::kLoseConditionFence), after the level
     // manager's level-load reset wiped it and before the level script checks it to keep the BP_Fence_Bags (#706).
     // True when the field was set.
-    bool KeepFenceLoseCondition();
     // The Fenced ring's BP_Fence_Bags, as the map's own script builds it at Play Mode 0 (match/hsm_scenarios.h
     // FencePlacementFor): spawned with its Radius set before it finishes (its construction lays the bags out). nullptr:
     // the class is not loaded (not a fence map) or the spawn failed.
-    ue::UObject* SpawnFenceBags(const ue::FVector& at, double radius);
-    bool FenceBagsExist();
     ue::UClass* LoadClassBlocking(const std::string& objectPath);
     bool IsZombieBody(ue::UObject* willie);   // of the zombie Willie class (match/hsm_fighter_class.h)
     // The spike: logs the game's combat-event objects (BP_CombatEvent_*_C) with their Scenario Name, Available Combat Modes
     // and Available Lose Conditions, one line each ("scenario: map <name>: combat event ..."). Returns how many lines.
-    int LogCombatEvents(const std::string& map);
     // Progression: the names of the next fights the hub offers (the career's "Available Combat Events"), in list order;
     // empty when the list cannot be found. `freshVisit` (the host's first read of a hub visit) logs one line per holder
     // of the list saying why it reads as it does, and when it is empty refills it once through the level's own game
     // manager (BP_GameManager_C's Generate Combat Events, #621) before reading it again. StartOfferedFight(i) starts the
     // i-th through the hub UI's own function; false (and `how` says why) when that cannot be found or called.
-    std::vector<std::string> OfferedFights(bool freshVisit = false);
-    bool StartOfferedFight(size_t index, std::string& how);
     int FreeModeFoes();                                    // GI "Free Mode Foes Amount", -1 if unreadable
-    void SetFreeModeFoes(int foes);
     // 0.8.0-pre20 (#294 #295 #301): every player fighter spawned from now on (own body, stand-ins) gets exactly `forced` as
     // its passport Weight when `on` (hsm::BuildWeight), the lobby tier's build. Off, and for bots: their own, clamped to 0..1.
     // The Weight drives the body's mass and the grip's hold limit, so players must not differ in it. `tier` is for the log.
@@ -203,7 +182,6 @@ public:
     double ForcedBuild() const { return buildWeight_; }
     // 0.8.0-pre21: the forced build on a fighter already in the world (the player's own, which the game spawned from its
     // save): passport Weight, Muscle Rate and every body's mass scale, rescaled so armour and weapon weights stay.
-    void ApplyBuildLive(ue::UObject* willie);
     // A class's stats on this machine's own fighter. Called often: each value keeps the game's own as its base (match/hsm_class.h).
     struct ClassPiece { ue::UObject* what = nullptr; int32_t index = -1; ClassStatTrack power; };   // a foot or a held weapon
     struct ClassTracks {
@@ -217,21 +195,16 @@ public:
         ClassPiece footR, footL, handR, handL;
         bool loggedMissing = false;
     };
-    void ApplyClassStats(ue::UObject* willie, const ClassSheet& sheet, ClassTracks& tracks);
     void ApplyClassWeight(ue::UObject* willie, double base, const ClassSheet& sheet, ClassTracks& tracks);   // Strength and Muscle
-    ue::UObject* HeldFighterMesh(ue::UObject* willie);
-    void LightenHeld(ue::UObject* target, ClassTracks& tracks);
     void ReadLiveStats(ue::UObject* willie, double& run, double& strength);   // what's on the fighter now; 0: couldn't read
     bool SetMusclesLook(ue::UObject* willie, double value);   // skin only (match/hsm_class.h ClassLookMuscles); false: no body material yet
     void ClearPain(ue::UObject* willie);   // every frame for a class that feels none: the game flinches the moment a value passes its limit
     // Brawl: every fighter spawned from now on (own body, stand-ins, whatever loadout it was sent) has no armour and
     // holds no weapon. Done on the fighter's own copy of the passport, so no save and no uploaded loadout changes.
     void SetBare(bool on) { bare_ = on; }
-    void QuitGame();
     bool GamePaused();
     void SetGamePaused(bool paused);
     // World time back to normal speed (slow motion and photo mode change it on one machine only). True if it was not 1.
-    bool ResetTimeDilation();
     // The game's own photo mode (Willie_BP.BPC_PhotoMode, what its C key opens): OpenPhotoMode opens it as that key does
     // (false: no component or the call failed); PhotoModeOpen reads BPC_PhotoMode.bIsUsingPhotoMode (false: not readable).
     bool OpenPhotoMode(ue::UObject* willie);
@@ -256,55 +229,39 @@ public:
     void ReadForgedTypes(ue::UObject* willie, uint8_t* types);
     // A modular weapon's holders: every fighter whose hand or sheath has it. Build 26641406 on lists them in "Parent Actors";
     // the builds before name one in "Parent Actor". WeaponHolder is the holder added last, null when none.
-    static ue::UObject* WeaponHolder(ue::UObject* weapon);
-    static bool WeaponHeldBy(ue::UObject* weapon, ue::UObject* who);
     // Destroys every weapon lying loose: no holder (held and sheathed weapons keep theirs, Willie_BP.cpp:5987, 6299, 6995).
     // "Last Parent" is not asked: ModularWeaponBP clears it itself 300 uu from the holder (:1152-1157) and on a re-grab
     // (:1021-1023). levelStart says whether a weapon is one the level placed and still lies at its spot (kept); the
     // rule is session/hsm_ground_clear.h. Counts what was destroyed and what stayed.
     struct DropClear { int destroyed = 0, held = 0, sheathed = 0, level = 0; };
-    DropClear DestroyDroppedWeapons(const std::function<bool(ue::UObject*)>& levelStart);
     // Weapons the level itself placed: lying loose (no holder) and never held ("Last Parent" empty). The map reset
     // records them at the match start (object_sync.h). One pass over the object array.
-    std::vector<ue::UObject*> LevelWeapons();
     // A new actor of a class (a Blueprint or native actor class with no setup of its own) at a place, spawned always.
     ue::UObject* SpawnActorAt(ue::UClass* cls, const ue::FVector& at, const ue::FRotator& rot);
     // Crossbows in the lobby (experimental, behind a runtime check): whether this level has the game's crossbow weapon and bolt
     // classes. Logs "crossbow: class <name> found|missing, bolt class <name> found|missing" each time `log` is set. The classes
     // are Blueprint classes, found only while some loaded asset references them; missing ones leave the Crossbows row without effect.
-    bool CrossbowAvailable(bool log);
     // Hands a living fighter a crossbow: spawns the weapon actor and puts it in the right hand the way the game's own pick-up
     // does ("Set Up Right Hand Weapon"), then makes sure the quiver holds bolts. False (logged) when any step failed.
-    bool GiveCrossbow(ue::UObject* willie);
-    ue::FRotator ActorRotation(ue::UObject* actor);
     // Capture the flag (match/hsm_ctf.h): each machine spawns its own two flag actors and moves them to what MatchInfo says.
     // The actor class is the first loaded one of a preference list (a long tool: Rake, Pitchfork, Shovel, Scythe, the lantern);
     // null (logged once per level) when none is loaded, and the flags are markers only. The actor is tinted in the team's colour
     // and frozen (no physics, no collision) until a fighter takes it in hand.
-    ue::UObject* SpawnFlagActor(int team, const ue::FVector& at, std::string* className = nullptr);
     void FlagLevelChanged() { flagClass_ = nullptr; flagClassName_.clear(); flagBodies_.clear(); modActors_.clear(); }
     // An actor the mod spawned and keeps (the flags): the ground clears (DestroyDroppedWeapons) and the map reset's level-weapon
     // record (LevelWeapons) leave it alone. Checked by object index, so a recycled address is not mistaken for it.
     bool IsModActor(ue::UObject* a);
     // Lets go of the flag (a hand or the back), then puts it, frozen, at `at`.
-    void FlagPlace(ue::UObject* flag, ue::UObject* carrier, const ue::FVector& at, double yawDeg);
     // The fighter takes the flag in a free hand (the game's own pick-up: "Set Up Right/Left Hand Weapon"); never lets go of a
     // weapon for it. False when both hands are full or the pick-up did not take: the caller carries it on the back.
-    bool FlagHold(ue::UObject* willie, ue::UObject* flag);
-    bool FlagHeld(ue::UObject* willie, ue::UObject* flag);
     // Hangs the flag, frozen, on the fighter's back sheath socket (Sheath_Slot_Back). True when it is attached to that fighter.
-    bool FlagCarryOnBack(ue::UObject* carrier, ue::UObject* flag);
-    bool FlagAttachedTo(ue::UObject* carrier, ue::UObject* flag);
     // Armour pieces lying loose (no attach parent): what a strip, a pick-up swap or a fallen bot's loot left. Worn and
     // carried pieces are attached. One pass over the object array.
-    std::vector<ue::UObject*> LooseArmor();
     // Survival loot: a fallen fighter lets go of what its hands hold and sheds the worn pieces LootPicks(seed) picks
     // through its own Remove Armor (a loose piece each, reported to the other machines like a strip). Returns how many
     // pieces it shed; weapons: how many hands let go.
-    int DropLoot(ue::UObject* willie, uint32_t seed, int& weapons);
     std::vector<ue::UObject*> BodiesAndGear();             // every Willie, what is attached to it (armor, weapons) and every weapon
     // Re-tints the fabric of every armor piece attached to the Willie; returns how many pieces changed.
-    int TintArmor(ue::UObject* willie, float r, float g, float b);
     // The team kit (match/hsm_team_kit.h): walks the Willie's attached actors (worn armour and clothing, shield, held and
     // sheathed weapons) and sets every tintable colour parameter of the slots `kit` names to `team`'s colour, through dynamic
     // material instances (made once per mesh slot: the component keeps them). Blades are never touched. Cheap to repeat.
@@ -313,11 +270,8 @@ public:
     // Consciousness kept above half of `baseline` (the value read when the body was first handled; NaN: read it now and return it).
     // Cheap to repeat every frame (the fields are looked up once per class). What it found comes back for the log line.
     struct InfectedTraits { bool zombieFlag = false; int painFields = 0; std::string consciousness; double baseline = 0; };
-    InfectedTraits ApplyInfectedTraits(ue::UObject* willie, double baseline);
     // A hash of what the Willie wears and holds (its attached actors and both hand fields): a change means gear came or went.
-    uint64_t GearSignature(ue::UObject* willie);
     // Spawns a fresh fighter for local player 0 and possesses it; the old pawn is destroyed.
-    ue::UObject* RespawnLocalPlayer(const SpawnOptions& o);
     // Host: a stock NPC fighter with a passport from the game's random generator (Enum_Ranks tier 0..7).
     ue::UObject* SpawnAbyssNpc(const ue::FVector& at);   // the Abyss level's own enemy spawner; null elsewhere
     // budget: what the generator may spend on its gear (match/hsm_match.h kTierBudget; half of it goes on armour). 0: none.
@@ -333,10 +287,8 @@ public:
     // The game's weapon type (1..7) of what the fighter holds, the longer-handled hand first; 0: fists, premade or unknown.
     uint8_t HeldWeaponType(ue::UObject* willie);
     // The Willie's own passport serialized like ExportPassport (bots are relayed as blobs too).
-    bool ExportPassportOf(ue::UObject* willie, std::vector<uint8_t>& out);
     // Per tick: UI_DED / UI_DeathDoor / UI_WinScreen / UI_WIN never construct while on. ownerMatch (owner sync) also
     // suppresses UI_Lose / UI_GiveUp / UI_NextFIght, the single-player lose flow that pauses the game.
-    void SuppressStockScreens(bool on, bool ownerMatch = false);
 
     // Input (resolved from Willie_BP_C event functions)
     bool BindInputs(ue::UObject* willie);
@@ -346,21 +298,17 @@ public:
     static float ReadAxisParam(ue::UFunction* fn, void* params);
 
     // State
-    bool ReadState(ue::UObject* willie, uint8_t entity, WillieState& out);
     // Owner-authority vitals (protocol rev 9): dead ("DED"), fallen, knocked out (Consciousness <= 0), the health
     // fields, the severed-part mask; dislocations are not read yet (Phase 4). False without a readable Willie.
     bool ReadVitals(ue::UObject* willie, uint8_t entity, VitalsMsg& out);
     ue::UObject* Mesh(ue::UObject* willie) { return MeshOf(willie); }
-    void DriveTowards(ue::UObject* willie, const WillieState& target, float dt);
     bool FirstBodyPosition(ue::UObject* willie, ue::FVector& out);   // world position of the first synced bone (hip)
     void NudgeTowards(ue::UObject* willie, const WillieState& target, float blend);   // blends bone velocities, keeps the local motion
-    void ApplyVitals(ue::UObject* willie, const WillieState& s);
     void ApplyStandInVitals(ue::UObject* willie, const VitalsMsg& v);   // owner sync: the owner's state on its stand-in
     void WriteParryTonus(ue::UObject* willie, const VitalsMsg& v);      // ...and its tonus, just before a parry roll
     // Sync audit T3: what another machine's Blueprint wrote onto this fighter's stand-in, made on the real one.
     void Revive(ue::UObject* willie);                                    // Willie_BP Get_Up_Pal (W:4718)
     bool Push(ue::UObject* willie, const std::string& bone, const ue::FVector& impulse);   // a contact's impulse (kg cm/s) on one body
-    void TriggerDeath(ue::UObject* willie);
     size_t BoneCount() const { return bones_.size(); }
     ue::UObject* GameInstance();
     bool MouseLook(float& sensitivity, bool& invert);   // GI_Settings' mouse sensitivity and invert
@@ -370,9 +318,7 @@ public:
     bool SetFighterMouseLook(ue::UObject* willie, float sensitivity, bool invert);
     // My own fighter while its tick is blocked (a replica: host physics, a hand-off): Look Sensiticity moved as its tick
     // would. The look axes multiply by it, and it starts at 0 (#137: no mouse look at all on a replica from its spawn).
-    void TickLookSensitivity(ue::UObject* willie, float dt);
     // The actors a blade of this fighter is stuck in now: its held weapons' active Stuck Constraints (hand-offs).
-    std::vector<ue::UObject*> StuckTargets(ue::UObject* willie);
     void KeepAudioListener(ue::UObject* mine);          // player 0's audio listener back on my fighter's head
     std::wstring SaveGamesDir();   // <Saved>/SaveGames/ (sweeps temporary slots left by a crash the first time); empty before the engine is up
     // A blank SG_GameProgress_C (CreateSaveGameObject), nullptr when it cannot be made. Unreferenced: use it within the call
@@ -380,8 +326,6 @@ public:
     ue::UObject* NewSaveObject();
     // A Progression fight's end on this machine's career (session/hsm_career.h). Whole-number career fields (Player Funds,
     // Reputation on Rank, Due Reward) are 4 or 8 bytes by the reflected size; false when the field is missing or neither.
-    bool GetCareerInt(const char* field, int64_t& out);
-    bool SetCareerInt(const char* field, int64_t value);
     bool ReadCareerRank(hsm::CareerRank& out);                // funds, reputation, tier, permanent tier
     bool WriteCareerRank(const hsm::CareerChange& change);    // and on a Tourney won: nemeses cleared, board, merchant and people renewed
     int CareerGameMode();                                     // GI "Current Game Mode enum", -1 unreadable
@@ -397,7 +341,6 @@ public:
     bool SkipTimeStep();                                      // GI "Skip Time Event" at no price: the time of day one step on
     int CareerArrayNum(const char* field);                    // the length of a GI array (e.g. "Available Combatants"), -1 unreadable
     // A Tourney's final round: the level's game manager generates the champion into Available Combatants (UI_NextFIght NF:97).
-    bool GenerateTourneyChampion(int tier);
 
 private:
     struct Parked {
@@ -420,10 +363,7 @@ private:
     std::string flagClassName_;
     std::unordered_map<ue::UObject*, std::vector<FlagBody>> flagBodies_;   // per flag actor: each primitive as it was before it was frozen
     std::vector<std::pair<ue::UObject*, int32_t>> modActors_;                // the flags: actor and object index (IsModActor)
-    void FlagFreeze(ue::UObject* flag, bool frozen);
-    int TintFlag(ue::UObject* flag, int team);
     struct ScenarioSaved { bool saved = false, carnage = false, brawling = false, hasLose = false; uint8_t lose = 0; } scenarioSaved_;   // the GI values ApplyScenario replaced
-    bool ResolveBones(ue::UObject* mesh);
     std::string TempSlot();
     void DeleteSlot(const std::string& slot);
     std::wstring saveDir_;

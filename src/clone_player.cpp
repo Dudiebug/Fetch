@@ -709,7 +709,15 @@ void ClonePlayer::Play(Adapter& a, B& brain, game::FightWatch& watch, UObject* m
         GetBool(w, "Rest", rest); GetBool(w, "Dolphin Dive Interval", dive);
         VitalsMsg v{};
         const bool down = a.ReadVitals(w, 0, v) && clone::VitalsDown(v);
-        f.buttons = standUp_.Step(o.buttons, crouched || rest, down || dive, dt * 1000.f);
+        bool recCrouched = false, recDive = false;
+        if constexpr (!std::is_same_v<B, clone::ModelBrain>) {
+            if (brain.playing()) {
+                const uint32_t curRow = db_.RowAt(brain.cursor());
+                recCrouched = db_.RowCrouched(curRow);
+                recDive = db_.RowDive(curRow);
+            }
+        }
+        f.buttons = standUp_.Step(o.buttons, crouched || rest, down || dive, dt * 1000.f, recCrouched, recDive);
         if (standUp_.tapped() && standUp_.taps <= 20)
             HSM_LOG("%s: crouch_fix: the game has it %s while it is up: crouch tapped to stand (try %u, %.1f s into life %u)", Tag(),
                     crouched && rest ? "crouched and resting" : rest ? "resting" : "crouched", standUp_.tries(), (now - cameAt_) / 1000.0, life_);

@@ -1321,3 +1321,27 @@ gauntlet"). Use a mode where a loss leads to the next fight; `clone=0` for round
 368. With `clone_seat=1` and a clone in while Fight for me also plays the same recording: the clone's file and the pilot's
      (`<name>-pilot.seat.hsmclone`) are both written, `tools/hsmclone.py info` reads each with its events, and neither has the
      other's play in it.
+
+### Input-splice guards: accidental thrusts, two-handed let-go and hand swaps (`splice_guards=`, 0.7.4-beta3) — PENDING — HUMAN TESTING
+
+Fight your own clone 5 rounds with a poleaxe (or any two-handed weapon) for each step, and send `Fetch.log` after each.
+
+369. A recording that rarely thrusts. Expected: no sudden double-press thrusts where the clone changes moves; the life line's
+     `cut-thrusts blocked` is above 0 when a cut fell inside the game's 0.5 s double-press window. A recording with real double
+     presses within one move still thrusts.
+370. Expected: the clone keeps both hands on the shaft instead of letting go with its off hand just after a cut; the life line's
+     `offhand drops blocked` counts it. A player who switches to one hand on purpose (or half-swords with Classic Half Swording)
+     still does so in the clone, at most 0.5 s after a cut later than they did.
+371. Expected: no random hand swaps mid-fight; the life line's `swap_hands: N played, M kept back` shows presses kept back.
+372. `splice_guards=0`: the load line's `rework:` list has no `splice_guards`, those three counts stay 0, and the clone plays as
+     on 0.7.4-beta2.
+
+### 7.0 intentional crouches and dives (`crouch_fix`, 0.7.4-beta3) — PENDING — HUMAN TESTING
+
+On build 26641406 or later (Half Sword 7.0); send `Fetch.log` after each step.
+
+373. A clone whose recording (made before 7.0) has long Crouch Hold presses while standing. Expected: it never collapses into
+     Rest or dives by accident, as on 0.7.4-beta2 (`crouch_fix: N Crouch Hold presses ... are not played` at load).
+374. A recording that crouches to duck swings. Expected: the clone crouches when the recorded moment is crouched (one tap), stays
+     crouched while it is, and stands when the recording stands; never stuck crouched across a cut.
+375. A recording with a dive (Crouch Hold, then down at once). Expected: the clone dives there instead of the press being dropped.

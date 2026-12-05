@@ -527,16 +527,33 @@ private:
 // up for kStandWaitMs, it taps Crouch Hold for one frame (the press clears Rest, the release toggles crouch off), at most
 // kStandTries times, then waits kStandBackOffMs (a ceiling over it keeps it crouched). A frame is far under 0.2 s.
 constexpr uint32_t kCrouchBits = (1u << uint32_t(Action::CrouchHold)) | (1u << uint32_t(Action::CrouchKey));
-constexpr float kStandWaitMs = 600.f, kStandBackOffMs = 5000.f;
+constexpr float kStandWaitMs = 600.f, kStandBackOffMs = 5000.f, kCrouchToggleWaitMs = 100.f;
 constexpr uint32_t kStandTries = 3;
 class StandUp {
 public:
     // buttons: what the clone would play. crouched: Is Crouched?? or Rest. hold: the clone is down (fallen, knocked out, downed)
-    // or a press now would rest or dive it (Dolphin Dive Interval). The buttons to play.
-    uint32_t Step(uint32_t buttons, bool crouched, bool hold, float dtMs) {
-        buttons &= ~kCrouchBits;
+    // or a press now would rest or dive it (Dolphin Dive Interval).
+    // recCrouched: the recorded row being played is genuinely crouched while upright (height < kStandHeight and not down), so on
+    // 7.0+ builds we tap CrouchHold for one frame to toggle crouch on and leave it crouched while the clip stays crouched.
+    // recDive: the recorded player pressed CrouchHold and immediately went down (an intentional 7.0 dive, not a pre-7.0 upright
+    // crouch hold), so CrouchHold is allowed through.
+    uint32_t Step(uint32_t buttons, bool crouched, bool hold, float dtMs, bool recCrouched = false, bool recDive = false) {
         tapped_ = stood_ = false;
+        if (recDive && (buttons & (1u << uint32_t(Action::CrouchHold)))) {
+            tapping_ = false; waitMs_ = 0; crouchWaitMs_ = 0; tries_ = 0; ++divesPlayed;
+            return buttons & ~(1u << uint32_t(Action::CrouchKey));
+        }
+        buttons &= ~kCrouchBits;
         if (tapping_) { tapping_ = false; return buttons; }   // the release: one frame after the press
+        if (recCrouched) {
+            waitMs_ = 0; tries_ = 0;
+            if (crouched || hold) { crouchWaitMs_ = 0; return buttons; }
+            crouchWaitMs_ += dtMs;
+            if (crouchWaitMs_ < kCrouchToggleWaitMs) return buttons;
+            crouchWaitMs_ = 0; tapping_ = true; ++crouchTaps;
+            return buttons | (1u << uint32_t(Action::CrouchHold));
+        }
+        crouchWaitMs_ = 0;
         if (!crouched) {
             if (tries_) { stood_ = true; ++stoodUp; }
             tries_ = 0; waitMs_ = 0;
@@ -549,12 +566,12 @@ public:
         waitMs_ = 0; ++tries_; ++taps; tapping_ = tapped_ = true;
         return buttons | (1u << uint32_t(Action::CrouchHold));
     }
-    bool tapped() const { return tapped_; }   // this Step pressed
+    bool tapped() const { return tapped_; }   // this Step pressed to stand
     bool stood() const { return stood_; }     // this Step saw it stand after its taps
     uint32_t tries() const { return tries_; }
-    uint32_t taps = 0, stoodUp = 0;           // this life
+    uint32_t taps = 0, stoodUp = 0, crouchTaps = 0, divesPlayed = 0;   // this life
 private:
-    float waitMs_ = 0;
+    float waitMs_ = 0, crouchWaitMs_ = 0;
     uint32_t tries_ = 0;
     bool tapping_ = false, tapped_ = false, stood_ = false;
 };
@@ -810,6 +827,23 @@ public:
         return i > 0 ? i - 1 : 0;
     }
     const float* row(uint32_t i) const { return &feats_[size_t(i) * kFeatures]; }
+    // True when row r is genuinely crouched while upright (not fallen/downed, pelvis below kStandHeight).
+    bool RowCrouched(uint32_t r) const {
+        if (r >= rows_) return false;
+        const float* f = row(r);
+        return !MeDown(f) && f[kHeightFeature] > 0 && f[kHeightFeature] < kStandHeight;
+    }
+    // True when row r begins an intentional 7.0 dive: upright now, and the player goes down within ~0.5 s in the same segment.
+    bool RowDive(uint32_t r) const {
+        if (r >= rows_ || MeDown(row(r))) return false;
+        const uint32_t lim = std::min(rows_, r + 10u);
+        for (uint32_t k = r + 1; k < lim; ++k) {
+            const uint32_t s0 = starts_[k - 1], s1 = starts_[k];
+            for (uint32_t s = s0; s < s1 && s < samples_.size(); ++s) if (samples_[s].end) return false;
+            if (MeDown(row(k))) return true;
+        }
+        return false;
+    }
     // What hurt the player at this row (Pain::Now), as the clone's own pain is matched with it.
     std::array<float, 2> pain(uint32_t i) const { return pain_[i]; }
     // A row where a different one of the two is on the ground costs kDownMismatch more: a standing foe is never struck as if
@@ -1272,7 +1306,7 @@ public:
         held_.clear(); keys_.clear(); keyAt_ = 0;   // a new fighter: nothing of it is held
         moveFrom_ = 0;
         peekMs_ = 0; haveSeen_ = false; lock_ = lockon::Tracker{}; looks_ = eventLooks_ = moves_ = 0; lastCost_ = 0;
-        rises_.fill(GrabRise{}); commit_ = false; capped_ = 0; jolt_ = false;
+        rises_.fill(GrabRise{}); swapRiseMs_ = 0; commit_ = false; capped_ = 0; jolt_ = false;
     }
     // Something happened to the fighter that what it sees does not show at once (it is grabbed, a hand sticks, blades meet):
     // the next look comes at once and counts as by an event, so the swing playing is not held on to (combat_looks).
@@ -1313,6 +1347,7 @@ public:
     // as it began (the row at or before its first sample). A press is begun where its key goes down in the recording, or where
     // its stretch of play begins; a clip that starts with the key down begins none.
     std::array<GrabRise, 2> TakeGrabRises() { const std::array<GrabRise, 2> r = rises_; rises_.fill(GrabRise{}); return r; }
+    float TakeSwapRise() { const float ms = swapRiseMs_; swapRiseMs_ = 0; return ms; }
     uint32_t moves() const { return moves_; }   // this fight: moves begun (a look that goes on with the move playing begins none)
     void SetAllow(uint32_t a) { allow_ = a; }
     // The row a look would pick now with no label asked of it, changing nothing: what the recording itself says fits best.
@@ -1500,6 +1535,11 @@ public:
                     if (ms > rises_[size_t(h)].ms) rises_[size_t(h)] = GrabRise{ms, HandHolds(db_.row(db_.RowAt(cursor_)), h)};
                 }
             }
+            {   // SwapHands press start in the recording (TakeSwapRise, hsm_clone_guard.h)
+                constexpr uint32_t kSwapBit = 1u << uint32_t(Action::SwapHands);
+                if ((s.buttons & kSwapBit) && (cursor_ == 0 || !(db_.sample(cursor_ - 1).buttons & kSwapBit) || db_.sample(cursor_ - 1).end))
+                    swapRiseMs_ = std::max(swapRiseMs_, PressMs(cursor_, kSwapBit));
+            }
             last = cursor_;
             if (s.end || (steer_.foeCut && db_.FoeChangedAfter(cursor_)) || ++cursor_ >= db_.samples()) { playing_ = false; ReleaseKeys(); }
         }
@@ -1640,6 +1680,7 @@ private:
     uint32_t cursor_ = 0, scan_ = 0, moveFrom_ = 0;   // moveFrom_: the sample the move playing started at
     uint32_t row_ = 0;                                // the row the last look picked
     std::array<GrabRise, 2> rises_{};                 // TakeGrabRises
+    float swapRiseMs_ = 0;                            // TakeSwapRise
     bool commit_ = false;                             // SetCommit
     float budgetMs_ = 0, sinceQueryMs_ = 0, fixDeg_ = 0;
     float givenMs_ = 0;   // smooth mouse: of the sample at cursor_, the time already played
