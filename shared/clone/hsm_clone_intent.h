@@ -36,6 +36,7 @@ constexpr float kHurtLost = .01f;       // health lost since the last look, over
                                         // Recall's kHurtMin and Brain::Happened; before 0.7.1 it was 7 times this)
 constexpr float kHoldLeaveM = .5f;      // intent_breaks: a foe further than kMoveReachM and this is out of the swing's reach
 constexpr float kFinishMost = 4.f;      // IntentTune::finish, the cost at a finishShare of 1
+constexpr float kLowStamina = .30f;     // stamina_mgmt: below this share of stamina, pause attack forcing & closing urge so the clone can breathe
 struct IntentTune {
     float mid = 3.f;      // what a row in the middle of a move costs, times
     float urge = 2.f;     // at the player's 90th percentile wait, what is not a move start costs 1 + this, times
@@ -45,6 +46,7 @@ struct IntentTune {
     float rise = .5f;             // clone_rise: on the ground, the player's rows of getting up cost this, times (1: off)
     float close = 1.5f;           // clone_close: out of reach past the player's own wait, hanging back costs this, times (1: off)
     bool intercept = false;       // clone_intercept: in reach and gone by the foe's distance kInterceptMs on (PredMetres)
+    bool staminaGate = false;     // stamina_mgmt: pause urge/force and clone_close when stamina is below kLowStamina
 };
 enum class IntentState : uint8_t { Off, Calm, Urge, Forced, Finish, Held };
 inline const char* IntentName(IntentState s) {
@@ -81,8 +83,9 @@ public:
         health_ = health;
         const uint8_t group = WeaponGroupOf(seen);
         if (on() && tune_.rise < 1.f && MeDown(seen) && m_->riseRows) { table_[size_t(RowKind::Rise)] = tune_.rise; ++counts_.rises; }
+        const bool gassed = tune_.staminaGate && seen[15] > .001f && seen[15] < kLowStamina;
         far_ = on() && m_->approachP90 > 0 && m_->Far(seen);
-        if (far_ && tune_.close > 1.f && outMs_ > m_->approachP90) { table_[size_t(RowKind::Hang)] = tune_.close; ++counts_.closes; }
+        if (far_ && !gassed && tune_.close > 1.f && outMs_ > m_->approachP90) { table_[size_t(RowKind::Hang)] = tune_.close; ++counts_.closes; }
         const bool can = on() && Armed(seen) && !MeDown(seen) && m_->AttacksOf(group) >= kMinMoves;
         // clone_intercept: where the foe will be a swing's start from now, against the player's reach measured the same way.
         const float dist = tune_.intercept ? PredMetres(seen) : FoeMetres(seen);
@@ -92,8 +95,8 @@ public:
             if (inReach_ && !plain) ++counts_.early;
             if (!inReach_ && plain) ++counts_.late;
         }
-        // intent_breaks: the foe of a standing attack went down or got clear away; what is held was for a foe no longer there.
-        const bool gone = tune_.breaks && held_ && !heldDowned_ && (FoeDown(seen) || dist > kMoveReachM + kHoldLeaveM);
+        // intent_breaks: the foe of a standing attack went down, got clear away, or flanked behind (> 100 deg); drop the hold and turn to it.
+        const bool gone = tune_.breaks && held_ && !heldDowned_ && (FoeDown(seen) || dist > kMoveReachM + kHoldLeaveM || std::fabs(FoeBearingDeg(seen)) > 100.f);
         if (held_ && (!can || hurt || !playing || gone)) { held_ = false; ++counts_.dropped; if (gone) ++counts_.broken; else if (hurt && can && playing) ++counts_.hurt; }
         if (!can) { state_ = IntentState::Off; idleMs_ = 0; return false; }
         if (!held_ && playing) {   // the clip playing has run into the start of a move: that one is held from here
@@ -101,7 +104,8 @@ public:
             if (mv && mv->from != lastFrom_ && mv->from >= clipFrom && cursor >= mv->from && cursor < mv->to) Hold(*mv);
         }
         if (held_) { state_ = IntentState::Held; return true; }
-        const float down = FoeDown(seen) && FoeMetres(seen) <= kWalkOffM ? 1.f + (tune_.finish - 1.f) * m_->finishShare : 1.f;
+        const bool inDownRange = FoeMetres(seen) <= kWalkOffM && (!m_->downAimOn || Attacks::DownTargetDist(seen, m_->downBias) <= m_->downStrikeM);
+        const float down = FoeDown(seen) && inDownRange ? 1.f + (tune_.finish - 1.f) * m_->finishShare : 1.f;
         if (down > 1.f) {
             for (int k = 0; k < kRowKinds; ++k) if (RowKind(k) != RowKind::DownStart) table_[size_t(k)] = down;
             state_ = IntentState::Finish;
@@ -110,7 +114,7 @@ public:
         table_[size_t(RowKind::Mid)] = table_[size_t(RowKind::DownMid)] = tune_.mid;
         state_ = IntentState::Calm;
         const float p50 = m_->IdleP50Of(group), p90 = m_->IdleP90Of(group);
-        if (inReach_ && idleMs_ > p50 && p90 > p50) {
+        if (inReach_ && !gassed && idleMs_ > p50 && p90 > p50) {
             const float ramp = std::min(1.f, (idleMs_ - p50) / (p90 - p50));
             const float more = idleMs_ >= p90 ? tune_.force : 1.f + tune_.urge * ramp;
             for (int k = 0; k < kRowKinds; ++k) if (!IsStart(RowKind(k))) table_[size_t(k)] *= more;

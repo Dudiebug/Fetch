@@ -220,6 +220,8 @@ private:
     // crouch_fix in builds whose Crouch Hold toggles (hsm_clone.h StandUp): no recorded crouch key, a tap to stand
     hsm::clone::StandUp standUp_;
     hsm::clone::BalanceGuard balance_;   // balance_guard
+    uint32_t balMoves_ = 0, balFeetMoves_ = 0;
+    float balSinceCutMs_ = 1e6f;
     bool balanceOn_ = true;
     bool crouchFix_ = true;
     void WatchFall(hsm::game::Adapter& a, hsm::ue::UObject* w, uint32_t now, float pitch, uint32_t buttons, bool locked);

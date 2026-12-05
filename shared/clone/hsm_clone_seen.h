@@ -40,12 +40,25 @@ struct RowSeen {
     bool armsKnown = false;                // the foe's upperarm_l, hand_l, upperarm_r and hand_r: metres ahead of the player's camera
     std::array<std::array<float, 3>, 4> foeArms{};   // (x), to its right (y) and up (z), from the player's pelvis
     uint32_t build = 0;                    // the game's Steam build (0: not known)
+    // Version 3 (0.7.4+): full grips (both fighters), exact stance flags, and offhand/shield weapon tip positions.
+    bool v3 = false;
+    uint8_t myGripR = 0, myGripL = 0;      // R_GripType_Current, L_GripType_Current
+    uint16_t myGripFlags = 0;              // kGrip* bits
+    uint8_t foeGripR = 0, foeGripL = 0;
+    uint8_t foeGripFlags = 0;              // low 5 kGrip* bits for the foe
+    uint8_t stanceFlags = 0;               // kStance* bits
+    bool myTipLKnown = false, foeTipLKnown = false;
+    std::array<float, 3> myTipL{}, foeTipL{};   // offhand/shield tip in view (metres ahead, right, up)
     // The game's lock was able to turn the player's camera here: set, and with some strength.
     bool LockOn() const { return known && lockSet && lockStrength > 0; }
 };
-constexpr uint8_t kSeenVersion = 2;
-constexpr size_t kSeenRowBytesV1 = 5 + size_t(kSeenOthers) * 5;           // what every Fetch from 0.2.0 reads
-constexpr size_t kSeenRowBytes = kSeenRowBytesV1 + 4 + 4 * 3 * 2 + 1 + 4;  // version 2's: aim, arms, flags, build
+constexpr uint16_t kGripOffhand = 1u << 0, kGripAlt = 1u << 1, kGripMordhau = 1u << 2, kGripSwitched = 1u << 3, kGripReverse = 1u << 4,
+                   kGripRToggle = 1u << 5, kGripLToggle = 1u << 6, kGripLeftDom = 1u << 7, kGripMasterStroke = 1u << 8;
+constexpr uint8_t kStanceCrouched = 1u << 0, kStanceCombat = 1u << 1, kStancePainShock = 1u << 2, kStanceDive = 1u << 3, kStanceRest = 1u << 4;
+constexpr uint8_t kSeenVersion = 3;
+constexpr size_t kSeenRowBytesV1 = 5 + size_t(kSeenOthers) * 5;             // what every Fetch from 0.2.0 reads
+constexpr size_t kSeenRowBytesV2 = kSeenRowBytesV1 + 4 + 4 * 3 * 2 + 1 + 4; // what Fetch 0.7.1..0.7.4-beta4 reads
+constexpr size_t kSeenRowBytes = kSeenRowBytesV2 + 21;                       // v3: grips, stance, offhand tips
 constexpr size_t kSeenHead = 8;
 constexpr float kSeenMaxM = 327.f;   // an int16 of centimetres
 
@@ -62,11 +75,12 @@ inline OtherSeen PlaceOther(const sync::V3& me, float yawDeg, const sync::V3& at
 
 inline int16_t SeenI16(float v, float scale) { return int16_t(std::lround(std::clamp(std::isfinite(v) ? v : 0.f, -32767.f / scale, 32767.f / scale) * scale)); }
 
-// version: what to write; 1 writes the rows of Fetch 0.2.0 to 0.7.1-beta2 (the format check's older fixtures).
+// version: what to write; 1 writes v1 (0.2.0..0.7.1-beta2), 2 writes v2 (0.7.1..0.7.4-beta4), 3 writes v3 (current).
 inline std::vector<uint8_t> SeenPayload(const RowSeen* rows, size_t n, uint8_t version = kSeenVersion) {
-    const size_t each = version >= 2 ? kSeenRowBytes : kSeenRowBytesV1;
+    const uint8_t ver = version >= 3 ? kSeenVersion : version == 2 ? 2 : 1;
+    const size_t each = ver >= 3 ? kSeenRowBytes : ver == 2 ? kSeenRowBytesV2 : kSeenRowBytesV1;
     std::vector<uint8_t> out(kSeenHead + n * each, 0);
-    out[0] = version >= 2 ? kSeenVersion : 1; out[1] = uint8_t(each);
+    out[0] = ver; out[1] = uint8_t(each);
     const uint32_t count = uint32_t(n);
     std::memcpy(&out[4], &count, 4);
     for (size_t i = 0; i < n; ++i) {
@@ -83,7 +97,7 @@ inline std::vector<uint8_t> SeenPayload(const RowSeen* rows, size_t n, uint8_t v
             std::memcpy(q, &x, 2); std::memcpy(q + 2, &y, 2);
             q[4] = uint8_t((o.there ? 1 : 0) | (o.down ? 2 : 0));
         }
-        if (each < kSeenRowBytes) continue;
+        if (each < kSeenRowBytesV2) continue;
         uint8_t* v = p + kSeenRowBytesV1;
         const int16_t ax = SeenI16(s.aimX, 100), ay = SeenI16(s.aimY, 100);
         std::memcpy(v, &ax, 2); std::memcpy(v + 2, &ay, 2);
@@ -91,6 +105,17 @@ inline std::vector<uint8_t> SeenPayload(const RowSeen* rows, size_t n, uint8_t v
             for (int c = 0; c < 3; ++c) { const int16_t x = SeenI16(s.foeArms[size_t(b)][size_t(c)], 100); std::memcpy(v + 4 + (b * 3 + c) * 2, &x, 2); }
         v[28] = uint8_t((s.aimKnown ? 1 : 0) | (s.armsKnown ? 2 : 0));
         std::memcpy(v + 29, &s.build, 4);
+        if (each < kSeenRowBytes) continue;
+        uint8_t* w = p + kSeenRowBytesV2;
+        w[0] = s.myGripR; w[1] = s.myGripL;
+        std::memcpy(w + 2, &s.myGripFlags, 2);
+        w[4] = s.foeGripR; w[5] = s.foeGripL; w[6] = s.foeGripFlags; w[7] = s.stanceFlags;
+        w[8] = uint8_t((s.myTipLKnown ? 1 : 0) | (s.foeTipLKnown ? 2 : 0));
+        for (int c = 0; c < 3; ++c) {
+            const int16_t mt = SeenI16(s.myTipL[size_t(c)], 100), ft = SeenI16(s.foeTipL[size_t(c)], 100);
+            std::memcpy(w + 9 + c * 2, &mt, 2);
+            std::memcpy(w + 15 + c * 2, &ft, 2);
+        }
     }
     return out;
 }
@@ -110,7 +135,8 @@ inline bool ReadSeenPayload(const uint8_t* d, size_t len, uint32_t rows, std::ve
     uint32_t count;
     std::memcpy(&count, d + 4, 4);
     if (each < kSeenRowBytesV1 || count != rows || len != kSeenHead + size_t(count) * each) return false;
-    const bool v2 = d[0] >= 2 && each >= kSeenRowBytes;   // a later version's longer rows: their start is read
+    const bool v2 = d[0] >= 2 && each >= kSeenRowBytesV2;   // a later version's longer rows: their start is read
+    const bool v3 = d[0] >= 3 && each >= kSeenRowBytes;
     out.resize(count);
     for (uint32_t i = 0; i < count; ++i) {
         const uint8_t* p = d + kSeenHead + size_t(i) * each;
@@ -139,8 +165,65 @@ inline bool ReadSeenPayload(const uint8_t* d, size_t len, uint32_t rows, std::ve
                 s.foeArms[size_t(b)][size_t(c)] = s.armsKnown ? float(x) / 100 : 0.f;
             }
         std::memcpy(&s.build, v + 29, 4);
+        if (!v3) continue;
+        const uint8_t* w = p + kSeenRowBytesV2;
+        s.v3 = true;
+        s.myGripR = w[0]; s.myGripL = w[1];
+        std::memcpy(&s.myGripFlags, w + 2, 2);
+        s.foeGripR = w[4]; s.foeGripL = w[5]; s.foeGripFlags = w[6]; s.stanceFlags = w[7];
+        s.myTipLKnown = (w[8] & 1) != 0; s.foeTipLKnown = (w[8] & 2) != 0;
+        for (int c = 0; c < 3; ++c) {
+            int16_t mt, ft;
+            std::memcpy(&mt, w + 9 + c * 2, 2);
+            std::memcpy(&ft, w + 15 + c * 2, 2);
+            s.myTipL[size_t(c)] = s.myTipLKnown ? float(mt) / 100 : 0.f;
+            s.foeTipL[size_t(c)] = s.foeTipLKnown ? float(ft) / 100 : 0.f;
+        }
     }
     return true;
+}
+
+// Extra matching cost between a live RowSeen and a recorded RowSeen (combat_aware):
+//   - Weapon placement (Aim Vector X/Y, Seen v2+)
+//   - Full grips (switched2H, reverseR, grip enums, hand toggles, foe grips), stance flags, and offhand/shield tips (Seen v3)
+inline float SeenMatchCost(const RowSeen& a, const RowSeen& b) {
+    float cost = 0.f;
+    if (a.aimKnown && b.aimKnown) {
+        const float dx = (a.aimX - b.aimX) / 90.f, dy = (a.aimY - b.aimY) / 90.f;
+        cost += .8f * (dx * dx + dy * dy);
+    }
+    if (a.v3 && b.v3) {
+        const uint16_t mf = uint16_t(a.myGripFlags ^ b.myGripFlags);
+        if (mf & kGripSwitched) cost += 1.5f;
+        if (mf & kGripReverse) cost += 1.0f;
+        if (mf & kGripAlt) cost += .8f;
+        if (mf & kGripMordhau) cost += .8f;
+        if (mf & kGripMasterStroke) cost += .8f;
+        if (mf & kGripOffhand) cost += .5f;
+        if (mf & kGripRToggle) cost += .3f;
+        if (mf & kGripLToggle) cost += .3f;
+        if (mf & kGripLeftDom) cost += .3f;
+        if (a.myGripR != b.myGripR) cost += .5f;
+        if (a.myGripL != b.myGripL) cost += .4f;
+        const uint8_t ff = uint8_t(a.foeGripFlags ^ b.foeGripFlags);
+        for (int bit = 0; bit < 5; ++bit) if (ff & (1u << bit)) cost += .3f;
+        const uint8_t sf = uint8_t(a.stanceFlags ^ b.stanceFlags);
+        if (sf & kStanceCrouched) cost += .6f;
+        if (sf & kStanceCombat) cost += .4f;
+        if (sf & kStancePainShock) cost += .4f;
+        if (sf & kStanceRest) cost += .5f;
+        if (a.myTipLKnown && b.myTipLKnown) {
+            float d2 = 0;
+            for (int c = 0; c < 3; ++c) { const float d = a.myTipL[size_t(c)] - b.myTipL[size_t(c)]; d2 += d * d; }
+            cost += .4f * d2;
+        } else if (a.myTipLKnown != b.myTipLKnown) cost += .4f;
+        if (a.foeTipLKnown && b.foeTipLKnown) {
+            float d2 = 0;
+            for (int c = 0; c < 3; ++c) { const float d = a.foeTipL[size_t(c)] - b.foeTipL[size_t(c)]; d2 += d * d; }
+            cost += .4f * d2;
+        } else if (a.foeTipLKnown != b.foeTipLKnown) cost += .4f;
+    }
+    return cost;
 }
 
 }  // namespace hsm::clone

@@ -115,21 +115,40 @@ public:
             finishShare = std::clamp((float(downStarts) / downMs) / (float(standing) / reachMs), 0.f, 1.f);
         Time(db, t, fresh);
         Mark(db, t, fresh);
+        LearnDowned(db);
     }
     bool on() const { return !kind.empty(); }
     RowKind KindOf(uint32_t row) const { return row < kind.size() ? RowKind(kind[row]) : RowKind::Other; }
     // The move a row is in, or null.
     const Attack* AttackOf(uint32_t row) const { return row < of.size() && of[row] != kNoMove ? &list[of[row]] : nullptr; }
     uint32_t AttacksOf(uint8_t group) const { return group < kWeaponGroups ? perGroup[group] : 0; }
+    // Learned downed-foe targeting (measured from the player's own downed attacks, never hardcoded):
+    // downBias: where along pelvis (0.0) -> head (1.0) the player's weapon tip strikes (-0.35 = legs/thighs, 0 = pelvis, 1 = head).
+    // downStrikeM: 75th percentile distance to that learned target point where the player begins finishing blows (positioning first).
+    // downPitchDeg: median camera pitch when beginning a downed strike (used to ease camera pitch down smoothly).
+    static constexpr uint32_t kMinDownAim = 5;
+    static float DownTargetDist(const float* f, float bias) {
+        const float tx = f[17] + bias * (f[19] - f[17]), ty = f[18] + bias * (f[20] - f[18]);
+        return std::hypot(tx, ty);
+    }
+    bool downAimOn = false;
+    float downBias = 0.f;
+    float downStrikeM = kWalkOffM;
+    float downPitchDeg = 0.f;
     // What Fetch.log says as the clone loads.
     std::string Line() const {
-        char b[640];
+        char b[760];
         std::snprintf(b, sizeof b, "%zu attacks (%u on a foe down, at %.0f%% of the rate on a standing foe in reach), %.0f ms long at the median; waits between two in reach %.0f ms at the median, "
                       "%.0f ms at the 90th percentile (%zu waits); first attack %.0f ms after coming into reach (%zu times); attacks begun within %.1f m (%.1f m by where the foe was going); "
                       "out of reach %.0f ms at the 90th percentile before closing in (%zu times; 0: too few, no closing urge); %u rows of getting up",
                       list.size(), downStarts, double(finishShare) * 100, double(lengthP50), double(idleP50), double(idleP90), idle.size(), double(firstP50), first.size(), double(reachM), double(predReachM),
                       double(approachP90), approach.size(), riseRows);
-        return b;
+        std::string s = b;
+        if (downAimOn) {
+            std::snprintf(b, sizeof b, "; downed aim: bias %.2f (0 pelvis, 1 head), strike <= %.2f m, pitch %.0f deg", double(downBias), double(downStrikeM), double(downPitchDeg));
+            s += b;
+        }
+        return s;
     }
     std::vector<uint8_t> kind;     // RowKind, a byte a row (Mind::sorts)
     std::vector<uint32_t> of;      // each row's move in list, or kNoMove
@@ -173,6 +192,33 @@ public:
         return d > 1e-3f && (f[9] * f[17] + f[10] * f[18]) / d > kClosingSpeed;
     }
 private:
+    // Learn where on a downed foe this player actually strikes (pelvis=0 .. head=1, negative=legs), from what distance, and at what pitch.
+    void LearnDowned(const Db& db) {
+        if (downStarts < kMinDownAim) return;
+        std::vector<float> biases, pitches;
+        for (const Attack& m : list) {
+            if (!m.downed) continue;
+            pitches.push_back(db.row(m.first)[12] * 60.f);
+            for (uint32_t r = m.first; r <= m.last && r < db.rows(); ++r) {
+                const float* f = db.row(r);
+                const float dx = f[19] - f[17], dy = f[20] - f[18];
+                const float len2 = dx * dx + dy * dy;
+                if (len2 < .0225f || len2 > 2.25f) continue;   // ambiguous (<15 cm) or invalid (>1.5 m) head-pelvis span
+                const float u = ((f[0] - f[17]) * dx + (f[1] - f[18]) * dy) / len2;
+                biases.push_back(std::clamp(u, -.35f, 1.f));
+            }
+        }
+        if (biases.size() < kMinDownAim) return;
+        downBias = std::clamp(Q(biases, .5), -.35f, 1.f);
+        downPitchDeg = std::clamp(Q(pitches, .5), -65.f, 10.f);
+        std::vector<float> dists;
+        for (const Attack& m : list) {
+            if (!m.downed) continue;
+            dists.push_back(DownTargetDist(db.row(m.first), downBias));
+        }
+        downStrikeM = std::clamp(Q(dists, .75), .8f, kWalkOffM);
+        downAimOn = true;
+    }
     // Rise and Hang rows, and the player's times out of reach. Neither kind is put on a row of a move.
     void Mark(const Db& db, const std::vector<float>& t, const std::vector<uint8_t>& fresh) {
         const uint32_t n = db.rows();

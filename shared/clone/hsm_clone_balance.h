@@ -21,13 +21,13 @@ constexpr float kWhipCm = 30.f, kLowRoot = 65.f, kSteadyMs = 250.f;
 
 class BalanceGuard {
 public:
-    // dislocationCm: VSize(Movement Dislocation). rootHeight: Crouched Height over the scale. The keys and the move axes are
-    // changed in place.
-    void Step(float dislocationCm, float rootHeight, bool crouched, bool fallen, float dtMs, uint32_t& buttons, float& forward, float& right) {
+    // dislocationCm: VSize(Movement Dislocation). rootHeight: Crouched Height over the scale. afterCut: true only right after a
+    // clip cut, so intentional whips / Run+Jump launches inside an unbroken recorded clip are never stripped.
+    void Step(float dislocationCm, float rootHeight, bool crouched, bool fallen, float dtMs, uint32_t& buttons, float& forward, float& right, bool afterCut = true) {
         allMs_ += dtMs; sinceMs_ = std::min(sinceMs_ + dtMs, 1e9f);
         if (fallen || crouched) { ms_ = 0; wasOff_ = false; Remember(buttons, forward, right); return; }
         const bool off = dislocationCm > kWhipCm || rootHeight < kLowRoot;
-        if (off && !wasOff_) { ++spells_; ms_ = kSteadyMs; }   // going off: kSteadyMs, once
+        if (off && !wasOff_ && afterCut) { ++spells_; ms_ = kSteadyMs; }   // going off right after a clip cut: kSteadyMs, once
         wasOff_ = off;
         if (ms_ > 0) {
             ms_ -= dtMs;
@@ -36,7 +36,8 @@ public:
             changed |= Hold(buttons, forward, lastF_, uint32_t(Action::KeyForward), uint32_t(Action::KeyBack));
             changed |= Hold(buttons, right, lastR_, uint32_t(Action::KeyRight), uint32_t(Action::KeyLeft));
             const uint32_t run = 1u << uint32_t(Action::Run);
-            if (buttons & run) { buttons &= ~run; changed = true; }
+            const uint32_t jump = 1u << uint32_t(Action::Jump);
+            if ((buttons & run) && !(buttons & jump)) { buttons &= ~run; changed = true; }   // never kill Run during a jump launch
             if (changed) { ++held_; sinceMs_ = 0; }
         }
         Remember(buttons, forward, right);

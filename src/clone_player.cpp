@@ -527,6 +527,7 @@ void ClonePlayer::BeginLife(UObject* lockFrom, uint32_t now) {
     score_ = clone::LifeScore{};
     lifeOpen_ = true; youDown_ = false;
     fallHist_.clear(); fallSnapAt_ = fallsSaid_ = selfFalls_ = 0; wasFallen_ = false; standUp_ = {}; balance_.Reset();
+    balMoves_ = balFeetMoves_ = 0; balSinceCutMs_ = 1e6f;
     // The camera lock turns at the player's own Lock On Strength: the clone's fighter has none (KeepRemoteFighter).
     const double* strength = lockFrom ? Field<double>(lockFrom, "Lock on Strength") : nullptr;
     const float lock = strength && *strength > 0 ? float(*strength) : clone::kLockStrength;
@@ -646,11 +647,11 @@ void ClonePlayer::Play(Adapter& a, B& brain, game::FightWatch& watch, UObject* m
                         brain.PrevTurn(), brain.PrevLook(), brain.buttons(), brain.guardR(), brain.guardL(), seen);
         const auto t0 = std::chrono::steady_clock::now();
         if constexpr (std::is_same_v<B, clone::Driver>) {
-            if (brain.rework().windup > 0) {   // foe_windup: where its foe's arms are in its view, as the recorder keeps them (Seen v2)
-                static constexpr int kArmBones[4] = {10, 12, 14, 16};   // upperarm_l, hand_l, upperarm_r, hand_r (kPoseBoneNames)
-                clone::Arms arms{};
-                for (int k = 0; k < 4; ++k) arms[size_t(k)] = clone::PlaceInView(mine.bones[0].pos, brain.yaw(), theirs.bones[kArmBones[k]].pos);
-                brain.SetFoeArms(arms, true);
+            if (brain.rework().combatAware || brain.rework().windup > 0) {
+                clone::RowSeen liveSeen{};
+                hsm::game::FillSeenV2V3(w, mine, theirs, brain.yaw(), liveSeen);
+                if (brain.rework().windup > 0) brain.SetFoeArms(liveSeen.foeArms, liveSeen.armsKnown);
+                if (brain.rework().combatAware) brain.SetLiveSeen(liveSeen);
             }
         }
         if constexpr (std::is_same_v<B, clone::Driver>) if (brain.rework().path) FollowPath(a, w, me, mine.bones[0].pos, brain.yaw(), now, seen);
@@ -723,7 +724,15 @@ void ClonePlayer::Play(Adapter& a, B& brain, game::FightWatch& watch, UObject* m
                     crouched && rest ? "crouched and resting" : rest ? "resting" : "crouched", standUp_.tries(), (now - cameAt_) / 1000.0, life_);
         if (standUp_.stood() && standUp_.stoodUp <= 20) HSM_LOG("%s: crouch_fix: it stands", Tag());
     }
-    if (balanceOn_) {   // balance_guard: its legs come back under it before it steps the other way (hsm_clone_balance.h)
+    if (balanceOn_) {   // balance_guard: guard clip-cut whip reversals without stripping intentional mid-clip crazy movement
+        bool afterCut = true;
+        if constexpr (!std::is_same_v<B, clone::ModelBrain>) {
+            const uint32_t hm = brain.hands().moves(), fm = brain.rework().split ? brain.feet().moves() : 0u;
+            const bool cut = hm != balMoves_ || fm != balFeetMoves_;
+            balMoves_ = hm; balFeetMoves_ = fm;
+            balSinceCutMs_ = cut ? 0.f : std::min(balSinceCutMs_ + dt * 1000.f, 1e6f);
+            afterCut = balSinceCutMs_ <= clone::kSteadyMs;
+        }
         bool fallen = false, crouchedNow = false, restNow = false;
         GetBool(w, "Fallen", fallen);
         if (!GetBool(w, "Is Crouched??", crouchedNow)) GetBool(w, "Is Crouched", crouchedNow);   // 26641406 on, then 24185754
@@ -734,7 +743,7 @@ void ClonePlayer::Play(Adapter& a, B& brain, game::FightWatch& watch, UObject* m
         if (disl && height) {
             const double sx = scale && scale->x > 0 ? scale->x : 1.0;
             balance_.Step(float(std::sqrt(disl->x * disl->x + disl->y * disl->y + disl->z * disl->z)), float(*height / sx), crouchedNow, fallen,
-                          dt * 1000.f, f.buttons, f.axes[size_t(Axis::MoveForward)], f.axes[size_t(Axis::MoveRight)]);
+                          dt * 1000.f, f.buttons, f.axes[size_t(Axis::MoveForward)], f.axes[size_t(Axis::MoveRight)], afterCut);
         }
     }
     f.axes[clone::kTurn] = std::clamp(o.axes[clone::kTurn] * sens, -kAxisLimit, kAxisLimit);

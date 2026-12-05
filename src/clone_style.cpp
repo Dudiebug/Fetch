@@ -517,8 +517,9 @@ static int SeeOthers(Adapter& adapter, UObject* me, UObject* foe, const sync::V3
     return all;
 }
 
-// Seen v2 (0.7.1), every row (they move each frame): the fighter's own aim, where its foe's arms are in its view, the build.
-static void SeeV2(UObject* me, const sync::PoseFrame& mine, const sync::PoseFrame& theirs, float yaw, clone::RowSeen& seen) {
+// Seen v2 + v3 (every row): weapon Aim Vector, foe arm bones, build, full own/foe grips, stance flags, and offhand/shield tips.
+void FillSeenV2V3(UObject* me, const sync::PoseFrame& mine, const sync::PoseFrame& theirs, float yaw, clone::RowSeen& seen) {
+    seen.v2 = true;
     seen.aimKnown = false;
     if (const FVector* aim = Field<FVector>(me, "Aim Vector")) {
         seen.aimKnown = std::isfinite(aim->x) && std::isfinite(aim->y);
@@ -528,6 +529,45 @@ static void SeeV2(UObject* me, const sync::PoseFrame& mine, const sync::PoseFram
     static constexpr int kArmBones[4] = {10, 12, 14, 16};   // upperarm_l, hand_l, upperarm_r, hand_r (kPoseBoneNames)
     for (int k = 0; k < 4; ++k) seen.foeArms[size_t(k)] = clone::PlaceInView(mine.bones[0].pos, yaw, theirs.bones[kArmBones[k]].pos);
     seen.build = SteamBuild();
+
+    seen.v3 = true;
+    auto packGrip = [](const sync::GripState& g) -> uint16_t {
+        uint16_t f = 0;
+        if (g.offhand)    f |= clone::kGripOffhand;
+        if (g.altGrip)    f |= clone::kGripAlt;
+        if (g.mordhau)    f |= clone::kGripMordhau;
+        if (g.switched2H) f |= clone::kGripSwitched;
+        if (g.reverseR)   f |= clone::kGripReverse;
+        return f;
+    };
+    seen.myGripR = mine.grip.gripR;
+    seen.myGripL = mine.grip.gripL;
+    uint16_t mg = packGrip(mine.grip);
+    bool b = false;
+    if (GetBool(me, "R Hand Toggle", b) && b) mg |= clone::kGripRToggle;
+    if (GetBool(me, "L Hand Toggle", b) && b) mg |= clone::kGripLToggle;
+    if (GetBool(me, "Left Arm Dominates", b) && b) mg |= clone::kGripLeftDom;
+    if (GetBool(me, "Master Stroke Grip", b) && b) mg |= clone::kGripMasterStroke;
+    seen.myGripFlags = mg;
+
+    seen.foeGripR = theirs.grip.gripR;
+    seen.foeGripL = theirs.grip.gripL;
+    seen.foeGripFlags = uint8_t(packGrip(theirs.grip) & 0x1Fu);
+
+    uint8_t st = 0;
+    bool crouched = false;
+    if (!GetBool(me, "Is Crouched??", crouched)) GetBool(me, "Is Crouched", crouched);
+    if (crouched) st |= clone::kStanceCrouched;
+    if (GetBool(me, "Combat Stance", b) && b) st |= clone::kStanceCombat;
+    if (GetBool(me, "Pain Shock", b) && b) st |= clone::kStancePainShock;
+    if (GetBool(me, "Dolphin Dive Interval", b) && b) st |= clone::kStanceDive;
+    if (GetBool(me, "Rest", b) && b) st |= clone::kStanceRest;
+    seen.stanceFlags = st;
+
+    seen.myTipLKnown = mine.weapons[1].present;
+    seen.myTipL = seen.myTipLKnown ? clone::PlaceInView(mine.bones[0].pos, yaw, mine.weapons[1].tip) : std::array<float, 3>{};
+    seen.foeTipLKnown = theirs.weapons[1].present;
+    seen.foeTipL = seen.foeTipLKnown ? clone::PlaceInView(mine.bones[0].pos, yaw, theirs.weapons[1].tip) : std::array<float, 3>{};
 }
 
 void StyleRecorder::Tick(Adapter& adapter, UObject* me, UObject* clone, bool fightLevel, bool online, bool paused, float dt, const std::string& name) {
@@ -615,7 +655,7 @@ void StyleRecorder::Tick(Adapter& adapter, UObject* me, UObject* clone, bool fig
                 if (mv.state & kVitalsStateGiveUp) { collector_.GaveUp(); collector_.Break(); }   // the fight is over for me: no style in this
                 else {
                     collector_.Row({&mine, &mv, watch_.cover(clone::kMe), forged_}, {&theirs, &tv, watch_.cover(clone::kFoe), foeForged_}, looseThere_ ? &loose_ : nullptr, uint64_t(uint32_t(foeIndex_)));
-                    SeeV2(me, mine, theirs, p.yaw, seen_);
+                    FillSeenV2V3(me, mine, theirs, p.yaw, seen_);
                     collector_.Seen(seen_);
                 }
             }
@@ -709,7 +749,7 @@ void SeatRecorder::Tick(Adapter& a, UObject* me, UObject* foe, const clone::Play
                 if (mv.state & kVitalsStateGiveUp) collector_.Break();
                 else {
                     collector_.Row({&mine, &mv, myCover, forged_}, {&theirs, &tv, foeCover, foeForged_}, looseThere_ ? &loose_ : nullptr, uint64_t(uint32_t(ObjectIndex(foe))));
-                    SeeV2(me, mine, theirs, p.yaw, seen_);
+                    FillSeenV2V3(me, mine, theirs, p.yaw, seen_);
                     collector_.Seen(seen_);
                 }
             }

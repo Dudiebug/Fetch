@@ -45,6 +45,7 @@
 #include "hsm_clone_intent.h"
 #include "hsm_clone_windup.h"
 #include "hsm_clone_anticip.h"
+#include "hsm_clone_rhythm.h"
 #include "hsm_clone_profile.h"
 #include "hsm_clone_purpose.h"
 #include "hsm_clone_tipaim.h"
@@ -66,7 +67,8 @@ struct Rework {
     float edge = 0;        // arena_edge: 0 to 1
     float tipAim = 0;      // tip_aim: 0 to 1
     float windup = 0;      // foe_windup: 0 to 1 (off unless set, 0.7.4)
-    float anticipation = 0;   // anticipation: 0 to 1 (hsm_clone_anticip.h, 0.7.4)
+    float anticipation = 0;   // anticipation: 0 to 1 (hsm_clone_anticip.h, default 1 with rework)
+    float rhythm = 0;         // rhythm: 0 to 1 (hsm_clone_rhythm.h, 5 s macro-tempo brain + RhythmNet, default 1 with rework)
     float stay = 0;        // stay: what the row ahead of the move playing costs, kMinStay to 1; 0: kStay
     bool keepWeapon = false;   // keep_weapon (ReadRework has it on unless set to 0)
     bool axisCarry = false;    // axis_carry (likewise)
@@ -78,6 +80,8 @@ struct Rework {
     bool recallLives = false;  // recall_lives
     bool reachWeights = false; // reach_weights (with rework, from 0.7.4): the foe's place, head and tip count more, guards and Run less (ReachWeigh)
     bool gripWeights = false;  // grip_weights (with rework, from 0.7.4): the hands match the fighter's own grip (offhand, alt grip, mordhau)
+    bool combatAware = false;  // combat_aware (with rework): match weapon placement (Aim Vector), full Seen v3 grips/stance/offhand tips, and foe reach/facing/health/stamina
+    bool staminaMgmt = false;  // stamina_mgmt (with rework): weight own stamina for hands+feet and gate clone_intent urge/force when gassed
     float handsVel = 0;        // hands_vel: 0 to 1
     bool stdWeights = false;   // std_weights
     bool situWeights = false;  // situ_weights
@@ -91,7 +95,7 @@ constexpr float kStayBefore = .75f;      // blind_ab=stay: the side that is off,
 constexpr float kEventPeekMs = 50.f;     // event_looks: how often it peeks
 constexpr float kGripWeights[3] = {.5f, 1.f, 1.f};   // grip_weights: offhand, alt grip, mordhau (features 46..48)
 // The defaults rework=1 gives these parts from 0.7.4 (0 before; set 0 to go back), and what blind_ab= turns on.
-constexpr float kTipAimOn = .6f, kSharpnessOn = .25f, kHandsVelOn = .5f;
+constexpr float kTipAimOn = .6f, kSharpnessOn = .25f, kHandsVelOn = .5f, kAnticipOn = 1.f, kRhythmOn = 1.f;
 // reach_weights: the foe's pelvis (17, 18) counted at 1.5, its head (19..21) and weapon tip (24..26) at .75, both up from .25;
 // the guards (39, 40) at 2 and Run (41) at 1.5, down from 4. So a fighter is matched first on where its foe is, and a player
 // who guards or sprints a lot is not held in that by its own last input. The lab's match with the player's next input went
@@ -101,6 +105,20 @@ inline void ReachWeigh(float* w) {
     for (int k : {19, 20, 21, 24, 25, 26}) w[k] = .75f;
     w[39] = w[40] = 2.f;
     w[41] = 1.5f;
+}
+// combat_aware: already-recorded features that previously had weight 0 — foe weapon reach (44..45), foe offhand (49),
+// foe health (54), foe stamina (63), foe facing (76..78), and own health (79). Pairs with SeenMatchCost (Aim Vector + Seen v3).
+inline void CombatAwareWeigh(float* w) {
+    w[44] = std::max(w[44], .5f); w[45] = std::max(w[45], .5f);
+    w[49] = std::max(w[49], .5f);
+    w[54] = std::max(w[54], .3f);
+    w[63] = std::max(w[63], .2f);
+    w[76] = std::max(w[76], .5f); w[77] = std::max(w[77], .5f); w[78] = std::max(w[78], .8f);
+    w[79] = std::max(w[79], .3f);
+}
+// stamina_mgmt: raise own stamina (feature 15) from 0.0625 to 0.8 so both hands and feet match low-stamina clips when gassed.
+inline void StaminaWeigh(float* w) {
+    w[15] = std::max(w[15], .8f);
 }
 constexpr float kCouple = .5f;           // split: what the feet see of the weapon, as a share of its usual weight (.25 before 0.7.4)
 constexpr float kLooseWeight = .25f;     // loose: the weapon on the ground counts as the foe's place does
@@ -138,12 +156,13 @@ Rework ReadRework(Get&& get) {
     r.vote = num("vote", 0, 4); r.sharpness = numOr("sharpness", 0, 1, kSharpnessOn); r.sequence = num("sequence", 0, 1);
     r.phases = num("phases", 0, 1); r.habits = num("habits", 0, 1); r.feetNet = num("feet_net", 0, 1);
     r.edge = num("arena_edge", 0, 1); r.tipAim = numOr("tip_aim", 0, 1, kTipAimOn); r.windup = num("foe_windup", 0, 1);
-    r.anticipation = num("anticipation", 0, 1);
+    r.anticipation = numOr("anticipation", 0, 1, kAnticipOn);
+    r.rhythm = numOr("rhythm", 0, 1, kRhythmOn);
     const float stay = num("stay", 0, 1);
     r.stay = stay > 0 ? std::max(stay, kMinStay) : 0.f;
     r.keepWeapon = std::string(get("keep_weapon")) != "0";
     r.axisCarry = onUnlessOff("axis_carry"); r.aimOverflow = onUnlessOff("aim_overflow"); r.keepGuard = onUnlessOff("keep_guard"); r.spliceGuards = onUnlessOff("splice_guards"); r.combatLooks = onUnlessOff("combat_looks"); r.swingFeet = onUnlessOff("swing_feet");
-    r.recallLives = on("recall_lives", true); r.gripWeights = on("grip_weights", true); r.reachWeights = on("reach_weights", true);
+    r.recallLives = on("recall_lives", true); r.gripWeights = on("grip_weights", true); r.reachWeights = on("reach_weights", true); r.combatAware = on("combat_aware", true); r.staminaMgmt = on("stamina_mgmt", true);
     r.handsVel = numOr("hands_vel", 0, 1, kHandsVelOn);
     r.stdWeights = on("std_weights", false); r.situWeights = on("situ_weights", false);
     r.intent = onUnlessOff("clone_intent");
@@ -153,6 +172,7 @@ Rework ReadRework(Get&& get) {
     const std::string fin = get("clone_finish");
     if (fin == "0" || fin == "player") r.intentTune.finish = 1.f;
     r.intentTune.breaks = std::string(get("intent_breaks")) != "0";
+    r.intentTune.staminaGate = r.staminaMgmt;
     return r;
 }
 // The stay a brain is given: stay= when set, else kStay, as before it could be set.
@@ -173,12 +193,13 @@ inline std::string Describe(const Rework& r) {
     if (r.tipAim > 0) { std::snprintf(b, sizeof b, "tip_aim %.2f", double(r.tipAim)); add(true, b); }
     if (r.windup > 0) { std::snprintf(b, sizeof b, "foe_windup %.2f", double(r.windup)); add(true, b); }
     if (r.anticipation > 0) { std::snprintf(b, sizeof b, "anticipation %.2f", double(r.anticipation)); add(true, b); }
+    if (r.rhythm > 0) { std::snprintf(b, sizeof b, "rhythm %.2f", double(r.rhythm)); add(true, b); }
     if (r.stay > 0) { std::snprintf(b, sizeof b, "stay %.2f", double(r.stay)); add(true, b); }
     add(r.keepWeapon, "keep_weapon"); add(r.intent, r.intentTune.finish > 1.f ? "clone_intent" : "clone_intent (no finishing)");
     add(r.intent && r.intentTune.breaks, "intent_breaks"); add(r.intent && r.intentTune.rise < 1.f, "clone_rise"); add(r.intent && r.intentTune.close > 1.f, "clone_close");
     add(r.intent && r.intentTune.intercept, "clone_intercept");
     add(r.axisCarry, "axis_carry"); add(r.axisCarry && r.aimOverflow, "aim_overflow"); add(r.keepGuard, "keep_guard"); add(r.keepGuard && r.spliceGuards, "splice_guards"); add(r.combatLooks, "combat_looks"); add(r.split && r.intent && r.swingFeet, "swing_feet");
-    add(r.recallLives, "recall_lives"); add(r.gripWeights, "grip_weights"); add(r.reachWeights, "reach_weights");
+    add(r.recallLives, "recall_lives"); add(r.gripWeights, "grip_weights"); add(r.reachWeights, "reach_weights"); add(r.combatAware, "combat_aware"); add(r.staminaMgmt, "stamina_mgmt");
     if (r.handsVel > 0) { std::snprintf(b, sizeof b, "hands_vel %.2f", double(r.handsVel)); add(true, b); }
     add(r.stdWeights, "std_weights"); add(r.situWeights, "situ_weights");
     return s.empty() ? "off" : s;
@@ -208,7 +229,8 @@ inline bool SetPart(Rework& r, const std::string& key, bool on) {
     else if (key == "arena_edge") r.edge = on ? 1.f : 0.f;
     else if (key == "tip_aim") r.tipAim = on ? kTipAimOn : 0.f;
     else if (key == "foe_windup") r.windup = on ? 1.f : 0.f;
-    else if (key == "anticipation") r.anticipation = on ? 1.f : 0.f;
+    else if (key == "anticipation") r.anticipation = on ? kAnticipOn : 0.f;
+    else if (key == "rhythm") r.rhythm = on ? kRhythmOn : 0.f;
     else if (key == "stay") r.stay = on ? kBlindStay : kStayBefore;
     else if (key == "keep_weapon") r.keepWeapon = on;
     else if (key == "clone_intent") r.intent = on;
@@ -225,6 +247,8 @@ inline bool SetPart(Rework& r, const std::string& key, bool on) {
     else if (key == "recall_lives") r.recallLives = on;
     else if (key == "grip_weights") r.gripWeights = on;
     else if (key == "reach_weights") r.reachWeights = on;
+    else if (key == "combat_aware") r.combatAware = on;
+    else if (key == "stamina_mgmt") { r.staminaMgmt = on; r.intentTune.staminaGate = on; }
     else if (key == "hands_vel") r.handsVel = on ? kHandsVelOn : 0.f;
     else if (key == "std_weights") r.stdWeights = on;
     else if (key == "situ_weights") r.situWeights = on;
@@ -249,7 +273,7 @@ constexpr uint32_t kFootBits = (1u << kKeyBit) | (1u << (kKeyBit + 1)) | (1u << 
 // everything but the fighter's own movement and keys.
 inline void SplitWeights(const float* base, float* feet, float* hands, float couple = kCouple) {
     for (int k = 0; k < kFeatures; ++k) { feet[k] = 0; hands[k] = base[k]; }
-    for (int k : {9, 10, 11, 17, 18, 19, 20, 21, 22, 23, 31, 35, 36, 37, 38, 41}) feet[k] = base[k];
+    for (int k : {9, 10, 11, 15, 17, 18, 19, 20, 21, 22, 23, 31, 35, 36, 37, 38, 41, 44, 45, 76, 77, 78}) feet[k] = base[k];
     for (int k : {3, 4, 5, 33, 34, 39, 40}) feet[k] = base[k] * couple;
     for (int k : {9, 10, 11, 22, 23, 31, 35, 36, 37, 38, 41}) hands[k] = 0;
 }
@@ -320,12 +344,14 @@ struct Notes {
     Attacks moves;              // clone_intent: the player's attacks (empty: off)
     WindupRows windup;          // foe_windup: each row's foe wind-up (off: the recording keeps no foe arms)
     FoeHistRows hist;           // anticipation: each row's foe history
+    RhythmModel rhythm;         // rhythm: 5-second macro-tempo rows + RhythmNet
     Notes() = default;
     // withMoves: cut the moves even with clone_intent off (blind_ab=clone_intent turns it on and off a life at a time).
     Notes(const Db& db, const Rework& rw, bool withMoves = false) {
         if (rw.intent || withMoves) moves = Attacks(db);
         windup = WindupRows(db);   // a byte a row; blind_ab=foe_windup needs it either side
         hist = FoeHistRows(db);    // likewise for blind_ab=anticipation
+        rhythm = RhythmModel(db);  // likewise for blind_ab=rhythm
         if (rw.purpose) purposes = Purposes(db);
         if (rw.feetNet > 0) feetNet = FeetNet(db, rw.feetNet);
         if (rw.edge > 0) footWay = rw.feetNet > 0 ? feetNet.way : FootWays(db);
@@ -429,6 +455,11 @@ public:
         if (notes.habits.on()) habits_ = &notes.habits;
         if (rw.windup > 0 && notes.windup.on()) windup_ = &notes.windup;
         if (rw.anticipation > 0 && notes.hist.on()) hist_ = &notes.hist;
+        if (rw.rhythm > 0 && notes.rhythm.on()) rhythm_ = &notes.rhythm;
+        if (rw.intent && notes.moves.downAimOn) {
+            downAimOn_ = true; downBias_ = notes.moves.downBias;
+            hands_.SetDownAim(notes.moves.downBias, notes.moves.downPitchDeg, true);
+        }
         if (rw.edge > 0 && notes.footWay.size() == db.rows()) footWay_ = notes.footWay.data();
         // std_weights: over the weights as the rework gives them (grip and reach included), kept as copies.
         if (rw.stdWeights) { const auto w = StdWeights(db, Adjusted(kWeights).data()); SetBaseWeights(w.data(), false); }
@@ -467,6 +498,8 @@ public:
         std::copy(given, given + kFeatures, b.begin());
         if (rw_.gripWeights) for (int k = 0; k < 3; ++k) b[size_t(kMyOffhand + k)] = std::max(b[size_t(kMyOffhand + k)], kGripWeights[k]);
         if (rw_.reachWeights) ReachWeigh(b.data());
+        if (rw_.combatAware) CombatAwareWeigh(b.data());
+        if (rw_.staminaMgmt) StaminaWeigh(b.data());
         return b;
     }
     // adjust false: given already has the rework's parts in it (Adjusted).
@@ -489,6 +522,11 @@ public:
     // foe_windup: where the clone's foe's upper arms and hands are in its view (RowSeen::foeArms), before a look; known false: not read.
     void SetFoeArms(const Arms& arms, bool known) { foeWindup_ = known ? WindupOf(arms) : Windup::Unknown; }
     Windup foeWindup() const { return foeWindup_; }
+    // combat_aware: the clone's live Seen v2/v3 state (weapon placement, grips, stance, offhand tips), before a look.
+    void SetLiveSeen(const RowSeen& s) {
+        liveSeen_ = s;
+        hands_.SetSeen(rw_.combatAware && (s.v2 || s.v3) ? &liveSeen_ : nullptr);
+    }
     // anticipation: the clone's foe as it sees it this frame (from the poses; called between looks too, so its history is full).
     void SeeFoe(const sync::PoseFrame& me, const sync::PoseFrame& foe) { if (hist_) histLive_.Push(FoePointOf(me, foe, clockMs_, yaw())); }
     void SeeFoe(const float* row) { if (hist_) histLive_.Push(FoePointOf(row, clockMs_, yaw())); }   // the same, from a row of Features
@@ -517,7 +555,11 @@ public:
         habitHealth_ = -1;
         guard_.Reset(); guard_.ResetCounts(); guardMoves_ = 0; sinceCutMs_ = kOffhandCutMs; swap_.Reset(); seenOffhand_ = false; seenAltGrip_ = false;
         jolts_ = 0; hurtSeen_ = 0; swingStepsMs_ = 0; windupSeen_.fill(0);
+        liveSeen_ = RowSeen{}; hands_.SetSeen(nullptr);
         histLive_.Clear(); histRead_ = histSwung_ = histNot_ = 0;
+        rhythmLive_.Clear(); rhythmRead_ = 0; rhythmPostures_.fill(0);
+        hands_.SetRhythm(nullptr, nullptr, nullptr, 0); feet_.SetRhythm(nullptr, nullptr, nullptr, 0);
+        hands_.SetSort(kSortRhythm, nullptr, nullptr); feet_.SetSort(kSortRhythm, nullptr, nullptr);
         if (lifeRecall_.bound() && lives_++ > 0) lifeRecall_.NewLife();
         armed_ = false; seenOnce_ = false; losses_ = 0; lost_.clear(); clockMs_ = 0; letGoSeen_ = 0; letGoAtMs_ = -1;
     }
@@ -547,7 +589,8 @@ public:
         armed_ = armed; seenOnce_ = true;
         // Empty hands and a weapon lying near: where it lies counts, for the feet of a split or for the one brain. situ_weights:
         // what counts in the situation it is in now.
-        Weigh((rw_.loose || chooser_.on()) && !Armed(seen) && LooseThere(seen), rw_.situWeights ? SituOf(seen) : Situ::None);
+        Weigh((rw_.loose || chooser_.on()) && !Armed(seen) && LooseThere(seen), rw_.situWeights ? SituOf(seen) : Situ::None,
+              downAimOn_ && FoeDown(seen) && downBias_ > .35f);
         if (chooser_.on()) {   // what it is for now: moments of another purpose cost more, and going for a weapon it faces the weapon
             look_.purpose = chooser_.Choose(seen, sinceChooseMs_, [&] {
                 const uint32_t fits = (rw_.split ? feet_ : hands_).Peek(seen);   // where to go is the feet's
@@ -574,6 +617,24 @@ public:
             for (Brain* b : {&hands_, &feet_}) b->SetHist(read ? hist_->rows() : nullptr, hist_->knownRows(), histLive_.now(), w);
             if (!read) ++histNot_;
             else { ++histRead_; if (histLive_.now()[1] > .5f) ++histSwung_; }
+        }
+        if (rhythm_) {   // rhythm: 5-second macro-tempo matching + RhythmNet posture bias
+            rhythmLive_.Push(RhythmPointOf(seen, clockMs_));
+            const bool read = rhythmLive_.known();
+            const float w = kRhythmWeight * rw_.rhythm;
+            for (Brain* b : {&hands_, &feet_}) b->SetRhythm(read ? rhythm_->rowData() : nullptr, rhythm_->knownRows(), rhythmLive_.now(), w);
+            if (read) {
+                ++rhythmRead_;
+                const RhythmPosture p = rhythm_->Table(rhythmLive_.now(), seen[15], FoeMetres(seen), rw_.rhythm, rhythmCost_.data());
+                ++rhythmPostures_[size_t(p)];
+                if (rhythm_->netOn) {
+                    hands_.SetSort(kSortRhythm, rhythm_->postureOf(), rhythmCost_.data());
+                    feet_.SetSort(kSortRhythm, rhythm_->postureOf(), rhythmCost_.data());
+                }
+            } else {
+                hands_.SetSort(kSortRhythm, nullptr, nullptr);
+                feet_.SetSort(kSortRhythm, nullptr, nullptr);
+            }
         }
         if (habits_) {   // habits: the habits of the kind of moment the clone is in now cost less (hurt: as the row's hits would say)
             float health = 0;
@@ -741,6 +802,11 @@ public:
                           double(kHistMs) / 1000.0, histRead_, histSwung_, histNot_);
             out += b;
         }
+        if (rhythm_) {
+            std::snprintf(b, sizeof b, "; rhythm (5 s): %u looks (press %u, trade %u, reset %u, circle %u)",
+                          rhythmRead_, rhythmPostures_[0], rhythmPostures_[1], rhythmPostures_[2], rhythmPostures_[3]);
+            out += b;
+        }
         if (rw_.split && rw_.swingFeet && intent_.on()) {
             std::snprintf(b, sizeof b, "; swing_feet: %.1f s of held swings played their own steps", double(swingStepsMs_) / 1000.0);
             out += b;
@@ -781,12 +847,13 @@ public:
     uint32_t RowOf(uint32_t sample) const { return db_.RowAt(sample); }
 private:
     static bool IsMoveAxis(Axis a) { return a == Axis::MoveForward || a == Axis::MoveRight; }
-    void Weigh(bool bare, Situ situ = Situ::None) {
+    void Weigh(bool bare, Situ situ = Situ::None, bool downHead = false) {
         const auto& hands = rw_.split ? (bare ? handsBare_ : handsW_) : (bare ? oneBare_ : one_);
-        if (situ == Situ::None) hands_.SetWeights(hands.data());
-        else {   // situ_weights: the hands (or the one brain) weigh what counts in this situation more
+        if (situ == Situ::None && !downHead) hands_.SetWeights(hands.data());
+        else {   // situ_weights or learned head-biased downed target
             situW_ = hands;
-            AddSitu(situW_.data(), situ);
+            if (situ != Situ::None) AddSitu(situW_.data(), situ);
+            if (downHead) { situW_[19] = std::max(situW_[19], 1.5f); situW_[20] = std::max(situW_[20], 1.5f); situW_[21] = std::max(situW_[21], 1.5f); }
             hands_.SetWeights(situW_.data());
         }
         if (rw_.split) feet_.SetWeights(bare ? feetBare_.data() : feetW_.data());
@@ -820,9 +887,17 @@ private:
     Windup foeWindup_ = Windup::Unknown;          // the clone's foe's, at the last SetFoeArms
     std::array<float, kWindups> windupCost_{};
     std::array<uint32_t, kWindups> windupSeen_{};  // looks, by the foe's wind-up, this life
+    RowSeen liveSeen_{};                          // combat_aware: live Seen v2/v3 state for hands_
     const FoeHistRows* hist_ = nullptr;           // anticipation: the recording's rows (null: off)
     FoeHistLive histLive_;
     uint32_t histRead_ = 0, histSwung_ = 0, histNot_ = 0;   // looks this life: read, of them just swung, not read
+    const RhythmModel* rhythm_ = nullptr;         // rhythm: 5-second macro-tempo model (null: off)
+    RhythmLive rhythmLive_;
+    std::array<float, kRhythmPostures> rhythmCost_{};
+    std::array<uint32_t, kRhythmPostures> rhythmPostures_{};
+    uint32_t rhythmRead_ = 0;
+    bool downAimOn_ = false;
+    float downBias_ = 0.f;
     std::array<float, kRowKinds> feetIntent_{};   // clone_rise and clone_close's costs, for the feet
     float swingStepsMs_ = 0;    // swing_feet: how long the steps came from the swing's own clip, this life
     float sinceChooseMs_ = 0;

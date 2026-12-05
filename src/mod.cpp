@@ -652,6 +652,16 @@ public:
         winGuard_.Tick(win, offline ? player_->fighter() : nullptr, offline ? adapter_.PlayerWillie(0) : nullptr);
         if (!player_->watching()) cloneWatch_.Pause();
         MenuTick(offline);
+        if (gauntlet_.on() && pilot_.on()) {
+            UObject* me = adapter_.PlayerWillie(0);
+            if (!pilot_.roundOver()) { if (me) gauntletMe_ = me; }
+            else if (me && gauntletMe_ && me != gauntletMe_ && !adapter_.IsDead(me)) {
+                // Free Mode Next Fight (Clean Up and Spawn Actors) spawned the next round's fighter in the same level.
+                foeBeaten_ = false;
+                GauntletRow(clone::GauntletWhy::Round, nullptr);
+                if (gauntlet_.on()) { gauntletMe_ = me; StartPilot(offline, "the next round", true); }
+            }
+        }
         PilotTick(offline, dt);
         GauntletTick(offline, dt);
         hire_.Tick(adapter_, cfg_, name_, offline, fightLevel_, dt);
@@ -931,6 +941,7 @@ private:
         gauntletTally_.Reset();
         if (const LifeResult* r = pilot_.lastLife()) gauntletTally_.Skip(r->life);   // Fight for me's lives before: not the gauntlet's
         gauntletWatch_.Reset();
+        gauntletMe_ = adapter_.PlayerWillie(0);
         pilotBack_ = false;
         StartPilot(offline, "the lab gauntlet", true);
         if (!pilot_.on()) { StopGauntlet("Fetch could not fight for you (the pilot line above says why)"); return; }
@@ -961,6 +972,7 @@ private:
         if (!gauntlet_.on()) return;
         const uint32_t done = gauntlet_.done();
         gauntlet_.Stop();
+        gauntletMe_ = nullptr;
         pilotBack_ = false;
         if (pilot_.on()) pilot_.Stop(adapter_, "the lab gauntlet stopped");
         if (gauntletCsv_) { std::fclose(gauntletCsv_); gauntletCsv_ = nullptr; }
@@ -1674,6 +1686,7 @@ private:
     clone::MergeResult merged_;
     std::string mergeName_, mergeNote_; // mergeNote_: what the last merge came to
     bool fightLevel_ = false;
+    UObject* gauntletMe_ = nullptr;
     WinGuard winGuard_;
     bool foeBeaten_ = false;      // this level: the player has beaten a clone (clone::HoldsStockWin)
     uint32_t beatenSeen_ = 0;

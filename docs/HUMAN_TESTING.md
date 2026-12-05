@@ -1345,3 +1345,27 @@ On build 26641406 or later (Half Sword 7.0); send `Fetch.log` after each step.
 374. A recording that crouches to duck swings. Expected: the clone crouches when the recorded moment is crouched (one tap), stays
      crouched while it is, and stands when the recording stands; never stuck crouched across a cut.
 375. A recording with a dive (Crouch Hold, then down at once). Expected: the clone dives there instead of the press being dropped.
+
+### Next Fight button in Free Mode (`bugfix/next-fight-button`) — PENDING — HUMAN TESTING
+
+376. In Free Mode, start Fight for me with `pilot_rounds=next` or the Lab Gauntlet (`↑ ↑ ↓ ↓ ← → ← →`) and let a round end. Expected: `UI_NextFIght`'s Next Fight button (`Button_0`) starts the next Free Mode fight instead of returning to the Tavern (`Fetch.log`: `pilot: rounds: clicked UI_NextFIght's Next Fight: on to the next round`).
+
+### Same-level Free Mode next round (`bugfix/gauntlet-same-level-round`) — PENDING — HUMAN TESTING
+
+377. In Free Mode (same arena, random map off), start the Lab Gauntlet (`↑ ↑ ↓ ↓ ← → ← →`) and let at least 3 rounds finish. Expected: after `Next Fight` respawns the fighters in the same level (`Clean Up and Spawn Actors()`), each round writes its own 1-life row to `Fetch.gauntlet.csv` (with `off`/`on`, not `both`), the 20 s watchdog does not stop the gauntlet after round 1, and `pilot_rounds=next` outside the gauntlet also continues into rounds 2+.
+
+### Full combat awareness (`combat_aware`, `Seen` v3) — PENDING — HUMAN TESTING
+
+378. Fight against your own clone using an existing `.hsmclone` (no re-recording needed). Expected: the load line's `rework:` list includes `combat_aware`; weapon placement (`Aim Vector` from `Seen` v2) and foe facing/reach/offhand/health/stamina are matched immediately; `blind_ab=combat_aware` can compare on vs off across lives.
+379. Record a few rounds switching hands (`2H Switched Hands`), reverse grip (`R Hand Reverse Grip`), alt-grip/half-swording, and/or shield/dual-wield, then fight the updated clone. Expected: the clone matches your hand/grip/stance/offhand-tip state instead of picking clips from the opposite hand or grip.
+380. `combat_aware=0`: the load line's `rework:` list omits `combat_aware`, and the clone matches as before.
+
+### Crazy / flying movement preserved (`bugfix/preserve-crazy-movement`, 0.7.4-beta6) — PENDING — HUMAN TESTING
+
+381. Fight a clone recorded with high-momentum `Run + Jump` and directional whips (e.g. `PinklepuffJumper`). Expected: `balance_guard` only guards artificial reversals right after clip cuts (never mid-clip launches or `Run + Jump`), so the clone flies and jump-kicks as recorded.
+382. On Half Sword 7.0, `RowCrouched` requires `Seen` v3 `kStanceCrouched` or an actual recorded crouch press in the stretch, so jumps/leans where pelvis height dips below 0.65 no longer inject fake crouch taps.
+
+### Learned downed-foe aiming & positioning (`feat/learned-downed-aim`) — PENDING — HUMAN TESTING
+
+383. Knock down an opponent or let your clone knock you down. Expected: the load line logs `downed aim: bias X (0 pelvis, 1 head), strike <= Y m, pitch Z deg` learned from the recording; the clone walks into your recorded strike distance first instead of swinging from 1.6–2.5 m, faces your learned downed target instead of stalling in `facing=1` toward the pelvis, and eases camera pitch down toward your recorded finishing pitch.
+384. Circle, sprint, or jump behind the clone mid-swing or right after it turns. Expected: `intent_breaks` drops held swings if the opponent flanks past `100°`, and `facing_` ignores the 1 s `kFaceRestMs` cooldown when the opponent is behind (`> 95°` within `6 m`), so the clone re-acquires immediately instead of staring at empty air.

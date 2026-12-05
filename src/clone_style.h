@@ -54,6 +54,8 @@ std::wstring RecordingBase(const std::string& name);
 // A Name block on the end of a recording, its cut tail first dropped: the name it shows from now on (the last one counts), in
 // every Fetch. False when it is not a recording of this version or cannot be written.
 bool AppendNameBlock(const std::wstring& path, const std::string& name);
+// Seen v2 + v3 (weapon aim vector, foe arm bones, full own/foe grips, stance flags, offhand tips), shared by recorder and clone player.
+void FillSeenV2V3(ue::UObject* me, const sync::PoseFrame& mine, const sync::PoseFrame& theirs, float yaw, clone::RowSeen& seen);
 
 class StyleRecorder {
 public:

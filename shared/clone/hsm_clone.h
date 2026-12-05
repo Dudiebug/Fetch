@@ -71,7 +71,7 @@ constexpr uint32_t kSameRows = 9, kRecallMoves = 64;
 // Facing: a foe further than kFaceDeg off the camera is turned to first, at kFaceTurnDegS until within kFacedDeg, when it hurts
 // from there or the move picked had it in front (kMisfitDeg off this one); one behind (kBehindDeg) within kFaceNearM, always.
 // After kFaceGiveUpMs the clone fights as it stands, and does not turn so again for kFaceRestMs.
-constexpr float kFaceDeg = 75.f, kBehindDeg = 120.f, kFaceNearM = 3.f, kMisfitDeg = 60.f, kFacedDeg = 20.f, kFaceTurnDegS = 360.f, kFaceGiveUpMs = 1500.f, kFaceRestMs = 1000.f;
+constexpr float kFaceDeg = 75.f, kBehindDeg = 110.f, kFaceNearM = 4.5f, kMisfitDeg = 60.f, kFacedDeg = 20.f, kFaceTurnDegS = 360.f, kFaceGiveUpMs = 1500.f, kFaceRestMs = 1000.f;
 // The rework (docs/CLONE.md, "The rework"): each part has its own setting, and with all of them off the clone plays as it did.
 // Going nowhere: moving with the foe past kFarM, and neither within kWalkOffM of it nor newly armed kReachMs later. Waiting:
 // kWaitOutMs or more with no keys, a still mouse and both arms down while the foe stands out of reach.
@@ -363,10 +363,12 @@ struct NearTrace {
 // sorts: more ways of putting rows in kinds, each with what a row of each kind costs, times, in this search (1 or more); a sort
 // with no `of` is not used. Each part of the rework that needs one has its slot (kSortPhase and on).
 struct RowSort { const uint8_t* of = nullptr; const float* mult = nullptr; };
-constexpr int kFoeHist = 4;   // anticipation's values a row (hsm_clone_anticip.h FoeHist)
-constexpr int kRowSorts = 6;
+constexpr int kFoeHist = 4;     // anticipation's values a row (hsm_clone_anticip.h FoeHist)
+constexpr int kRhythmFeats = 6; // 5-second rhythm brain's values a row (hsm_clone_rhythm.h)
+constexpr int kRowSorts = 7;
 constexpr int kSortPhase = 0;   // fight phases (hsm_clone_habits.h); 1 is the feet net's (hsm_clone_feetnet.h kSortFeet), 2 arena_edge's,
-                                // 3 clone_intent's, 4 habits' (hsm_clone_habits.h kSortHabits), 5 foe_windup's (hsm_clone_windup.h)
+                                // 3 clone_intent's, 4 habits' (hsm_clone_habits.h kSortHabits), 5 foe_windup's (hsm_clone_windup.h),
+                                // 6 rhythm's (hsm_clone_rhythm.h kSortRhythm)
 struct Mind {
     const std::array<float, 2>* pain = nullptr; const Recall* recall = nullptr; float ms = 0; NearTrace* trace = nullptr;
     const float* weights = nullptr; float stay = kStay; int group = -1;
@@ -379,6 +381,11 @@ struct Mind {
     // anticipation (hsm_clone_anticip.h): each row's kFoeHist values of the foe's last moments and whether it has them; the
     // clone's own now. A row that has them adds histW times their squared difference to its cost; one that has not, nothing.
     const float* hist = nullptr; const uint8_t* histKnown = nullptr; const float* histQ = nullptr; float histW = 0;
+    // combat_aware (hsm_clone_seen.h): the clone's live Seen v2/v3 state (weapon placement, grips, stance, offhand tips).
+    // Matched via SeenMatchCost against rows that recorded v2/v3; older rows contribute 0.
+    const RowSeen* seenQ = nullptr;
+    // rhythm (hsm_clone_rhythm.h): each row's 5-second macro-tempo summary and the clone's now; null: not minded.
+    const float* rhythm = nullptr; const uint8_t* rhythmKnown = nullptr; const float* rhythmQ = nullptr; float rhythmW = 0;
 };
 
 // A file name from a player's name or a clone= value: letters, digits, - and _ only, so it cannot leave Clones/.
@@ -703,6 +710,7 @@ public:
         if (sources_.size() == 1) sources_[0] = name_;   // one player's: the name it has now (a rename goes on the end)
         PairKeys();
         MarkLeftOut();
+        MarkCrouched();
         MarkFoeChanges();
         MarkPain();
         PackHot();   // last: after everything that changes the rows
@@ -828,11 +836,9 @@ public:
     }
     const float* row(uint32_t i) const { return &feats_[size_t(i) * kFeatures]; }
     // True when row r is genuinely crouched while upright (not fallen/downed, pelvis below kStandHeight).
-    bool RowCrouched(uint32_t r) const {
-        if (r >= rows_) return false;
-        const float* f = row(r);
-        return !MeDown(f) && f[kHeightFeature] > 0 && f[kHeightFeature] < kStandHeight;
-    }
+    // True when row r was genuinely crouched: exact Seen v3 stance flag when available, else height < kStandHeight with a
+    // CrouchHold/CrouchKey press in the same unbroken crouch stretch (never a jump, lean, or flying dip where crouch was not pressed).
+    bool RowCrouched(uint32_t r) const { return r < crouched_.size() && crouched_[r] != 0; }
     // True when row r begins an intentional 7.0 dive: upright now, and the player goes down within ~0.5 s in the same segment.
     bool RowDive(uint32_t r) const {
         if (r >= rows_ || MeDown(row(r))) return false;
@@ -908,6 +914,9 @@ public:
             if (mind.label && !(mind.allow >> (mind.label[i] & 31u) & 1u)) a += kOffLabel;
             if (mind.histQ && mind.histKnown[i])
                 for (int k = 0; k < kFoeHist; ++k) { const float e = mind.hist[size_t(i) * kFoeHist + size_t(k)] - mind.histQ[k]; a += mind.histW * e * e; }
+            if (mind.seenQ && i < seen_.size()) a += SeenMatchCost(*mind.seenQ, seen_[i]);
+            if (mind.rhythmQ && mind.rhythmKnown[i])
+                for (int k = 0; k < kRhythmFeats; ++k) { const float e = mind.rhythm[size_t(i) * kRhythmFeats + size_t(k)] - mind.rhythmQ[k]; a += mind.rhythmW * e * e; }
             return a;
         };
         // The packed rows when the weights read nothing else (PackHot); else the rows whole. The same costs either way.
@@ -1045,7 +1054,8 @@ private:
         {
             auto waits = [&](uint32_t r) {
                 const float* f = row(r);
-                return !FoeDown(f) && !MeDown(f) && FoeMetres(f) > kWalkOffM && !keys(f) && f[39] < .5f && f[40] < .5f &&
+                const bool recovering = f[15] > .001f && f[15] < .50f;   // low stamina: catching breath is real play, not idle waiting
+                return !recovering && !FoeDown(f) && !MeDown(f) && FoeMetres(f) > kWalkOffM && !keys(f) && f[39] < .5f && f[40] < .5f &&
                        std::fabs(f[33]) < kStillMouse && std::fabs(f[34]) < kStillMouse;
             };
             for (uint32_t r = 0; r < rows_;) {
@@ -1136,11 +1146,23 @@ private:
             rescale(f[33], k); rescale(f[34], k);
         }
     }
-    // The packed rows (Nearest's scan): the features a weight set reads (0 to 41, and the loose weapon's 4), the foe's armour,
-    // and whether the foe and the fighter are down and the armour known, kHot floats a row together, so a scan reads less than
-    // half of each row, in one run. kWeights reads 42 of a row's 127 features; the rest are for other parts.
-    static constexpr int kHotPlain = 42, kHotLoose = 42, kHotArmour = 46, kHotFlags = 53, kHotGrip = 54, kHot = 57;
-    static constexpr int HotSlot(int k) { return k < kHotPlain ? k : k >= kLoose && k < kLoose + 4 ? kHotLoose + (k - kLoose) : k >= kMyOffhand && k < kMyOffhand + 3 ? kHotGrip + (k - kMyOffhand) : -1; }
+    // The packed rows (Nearest's scan): the features a weight set reads (0 to 41, the loose weapon's 4, grips, and combat_aware's
+    // foe/health/facing features), the foe's armour, and whether the foe and the fighter are down and the armour known, kHot floats
+    // a row together, so a scan reads roughly half of each row, in one run.
+    static constexpr int kHotPlain = 42, kHotLoose = 42, kHotArmour = 46, kHotFlags = 53, kHotGrip = 54, kHotAware = 57, kHot = 66;
+    static constexpr int HotSlot(int k) {
+        if (k < kHotPlain) return k;
+        if (k >= kLoose && k < kLoose + 4) return kHotLoose + (k - kLoose);
+        if (k >= kMyOffhand && k < kMyOffhand + 3) return kHotGrip + (k - kMyOffhand);
+        switch (k) {
+            case 44: return kHotAware + 0; case 45: return kHotAware + 1;
+            case 49: return kHotAware + 2; case 54: return kHotAware + 3;
+            case 63: return kHotAware + 4; case 76: return kHotAware + 5;
+            case 77: return kHotAware + 6; case 78: return kHotAware + 7;
+            case 79: return kHotAware + 8;
+            default: return -1;
+        }
+    }
     void PackHot() {
         hot_.assign(size_t(rows_) * kHot, 0.f);
         for (uint32_t r = 0; r < rows_; ++r) {
@@ -1150,7 +1172,40 @@ private:
             std::copy(f + kLoose, f + kLoose + 4, h + kHotLoose);
             std::copy(f + kFoeArmor, f + kFoeArmor + kParts, h + kHotArmour);
             std::copy(f + kMyOffhand, f + kMyOffhand + 3, h + kHotGrip);
+            h[kHotAware + 0] = f[44]; h[kHotAware + 1] = f[45];
+            h[kHotAware + 2] = f[49]; h[kHotAware + 3] = f[54];
+            h[kHotAware + 4] = f[63]; h[kHotAware + 5] = f[76];
+            h[kHotAware + 6] = f[77]; h[kHotAware + 7] = f[78];
+            h[kHotAware + 8] = f[79];
             h[kHotFlags] = float((FoeDown(f) ? 1u : 0u) | (MeDown(f) ? 2u : 0u) | (f[kArmorKnown] > .5f ? 4u : 0u));
+        }
+    }
+    // Each row's genuine crouch state (RowCrouched): exact Seen v3 flag when recorded, else low height preceded/accompanied by a
+    // CrouchHold or CrouchKey press in the same stretch (cleared on standing back up or stretch end). Prevents jumps, leans, and
+    // flying movement (where pelvis height dips below kStandHeight without any crouch input) from injecting fake crouch taps.
+    void MarkCrouched() {
+        crouched_.assign(rows_, 0);
+        constexpr uint32_t cb = (1u << uint32_t(Action::CrouchHold)) | (1u << uint32_t(Action::CrouchKey));
+        bool sawCrouch = false;
+        for (uint32_t r = 0; r < rows_; ++r) {
+            if (r < seen_.size() && seen_[r].v3) {
+                crouched_[r] = (seen_[r].stanceFlags & kStanceCrouched) != 0 ? 1 : 0;
+                sawCrouch = crouched_[r] != 0;
+                continue;
+            }
+            const uint32_t s0 = starts_[r];
+            const uint32_t s1 = r + 1 < rows_ ? starts_[r + 1] : uint32_t(samples_.size());
+            bool pressed = false, ended = false;
+            for (uint32_t s = s0; s < s1 && s < samples_.size(); ++s) {
+                if (samples_[s].buttons & cb) pressed = true;
+                if (samples_[s].end) ended = true;
+            }
+            if (pressed) sawCrouch = true;
+            const float* f = row(r);
+            const bool low = !MeDown(f) && f[kHeightFeature] > 0 && f[kHeightFeature] < kStandHeight;
+            if (!low && !pressed) sawCrouch = false;
+            if (low && sawCrouch) crouched_[r] = 1;
+            if (ended || MeDown(f)) sawCrouch = false;
         }
     }
     // Each row's pain, over its stretch of play only: what came before a stretch is not known.
@@ -1215,6 +1270,7 @@ private:
     std::vector<std::array<float, 2>> pain_;   // each row's Pain::Now
     std::array<uint32_t, kOutKinds> leftOut_{};  // rows by Out: [Played] is the rows that play
     std::vector<uint8_t> more_;          // each row's Out::Nowhere or Out::Waiting, of the rows that play
+    std::vector<uint8_t> crouched_;      // each row's genuine crouch state (MarkCrouched / RowCrouched)
     std::vector<RowSeen> seen_;          // a row each
     uint32_t seenRows_ = 0;
     std::vector<uint8_t> change_;        // a bit a sample: the recorder's foe changed after it (MarkFoeChanges)
@@ -1300,7 +1356,7 @@ public:
     const Steer& steer() const { return steer_; }
     void Reset(float yawDeg, float pitchDeg) {
         out_ = Output{}; out_.yaw = yawDeg; out_.pitch = pitchDeg;
-        playing_ = false; cursor_ = 0; budgetMs_ = 0; givenMs_ = 0; sinceQueryMs_ = 0; fixDeg_ = 0; recent_.clear();
+        playing_ = false; cursor_ = 0; budgetMs_ = 0; givenMs_ = 0; sinceQueryMs_ = 0; fixDeg_ = 0; fixPitchDeg_ = 0; recent_.clear();
         pain_.Forget(); recall_.Forget(); facing_ = false; faceSinceMs_ = 0; noFaceUntilMs_ = 0; lockMs_.fill(0);   // a new fight: nothing minded
         turns_ = hurtMoves_ = 0;
         held_.clear(); keys_.clear(); keyAt_ = 0;   // a new fighter: nothing of it is held
@@ -1335,6 +1391,12 @@ public:
     void SetHist(const float* rows, const uint8_t* known, const float* q, float w) {
         hist_ = rows; histKnown_ = known; histQ_ = rows && known && w > 0 ? q : nullptr; histW_ = w;
     }
+    // combat_aware (Mind::seenQ): the clone's live Seen v2/v3 state; null: not minded.
+    void SetSeen(const RowSeen* q) { seenQ_ = q; }
+    // rhythm (Mind::rhythm): the rows' 5-second macro-tempo summary and the clone's now; q null: not minded.
+    void SetRhythm(const float* rows, const uint8_t* known, const float* q, float w) {
+        rhythm_ = rows; rhythmKnown_ = known; rhythmQ_ = rows && known && w > 0 ? q : nullptr; rhythmW_ = w;
+    }
     // Stops the move playing, so the next look starts another (its row may have just been left out).
     void Stop() { if (playing_) { playing_ = false; ReleaseKeys(); } commit_ = false; }
     // Holds the move playing (clone_intent, hsm_clone_intent.h): while set, a look goes on with it and weighs nothing else.
@@ -1358,12 +1420,16 @@ public:
         mind.weights = weights_; mind.mult = mult_; mind.widen = widen_; mind.leaveOut = steer_.leaveOut; mind.stay = steer_.stay; mind.veto = veto_;
         mind.sorts = sorts_;
         if (histQ_) { mind.hist = hist_; mind.histKnown = histKnown_; mind.histQ = histQ_; mind.histW = histW_; }
+        mind.seenQ = seenQ_;
+        if (rhythmQ_) { mind.rhythm = rhythm_; mind.rhythmKnown = rhythmKnown_; mind.rhythmQ = rhythmQ_; mind.rhythmW = rhythmW_; }
         if (steer_.weaponGate) { const uint8_t g = WeaponGroupOf(seen); if (db_.GroupRows(g) >= kGateMinRows) mind.group = g; }
         return db_.Nearest(seen, playing_ ? db_.RowAhead(cursor_) : db_.rows(), scan_, kScanRows, mind);
     }
     // What the camera is eased to and turned to face: the foe (kFoeX), or the weapon lying nearest (kLoose) when the clone is
     // going for it. The feature is the thing's place ahead of the camera, x then y.
     void SetAim(int featureX) { aimX_ = featureX; }
+    // Learned downed-foe target (Attacks::LearnDowned): when FoeDown, face pelvis + bias*(head-pelvis) and ease pitch toward pitchDeg.
+    void SetDownAim(float bias, float pitchDeg, bool on) { downBias_ = bias; downPitchDeg_ = pitchDeg; downAimOn_ = on; }
     int aim() const { return aimX_; }
     uint32_t looks() const { return looks_; }             // this fight: looks that picked
     uint32_t eventLooks() const { return eventLooks_; }   // and those of them that came early
@@ -1436,8 +1502,9 @@ public:
                 if (trace_) { look_.weighed.Clear(db_.rows()); Noted(LookWhy::Facing, db_.rows(), db_.rows(), pain, seen); }
                 return;
             }
+            const bool gaveUp = apart && std::fabs(now) > kFacedDeg;
             facing_ = false;
-            noFaceUntilMs_ = clockMs_ + kFaceRestMs;
+            if (gaveUp) noFaceUntilMs_ = clockMs_ + kFaceRestMs;
         }
         const uint32_t stay = playing_ ? db_.RowAhead(cursor_) : db_.rows();
         if (stay < db_.rows()) recall_.Picked(stay, clockMs_, true);   // how far the move playing got: going back is a repeat
@@ -1454,6 +1521,8 @@ public:
         mind.weights = weights_; mind.mult = mult_; mind.widen = widen_; mind.label = labels_; mind.allow = allow_;
         mind.leaveOut = steer_.leaveOut; mind.veto = veto_; mind.sorts = sorts_;
         if (histQ_) { mind.hist = hist_; mind.histKnown = histKnown_; mind.histQ = histQ_; mind.histW = histW_; }
+        mind.seenQ = seenQ_;
+        if (rhythmQ_) { mind.rhythm = rhythm_; mind.rhythmKnown = rhythmKnown_; mind.rhythmQ = rhythmQ_; mind.rhythmW = rhythmW_; }
         if (kinds_ && looks_ > 0 && row_ < db_.rows()) { mind.kind = kinds_; mind.kindMult = kindTable_ + size_t(kinds_[row_]) * size_t(kindCount_); }
         // Something happened: the swing playing is not held on to. Otherwise a swing under way is harder to cut.
         mind.stay = steer_.stay * (!byEvent && steer_.holdSwing != 1.f && playing_ && db_.MidSwing(cursor_) ? steer_.holdSwing : 1.f);
@@ -1467,7 +1536,9 @@ public:
         if (trace_ || steer_.keepCost) lastCost_ = row < db_.rows() ? db_.Cost(row, seen, 3.4e38f, &pain, weights_) : 0.f;
         const float then = BearingDeg(db_.row(row));
         const bool misfit = std::fabs(detail::Wrap(now - then)) > kMisfitDeg, hurtThere = pain[1] > 0.f;
-        if (steer_.face && apart && std::fabs(now) > kFaceDeg && (misfit || hurtThere || (std::fabs(now) > kBehindDeg && FoeMetres(seen) <= kFaceNearM)) && clockMs_ >= noFaceUntilMs_) {
+        const bool behind = std::fabs(now) > kBehindDeg && FoeMetres(seen) <= kFaceNearM;
+        const float faceDeg = downAimOn_ && FoeDown(seen) && FoeMetres(seen) < 1.2f ? 70.f : kFaceDeg;
+        if (steer_.face && apart && std::fabs(now) > faceDeg && (misfit || hurtThere || behind) && clockMs_ >= noFaceUntilMs_) {
             facing_ = true; faceSinceMs_ = clockMs_; playing_ = false; fixDeg_ = now; ++turns_;
             ReleaseKeys();
             if (trace_) Noted(LookWhy::Facing, row, stay, pain, seen);
@@ -1477,6 +1548,10 @@ public:
         if (trace_) Noted(on ? LookWhy::KeptPlaying : LookWhy::BestMatch, row, stay, pain, seen);
         recall_.Picked(row, clockMs_, on);
         fixDeg_ = apart ? std::clamp(detail::Wrap(now - then), -kMaxTurnFixDeg, kMaxTurnFixDeg) : 0.f;
+        if (downAimOn_ && FoeDown(seen) && downPitchDeg_ < -5.f && FoeMetres(seen) <= kWalkOffM) {
+            const float curPitch = seen[12] * 60.f;
+            fixPitchDeg_ = std::clamp((downPitchDeg_ - curPitch) * .5f, -kMaxTurnFixDeg, kMaxTurnFixDeg);
+        } else fixPitchDeg_ = 0.f;
         // Smooth mouse: a sample begun goes on only where it was, from the time of it already played (off, givenMs_ is 0).
         const bool goesOn = playing_ && db_.start(row) == cursor_;
         if (!goesOn) givenMs_ = 0;
@@ -1503,7 +1578,7 @@ public:
         const bool locked = lockOn && lock_.target() != 0;
         if (steer_.lock && aim)
             lockMs_[locked ? kLockedOn : facing_ ? kLockFacing : !(strength > 0) ? kLockRecordedOff : !engaged ? kLockNoStance : kLockNoTarget] += dtMs;
-        if (locked) fixDeg_ = 0;
+        if (locked) { fixDeg_ = 0; fixPitchDeg_ = 0; }
         if (facing_) {   // turning to the foe: the guard as it was, everything else let go
             for (size_t a = 0; a < kAxisCount; ++a) if (a != kGuardR && a != kGuardL) o.axes[a] = 0;
             o.buttons = 0;
@@ -1514,6 +1589,8 @@ public:
         const float share = facing_ ? 0.f : std::min(1.f, dtMs / kQueryMs);   // eased over a look's time as it was, however often it looks now
         o.yaw += fixDeg_ * share;
         fixDeg_ -= fixDeg_ * share;
+        o.pitch += fixPitchDeg_ * share;
+        fixPitchDeg_ -= fixPitchDeg_ * share;
         budgetMs_ += dtMs;
         uint32_t last = db_.samples();
         Moved moved{dtMs, 0, 0};
@@ -1597,7 +1674,13 @@ private:
         }
         return std::max(std::min(ms, kGrabMostMs), 1.f);
     }
-    float BearingDeg(const float* row) const { return std::atan2(row[aimX_ + 1], row[aimX_]) * 57.29578f; }
+    float BearingDeg(const float* row) const {
+        if (downAimOn_ && aimX_ == kFoeX && FoeDown(row)) {
+            const float tx = row[17] + downBias_ * (row[19] - row[17]), ty = row[18] + downBias_ * (row[20] - row[18]);
+            return std::atan2(ty, tx) * 57.29578f;
+        }
+        return std::atan2(row[aimX_ + 1], row[aimX_]) * 57.29578f;
+    }
     // Something happened since the last look: the foe's weapon went from slow to fast in reach, the range or the bearing jumped,
     // someone went down or got up, or the clone was hurt.
     bool Happened(const float* q) const {
@@ -1682,7 +1765,9 @@ private:
     std::array<GrabRise, 2> rises_{};                 // TakeGrabRises
     float swapRiseMs_ = 0;                            // TakeSwapRise
     bool commit_ = false;                             // SetCommit
-    float budgetMs_ = 0, sinceQueryMs_ = 0, fixDeg_ = 0;
+    float budgetMs_ = 0, sinceQueryMs_ = 0, fixDeg_ = 0, fixPitchDeg_ = 0;
+    bool downAimOn_ = false;
+    float downBias_ = 0.f, downPitchDeg_ = 0.f;
     float givenMs_ = 0;   // smooth mouse: of the sample at cursor_, the time already played
     float clockMs_ = 0, faceSinceMs_ = 0, noFaceUntilMs_ = 0;   // the fight's time, by Step
     bool trace_ = false;
@@ -1710,6 +1795,8 @@ private:
     const uint8_t* veto_ = nullptr;
     std::array<RowSort, kRowSorts> sorts_{};
     const float* hist_ = nullptr; const uint8_t* histKnown_ = nullptr; const float* histQ_ = nullptr; float histW_ = 0;
+    const RowSeen* seenQ_ = nullptr;
+    const float* rhythm_ = nullptr; const uint8_t* rhythmKnown_ = nullptr; const float* rhythmQ_ = nullptr; float rhythmW_ = 0;
     float lastCost_ = 0;
     std::vector<uint16_t> held_, keys_;   // presses held; keys to play
     size_t keyAt_ = 0;                    // the clip's next press (Db::presses)

@@ -89,6 +89,7 @@ private:
     bool menuSaid_ = false;
     bool wonSeen_ = false, runOver_ = false;
     bool lab_ = false;   // Start's lab
+    hsm::ue::UObject* roundMe_ = nullptr;
 };
 
 // The recording a name plays (Clones/<name>.hsmclone, .hsmpack or .hsmmodel) is there.

@@ -95,7 +95,7 @@ bool Pilot::Start(Adapter& a, const Config& cfg, const std::string& own, const c
     views_.Start(cfg.pilotView);
     SetRounds(cfg.pilotRounds);
     steps_.Reset();
-    roundsDt_ = 0; menuSaid_ = false; wonSeen_ = runOver_ = false;
+    roundsDt_ = 0; menuSaid_ = false; wonSeen_ = runOver_ = false; roundMe_ = nullptr;
     camKeys_.clear();
     for (const auto& [vk, what] : {std::pair<int, const char*>{cfg.viewKey, "first person or orbit"}, {cfg.targetKey, "its foe or you"},
                                    {cfg.freeKey, "free flight"}})
@@ -232,6 +232,12 @@ void Pilot::Tick(Adapter& a, UObject* gameMode, UObject* me, UObject* clone, boo
     player_->TickBody(a, me, foe, dt, watch_);
     if (!player_->watching()) watch_.Pause();
     Camera(a, me, foe, keys, dt);
+    if (!roundOver()) roundMe_ = me;
+    else if (roundMe_ && me != roundMe_ && !a.IsDead(me)) {
+        // Same-level next round (Free Mode Clean Up and Spawn Actors): reset round-end state for the new fighter.
+        steps_.Reset();
+        roundsDt_ = 0; menuSaid_ = false; wonSeen_ = runOver_ = false; roundMe_ = me;
+    }
     Rounds(a, gameMode, me, dt);
 }
 

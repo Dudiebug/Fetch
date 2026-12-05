@@ -1701,7 +1701,7 @@ bool AnyOnScreen(const char* cls) {
     for (UObject* w : FindInstances(cls)) if (InViewportNow(w)) return true;
     return false;
 }
-constexpr const char* kNextFightClick = "BndEvt__UI_NextFIght_Button_K2Node_ComponentBoundEvent_4_OnButtonClickedEvent__DelegateSignature";
+constexpr const char* kNextFightClick = "BndEvt__UI_NextFIght_Button_0_K2Node_ComponentBoundEvent_0_OnButtonClickedEvent__DelegateSignature";
 }  // namespace
 
 // Match Won is the level's game mode's (BP_HalfSwordGameMode); the screens are the game's own widgets (Willie_BP's Talk:
