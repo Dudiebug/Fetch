@@ -127,6 +127,10 @@ constexpr char kDefaultIni[] =
     "; for you 2 s after a win, or after 10 s down, and starts the next round, fighting on. menu: the same, but the next-fight menu\r\n"
     "; stays up for you to pick. At the end of a run (the reward or the tavern) the menu is always yours.\r\n"
     "pilot_rounds=off\r\n"
+    "; pilot_kit=1: in Free Mode, while Fetch fights for you (and in each lab gauntlet round), your fighter wears the recording's\r\n"
+    "; armour and weapons, and gets your own back when it stops; your saved character never changes. Gear from a mod you do not\r\n"
+    "; have becomes a stock piece of its slot and tier. 0: it fights in your own kit.\r\n"
+    "pilot_kit=1\r\n"
     "; hire_fetch=1: offline, the Fencer's mercenaries for hire (Hire muscle) list one for each recording in Clones/, under\r\n"
     "; its name; hired, it fights at your side played by that recording. 0: the game's offers as they are.\r\n"
     "hire_fetch=1\r\n"
@@ -534,6 +538,7 @@ Config LoadConfig() {
         c.pilotRounds = 0;
         for (uint8_t i = 0; i < clone::kPilotRoundsCount; ++i) if (r == clone::kPilotRounds[i]) c.pilotRounds = i;
     }
+    c.pilotKit = ReadIni(ini, L"pilot_kit", L"1") != "0";
     c.hireFetch = ReadIni(ini, L"hire_fetch", L"1") != "0";
     c.lifeCard = ReadIni(ini, L"life_card", L"1") != "0";
     c.menuPause = ReadIni(ini, L"menu_pause", L"1") != "0";
@@ -788,6 +793,7 @@ private:
         settings_.pilotClone = cfg_.pilotClone;
         settings_.pilotView = cfg_.pilotView;
         settings_.pilotRounds = cfg_.pilotRounds;
+        settings_.pilotKit = cfg_.pilotKit;
         GameKeysRead();
         settings_.keys = KeysOf(cfg_);
         settings_.hireFetch = cfg_.hireFetch;
@@ -954,7 +960,7 @@ private:
     // A round is over: the pilot let go (its open life said), the row written. last: why the gauntlet ends here too (null: it goes
     // on unless that was the last round).
     void GauntletRow(clone::GauntletWhy why, const char* last) {
-        pilot_.Stop(adapter_, "the lab gauntlet's round ended");
+        pilot_.Stop(adapter_, "the lab gauntlet's round ended", true);   // the next round's fighter wears the kit too
         GauntletDrain();
         const clone::GauntletRound r = gauntletTally_.Take(gauntlet_.current(), pilot_.roundWon());
         const std::string row = clone::GauntletCsvRow(gauntletRun_, r);
@@ -975,6 +981,7 @@ private:
         gauntletMe_ = nullptr;
         pilotBack_ = false;
         if (pilot_.on()) pilot_.Stop(adapter_, "the lab gauntlet stopped");
+        pilot_.GiveKitBack(adapter_);   // the last round's fighter, still in the kit (its round's Stop left it on)
         if (gauntletCsv_) { std::fclose(gauntletCsv_); gauntletCsv_ = nullptr; }
         cheat_.Reset();
         settings_.pilot = pilot_.on();
@@ -1329,6 +1336,11 @@ private:
                 cfg_.pilotRounds = uint8_t(settings_.pilotRounds % clone::kPilotRoundsCount);
                 pilot_.SetRounds(cfg_.pilotRounds);
                 WriteIni(L"pilot_rounds", clone::kPilotRounds[cfg_.pilotRounds]);
+                break;
+            case clone::MenuChange::PilotKit:
+                cfg_.pilotKit = settings_.pilotKit;
+                pilot_.SetKit(cfg_.pilotKit);
+                WriteIni(L"pilot_kit", cfg_.pilotKit ? "1" : "0");
                 break;
             case clone::MenuChange::HireFetch:
                 cfg_.hireFetch = settings_.hireFetch;

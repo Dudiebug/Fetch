@@ -49,6 +49,7 @@ The first start writes `Fetch.ini` next to the exe and logs to `Fetch.log`. This
 | `pilot_clone=` | The recording that fights in your body, a name in `Clones/`. Empty: your own. |
 | `pilot_view=orbit` | The view as Fetch takes over: `orbit` watches from outside, `first` stays in your fighter's head. |
 | `pilot_rounds=off` | While Fetch fights for you, what happens as a round ends ([Rounds](#rounds-while-fetch-fights-for-you), 0.7.1): `off`, you hold G yourself; `next`, Fetch ends the round and starts the next one; `menu`, Fetch ends the round and leaves the next-fight menu up for you. |
+| `pilot_kit=1` | In Free Mode, while Fetch fights for you, your fighter wears the recording's armour and weapons, and gets yours back after ([Fetch fights for you](#fetch-fights-for-you-f8)). Gear from a mod you do not have: a stock stand-in, named in `Fetch.log`. `0`: your own gear. |
 | `hire_fetch=1` | Offline, the Fencer's Hire muscle lists a mercenary for each recording in `Clones/`, under its name, and once hired it fights at your side with that recording ([Hire your Fetches](#hire-your-fetches), 0.6.3). `0`: the game's own offers, untouched. |
 | `life_card=1` | For 8 s after a life of the clone (or of Fetch fighting for you, or of the hired Fetch) ends, a card with its figures ([The life card](#the-life-card)). `0`: none. |
 | `menu_pause=1` | Offline, the game pauses while the Fetch menu is open (0.6.0). `0`: it plays on, as before. |
@@ -216,6 +217,13 @@ recording is your own; `pilot_clone=` (the menu's Plays you) picks any one in `C
   `pilot: cannot start (its key): offline only`, `only in a fight level`, `not while you are down`, or `no recording to play you: record
   a fight first, or choose one in Plays you`. Set from the menu, it starts as the menu closes.
 - **Holding G is yours** (0.7.1): the game's Talk key still declares the win or gives up while Fetch fights for you.
+- **It wears its own kit** (`pilot_kit=1`, after 0.7.4-beta7). In Free Mode your fighter puts on the recording's armour and weapons
+  as Fetch takes over, the way the game dresses a new fighter, and gets your own back as you take it back. Each round of the lab
+  gauntlet dresses the new fighter, and your kit comes back when the gauntlet stops. Your height, build and wounds stay yours (the
+  game sets those only as a fighter spawns). Only the fighter's own copy changes: your saved character is never written. Progression
+  and the Abyss keep your own kit, because they write the fighter back into your career or your run. A piece from a mod you do not
+  have installed comes up as a stock piece of the same slot and tier (a weapon: a stock one of its type), and `Fetch.log` names
+  the missing path. `pilot_kit=0`, or the menu's **Wear its kit**, keeps your gear on.
 
 ### Rounds while Fetch fights for you
 

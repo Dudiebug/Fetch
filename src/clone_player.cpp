@@ -494,7 +494,7 @@ void ClonePlayer::Spawn(Adapter& a, UObject* me, uint32_t now) {
     const FVector p = a.ActorLocation(me);
     std::vector<uint8_t> own;
     Adapter::SpawnOptions o;
-    if (!kit_.empty()) o.blob = &kit_;
+    if (!kit_.empty()) { o.blob = &kit_; o.kitWho = name_.c_str(); o.kitType = kitGroup_; }   // a mod's gear this machine lacks: stand-ins
     else if (a.ExportPassport(own)) o.blob = &own;
     o.at = {p.x + 500 * std::cos(r), p.y + 500 * std::sin(r), p.z}; o.yawDeg = yaw + 180; o.teamInt = 2;   // SpawnBot's side
     o.playerBuild = !cutBuild_;   // its player's body: the Weight its passport holds, up to 2.0

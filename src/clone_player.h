@@ -71,6 +71,7 @@ struct Config {
     std::string pilotClone;   // pilot_clone=: the recording that plays your body; empty: your own
     uint8_t pilotView = 0;    // pilot_view=: the view at hand-over (hsm_fetch_menu.h kPilotViews: orbit, first)
     uint8_t pilotRounds = 0;  // pilot_rounds=: what it does as a round ends (hsm_pilot.h PilotRounds: off, next, menu)
+    bool pilotKit = true;     // pilot_kit=: your fighter wears the recording's kit while it fights for you, Free Mode (hsm_pilot_kit.h)
     bool hireFetch = true;    // hire_fetch=: one of the Fencer's mercenaries for hire is Fetch
     bool onlineDb = true;     // online_db=: the menu's ONLINE tab (fetch.dudiebug.net)
     std::string onlineDbUrl;  // online_db_url=: another server, for testing; empty: https://fetch.dudiebug.net
@@ -111,6 +112,11 @@ public:
     uint32_t beaten() const { return beaten_; }   // times the clone went down with the player still alive
     hsm::ue::UObject* fighter() const { return fighter_; }
     Role role() const { return role_; }
+    // The recording's kit (a passport save that passed CheckPassportSave; empty: none, or refused), the name it plays under, and
+    // the weapon type its recording has the most play with (clone::KitFallbackGroup; 0 for a model): pilot_kit's (hsm_pilot_kit.h).
+    const std::vector<uint8_t>& kit() const { return kit_; }
+    const std::string& playName() const { return name_; }
+    uint8_t kitGroup() const { return kitGroup_; }
     const char* Tag() const { return role_ == Role::Pilot ? "pilot" : role_ == Role::Ally ? "hire" : "clone"; }   // its log lines' start
     // Pilot and Ally, per tick, game thread: play body against foe (null: none now; it lets go and waits). A new body (a respawn)
     // is a new life. Release: let go of the body, put back what was changed on it (the pilot's mouse look and lock-on), and say

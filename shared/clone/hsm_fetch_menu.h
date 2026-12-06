@@ -18,14 +18,14 @@ enum class MenuTab : uint8_t { Fight, Vs, Hire, Record, Files, Show, Keys, Onlin
 constexpr int kMenuTabs = 8;   // ONLINE (online_db=1) has no rows: hsm_online_menu.h is its page
 enum class MenuRow : uint8_t {
     Clone, Brain, CloneWeapon, Duel, Respawn,   // FIGHT
-    Pilot, PilotClone, PilotView, PilotRounds,  // FETCH VS FETCH
+    Pilot, PilotClone, PilotView, PilotRounds, PilotKit,   // FETCH VS FETCH
     HireFetch,                                  // HIRE
     Record, RecordTo, Rename,                   // RECORD
     Merge, PackOld,                             // RECORDINGS
     ShowMind, LifeCard, MenuPause,              // SHOW
     KeyMenu, KeyMind, KeyNotMe, KeyPilot, KeyView, KeyTarget, KeyFree,   // KEYS
 };
-constexpr int kMenuRows = 25;
+constexpr int kMenuRows = 26;
 constexpr int kTabRowsMax = 7;    // the most rows a tab has
 constexpr int kMenuLines = 10;    // the Merge page's lines at most (its list of recordings scrolls)
 constexpr int kDropShown = 8;     // a dropdown's items shown at once (it scrolls round its cursor)
@@ -106,6 +106,7 @@ struct MenuSettings {
     std::string pilotClone;            // pilot_clone=
     uint8_t pilotView = 0;             // pilot_view=: kPilotViews
     uint8_t pilotRounds = 0;           // pilot_rounds=: kPilotRoundNames
+    bool pilotKit = true;              // pilot_kit=: your fighter wears the recording's kit while it fights for you (hsm_pilot_kit.h)
     KeySet keys{};                     // the KEYS tab: each KeySlot's key (0 none)
     int keySet = -1;                   // MenuChange::KeySet: the KeySlot just set
     bool hireFetch = true;             // hire_fetch=
@@ -151,7 +152,7 @@ inline std::vector<MenuRow> TabRows(MenuTab t) {
     using R = MenuRow;
     switch (t) {
         case MenuTab::Fight: return {R::Clone, R::Brain, R::CloneWeapon, R::Duel, R::Respawn};
-        case MenuTab::Vs: return {R::Pilot, R::PilotClone, R::PilotView, R::PilotRounds};
+        case MenuTab::Vs: return {R::Pilot, R::PilotClone, R::PilotView, R::PilotRounds, R::PilotKit};
         case MenuTab::Hire: return {R::HireFetch};
         case MenuTab::Record: return {R::Record, R::RecordTo, R::Rename};
         case MenuTab::Files: return {R::Merge, R::PackOld};
@@ -196,7 +197,7 @@ constexpr const char* kOfflineOnly = "offline only";
 
 enum class MenuChange : uint8_t {
     None, Record, Clone, Brain, CloneWeapon, Duel, Respawn, Closed, RecordTo, Rename, MergeMake, ShowMind, PackOld,
-    Pilot, PilotClone, PilotView, HireFetch, LifeCard, MenuPause, PilotRounds, KeySet,
+    Pilot, PilotClone, PilotView, HireFetch, LifeCard, MenuPause, PilotRounds, KeySet, PilotKit,
 };
 
 inline bool SameName(const std::string& a, const std::string& b) {
@@ -345,6 +346,7 @@ inline const char* MenuLabel(MenuRow r) {
         case MenuRow::PilotClone: return "Plays you";
         case MenuRow::PilotView: return "View at hand-over";
         case MenuRow::PilotRounds: return "Rounds";
+        case MenuRow::PilotKit: return "Wear its kit";
         case MenuRow::HireFetch: return "Offer your recordings at the Fencer";
         case MenuRow::Record: return "Record my fighting";
         case MenuRow::RecordTo: return "Record to";
@@ -376,6 +378,7 @@ inline std::string MenuHelp(MenuRow r, const MenuSettings& s, const std::string&
         case MenuRow::PilotClone: return "The recording that fights in your body";
         case MenuRow::PilotView: return "Orbit watches from outside; first person stays in your head";
         case MenuRow::PilotRounds: return "After a win, or down too long, it holds G for you: the next round starts, or the menu comes up";
+        case MenuRow::PilotKit: return "Free Mode: your fighter wears the recording's armour and weapons while it fights for you, and gets yours back after";
         case MenuRow::KeyMenu: case MenuRow::KeyMind: case MenuRow::KeyNotMe: case MenuRow::KeyPilot: case MenuRow::KeyView:
         case MenuRow::KeyTarget: case MenuRow::KeyFree: return KeyHelp(KeySlotOf(r));
         case MenuRow::HireFetch: return "Hire muscle lists a mercenary for each recording, under its name. Off: the game's own offers.";
@@ -399,6 +402,7 @@ inline bool ToggleOn(MenuRow r, const MenuSettings& s) {
         case MenuRow::Record: return s.record;
         case MenuRow::ShowMind: return s.showMind;
         case MenuRow::LifeCard: return s.lifeCard;
+        case MenuRow::PilotKit: return s.pilotKit;
         case MenuRow::MenuPause: return s.menuPause;
         default: return false;
     }
@@ -747,6 +751,7 @@ private:
             case MenuRow::Record: s.record = !s.record; return MenuChange::Record;
             case MenuRow::ShowMind: s.showMind = !s.showMind; return MenuChange::ShowMind;
             case MenuRow::LifeCard: s.lifeCard = !s.lifeCard; return MenuChange::LifeCard;
+            case MenuRow::PilotKit: s.pilotKit = !s.pilotKit; return MenuChange::PilotKit;
             case MenuRow::MenuPause: s.menuPause = !s.menuPause; return MenuChange::MenuPause;
             default: return MenuChange::None;
         }

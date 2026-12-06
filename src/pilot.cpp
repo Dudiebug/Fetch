@@ -102,13 +102,17 @@ bool Pilot::Start(Adapter& a, const Config& cfg, const std::string& own, const c
         if (vk) camKeys_ += (camKeys_.empty() ? "" : ", ") + clone::MenuKeyName(vk) + " " + what;
     cam_.Reset();
     snap_ = true; viewAt_ = 0;
+    kitOn_ = cfg.pilotKit; kitSaid_ = false;
+    kit_.Retry();
+    if (!lab) { kitReady_.clear(); kitReadyFor_.clear(); }   // a gauntlet's rounds keep the stand-ins; a new run makes its own
     HSM_LOG("pilot: on: reading %s to play your fighter (%s gives it back)", name_.c_str(),
             cfg.pilotKey ? clone::MenuKeyName(cfg.pilotKey).c_str() : "the menu's Fight for me");
     return true;
 }
 
-void Pilot::Stop(Adapter& a, const char* how) {
+void Pilot::Stop(Adapter& a, const char* how, bool kitStays) {
     if (!on_) return;
+    if (!kitStays) KitStep(a, a.PlayerWillie(0), false);
     if (player_) player_->Release(a, how);
     on_ = false; g_on = false;
     camShown_ = false;
@@ -206,6 +210,15 @@ void Pilot::Camera(Adapter& a, UObject* me, UObject* foe, const PilotKeys& k, fl
 }
 
 void Pilot::Tick(Adapter& a, UObject* gameMode, UObject* me, UObject* clone, bool offline, bool fightLevel, const PilotKeys& keys, float dt) {
+    // pilot_kit: a second after a dress or give-back, what the fighter wears, for the tester (the game hands weapons out 0.4 s on).
+    if (kitCheckIn_ >= 0.f && (kitCheckIn_ -= dt) < 0.f) {
+        if (me && me == kitCheckBody_) {
+            const Adapter::Worn w = a.WornNow(me);
+            HSM_LOG("pilot: kit: check: %s: %d armour piece(s) worn (the passport lists %d), right hand %s, left hand %s",
+                    kitCheckMine_ ? "your own kit" : kitWho_.c_str(), w.armour, kitCheckArmour_, w.right ? "holds" : "empty", w.left ? "holds" : "empty");
+        }
+        kitCheckBody_ = nullptr;
+    }
     if (loading_ && loadDone_.load(std::memory_order_acquire)) {
         loader_.join();
         loading_ = false;
@@ -220,6 +233,7 @@ void Pilot::Tick(Adapter& a, UObject* gameMode, UObject* me, UObject* clone, boo
     if (!on_) { g_on = false; return; }
     if (clone::PilotMustStop(on_, offline, fightLevel)) { Stop(a, offline ? "the level ended" : "a Steam lobby"); return; }
     if (loading_ || !player_ || !me) { g_on = false; return; }
+    KitStep(a, me, true);
     Hook(a, me);
     if (!readySaid_) {
         readySaid_ = true;
@@ -239,6 +253,58 @@ void Pilot::Tick(Adapter& a, UObject* gameMode, UObject* me, UObject* clone, boo
         roundsDt_ = 0; menuSaid_ = false; wonSeen_ = runOver_ = false; roundMe_ = me;
     }
     Rounds(a, gameMode, me, dt);
+}
+
+void Pilot::KitStep(Adapter& a, UObject* me, bool on) {
+    clone::KitSeen s;
+    // Still in another recording's kit (a new run on the same fighter): that one comes off first, and this one goes on next tick.
+    const bool otherKit = kit_.dressed() && player_ && player_->ready() && player_->playName() != kitWho_;
+    s.setting = kitOn_ && !otherKit;
+    s.pilotOn = on && on_ && !loading_ && player_ && player_->ready();
+    s.kitOk = player_ && !player_->kit().empty();
+    s.body = me;
+    s.bodyDead = me && a.IsDead(me);
+    // Free Mode's own fights only: Progression writes its fighter back to the career after a fight, the Abyss into its run.
+    const int mode = me ? a.PlayMode() : -1;
+    s.freeMode = me && a.FreeModeActive() && mode == 1;
+    if (s.pilotOn && s.setting && s.kitOk && me && !s.freeMode && !kitSaid_) {
+        kitSaid_ = true;
+        HSM_LOG("pilot: kit: not here: %s keeps your own kit", mode == 2 ? "the Abyss" : mode == 0 ? "Progression" : "this mode");
+    }
+    switch (kit_.Step(s)) {
+        case clone::KitDo::Nothing: break;
+        case clone::KitDo::Dress: {
+            kitWho_ = player_->playName();
+            std::vector<uint8_t> backup;
+            // The first fighter gets the stand-ins; each round's next one the very same, from the kit as it went on.
+            const bool cached = kitReadyFor_ == kitWho_ && !kitReady_.empty();
+            std::vector<uint8_t> ready;
+            const Adapter::DressResult r = cached ? a.DressFrom(me, kitReady_, &backup, false, 0, kitWho_)
+                                                  : a.DressFrom(me, player_->kit(), &backup, true, player_->kitGroup(), kitWho_, &ready);
+            if (!cached && r.changed) { kitReady_ = std::move(ready); kitReadyFor_ = kitWho_; }
+            kit_.Dressed(me, r.changed);
+            if (r.changed) { kitBackup_ = std::move(backup); kitCheckIn_ = 1.f; kitCheckBody_ = me; kitCheckArmour_ = r.armour; kitCheckMine_ = false; }
+            if (r.ok)
+                HSM_LOG("pilot: kit: you wear %s's kit (%d armour piece(s), %d weapon(s) in hand, %d sheathed%s%s); your height, build and "
+                        "wounds stay yours", kitWho_.c_str(), r.armour, r.hands, r.sheaths, r.standIns ? ", stand-ins: " : "",
+                        r.standIns ? std::to_string(r.standIns).c_str() : "");
+            else HSM_LOG("pilot: kit: %s's kit could not go on (%s)%s", kitWho_.c_str(), r.why.c_str(), r.changed ? "; yours comes back when it stops" : "");
+            break;
+        }
+        case clone::KitDo::Restore: {
+            const Adapter::DressResult r = a.DressFrom(me, kitBackup_, nullptr, false, 0, "your");
+            kit_.Restored();
+            kitBackup_.clear();
+            if (r.changed) { kitCheckIn_ = 1.f; kitCheckBody_ = me; kitCheckArmour_ = r.armour; kitCheckMine_ = true; }
+            if (r.ok) HSM_LOG("pilot: kit: your own kit is back (off %s's)", kitWho_.c_str());
+            else HSM_LOG("pilot: kit: your own kit could not be put back (%s); it comes back with your next fighter", r.why.c_str());
+            break;
+        }
+        case clone::KitDo::Forget:
+            kit_.Forgot();
+            kitBackup_.clear();
+            break;
+    }
 }
 
 void Pilot::TalkKey(Adapter& a, UObject* me, bool down) {

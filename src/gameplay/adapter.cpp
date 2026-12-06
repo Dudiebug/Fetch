@@ -13,6 +13,8 @@
 #include "match/hsm_team_kit.h"
 #include "session/hsm_ground_clear.h"
 #include "session/hsm_gvas.h"
+#include "clone/hsm_pilot_kit.h"
+#include "clone/hsm_clone_drill.h"
 #include "sync/hsm_gore.h"
 #include "ue/hook.h"
 #include "ue/script_hook.h"
@@ -477,6 +479,7 @@ UObject* Adapter::NewSaveObject() {
 
 
 
+int Adapter::PlayMode() { UObject* gi = GameInstance(); const uint8_t* m = gi ? Field<uint8_t>(gi, "Current Play Mode") : nullptr; return m ? *m : -1; }
 int Adapter::CareerGameMode() { UObject* gi = GameInstance(); const uint8_t* m = gi ? Field<uint8_t>(gi, "Current Game Mode enum") : nullptr; return m ? *m : -1; }
 int Adapter::CareerCombatMode() { UObject* gi = GameInstance(); const uint8_t* m = gi ? Field<uint8_t>(gi, "Current Combat Mode") : nullptr; return m ? *m : -1; }
 
@@ -530,7 +533,11 @@ bool Adapter::CopyPassport(UObject* willie, const SpawnOptions& o, double& heigh
     const uint8_t* from = static_cast<const uint8_t*>(o.passport);
     if (!from) {
         UObject* owner = nullptr; FProperty* src = nullptr;
-        if (o.blob) { owner = LoadPassportSave(*o.blob); src = owner ? FindProperty(ClassOf(owner), kSavePassport) : nullptr; }
+        if (o.blob) {
+            owner = LoadPassportSave(*o.blob);
+            src = owner ? FindProperty(ClassOf(owner), kSavePassport) : nullptr;
+            if (src && o.kitWho) StandInMissingGear(reinterpret_cast<uint8_t*>(owner) + PropertyOffset(src), *o.blob, o.kitType, o.kitWho, willie);
+        }
         if (!src) { owner = GameInstance(); src = owner ? FindProperty(ClassOf(owner), kPassportDefault) : nullptr; }
         if (!src || (dst && PropertySize(src) != PropertySize(dst))) { HSM_LOG("adapter: cannot copy passport"); return false; }
         from = reinterpret_cast<uint8_t*>(owner) + PropertyOffset(src);
@@ -551,6 +558,162 @@ bool Adapter::CopyPassport(UObject* willie, const SpawnOptions& o, double& heigh
     if (bare_) StripEquipment(willie, dst);
     if (!o.bot && !o.careerBody) WholeBody(reinterpret_cast<uint8_t*>(willie) + PropertyOffset(dst), true);
     return true;
+}
+
+// ---- pilot_kit and modded gear (clone/hsm_pilot_kit.h)
+
+bool Adapter::PathLoads(const std::string& path) {
+    if (auto it = pathLoads_.find(path); it != pathLoads_.end()) return it->second;
+    const std::string asset = KitAssetName(path);
+    bool ok = FindClass(asset) != nullptr || LoadClassBlocking(path) != nullptr;
+    if (!ok && asset.size() > 2 && asset.compare(asset.size() - 2, 2, "_C") != 0) ok = FindObject(asset, "") != nullptr;   // an object, not a class
+    if (pathLoads_.size() < 4096) pathLoads_.emplace(path, ok);
+    return ok;
+}
+
+int Adapter::StandInMissingGear(uint8_t* passport, const std::vector<uint8_t>& blob, uint8_t kitType, const std::string& who, UObject* where) {
+    std::vector<KitEntry> kit;
+    std::string why;
+    if (!ReadKitEntries(blob.data(), blob.size(), kit, &why)) {
+        HSM_LOG("kit: %s's gear could not be listed (%s): it is worn as it is", who.c_str(), why.c_str());
+        return 0;
+    }
+    // The check itself: a stock class that must load. When it does not, nothing is said to be missing (that would strip everything).
+    static constexpr const char* kStock = "/Game/Assets/Weapons/Blueprints/ModularWeaponBP.ModularWeaponBP_C";
+    if (!PathLoads(kStock)) { HSM_LOG("kit: gear cannot be checked here (%s does not load): %s's is worn as it is", kStock, who.c_str()); return 0; }
+    const clone::WeaponType fallback = kitType >= 1 && kitType <= 7 ? clone::WeaponType(kitType) : clone::WeaponType::Swords1H;
+    const std::vector<clone::KitStandIn> plan =
+        clone::KitStandIns(kit, [this](const std::string& p) { return clone::KitCheckable(p) && !PathLoads(p); }, fallback);
+    if (plan.empty()) return 0;
+    UObject* st = FindObject(kPassportStruct, "UserDefinedStruct");
+    UObject* sub = FindObject(kEquipmentStruct, "UserDefinedStruct");
+    FProperty* eq = st ? FindPropertyPrefix(st, "Equipment_") : nullptr;
+    if (!eq || !sub) { HSM_LOG("kit: %s's kit names %zu piece(s) this game does not have, and the passport cannot be edited here", who.c_str(), plan.size()); return 0; }
+    uint8_t* eqAt = passport + PropertyOffset(eq);
+    // A byte member of a value (its Tier, an armour piece's Slot), or -1.
+    const auto byteAt = [](FProperty* vp, const uint8_t* value, const char* prefix) {
+        UObject* vs = PropertyStruct(vp);
+        FProperty* f = vs ? FindPropertyPrefix(vs, prefix) : nullptr;
+        return f && PropertySize(f) == 1 ? int(value[PropertyOffset(f)]) : -1;
+    };
+    // An object or class member the game loaded as nothing (or one that cannot be told: then it is taken as nothing).
+    const auto isNull = [](FProperty* vp, const uint8_t* value, const std::string& field) {
+        if (field.empty()) return true;
+        UObject* vs = PropertyStruct(vp);
+        FProperty* f = vs ? FindProperty(vs, field) : nullptr;
+        if (!f) return true;
+        const std::string t = PropertyType(f);
+        if ((t != "ObjectProperty" && t != "ClassProperty") || PropertySize(f) != sizeof(void*)) return true;
+        void* ptr = nullptr;
+        std::memcpy(&ptr, value + PropertyOffset(f), sizeof ptr);
+        return ptr == nullptr;
+    };
+    int replaced = 0;
+    for (const clone::KitStandIn& s : plan) {
+        const char* map = s.place == KitPlace::Armour ? "ArmorinSlots_" : s.place == KitPlace::Hand ? "WeaponinHands_" : "WeaponsinSlots_";
+        FProperty* m = FindPropertyPrefix(sub, map);
+        std::vector<ue::MapPair> pairs;
+        FProperty *kp = nullptr, *vp = nullptr;
+        uint8_t* value = nullptr;
+        int key = -1;
+        std::string skip;
+        // The engine fills a map in the file's order, so an entry is found by its place, once both list as many.
+        if (!m || !MapPairsAt(m, eqAt, pairs, &kp, &vp) || !kp || !vp || PropertySize(kp) != 1) skip = "its map could not be read";
+        else if (int(pairs.size()) != clone::KitCount(kit, s.place)) skip = "its map holds " + std::to_string(pairs.size()) + " entries, the file " + std::to_string(clone::KitCount(kit, s.place));
+        else if (s.index < 0 || s.index >= int(pairs.size())) skip = "no such entry";
+        else {
+            value = const_cast<uint8_t*>(pairs[size_t(s.index)].value);
+            key = int(*pairs[size_t(s.index)].key);
+            if (!isNull(vp, value, s.field)) { HSM_LOG("kit: %s's %s %d: %s did load here after all: worn as it is", who.c_str(), KitPlaceName(s.place), s.index, s.missing.c_str()); continue; }
+        }
+        const int tier = value ? std::clamp(byteAt(vp, value, "Tier_"), 0, 7) : 0;
+        bool ok = false;
+        std::string made;
+        if (value && s.place == KitPlace::Armour) {
+            const int slot = key >= 0 ? key : byteAt(vp, value, "Slot_");   // where it is worn: the map's key
+            Call g(GameInstance(), "Generate Armor");
+            g.set<uint8_t>("Tier", uint8_t(tier)).set<uint8_t>("Slot", uint8_t(slot)).setReal("Module Spawn Chance", 0.5)
+                .set<bool>("Mercenary Colors", false).set<bool>("Force Armor Metal Material", false).set<bool>("Black Colors", false);
+            if (void* out = g.valid() && g.invoke() ? g.paramPtr("Armor Passport") : nullptr) {
+                UObject* vs = PropertyStruct(vp);
+                FProperty* core = vs ? FindPropertyPrefix(vs, "ArmorCore_") : nullptr;   // the piece itself: none, and nothing is worn
+                const bool real = core && !isNull(vp, static_cast<const uint8_t*>(out), PropertyName(core));
+                if (real) {
+                    CopyPropertyValue(vp, value, out);
+                    ok = true;
+                    made = "a stock piece for slot " + std::to_string(slot);
+                } else skip = "the game made no piece for slot " + std::to_string(slot);
+                ClearPropertyValue(vp, out);   // the call's own copy (its maps) is freed here
+            } else skip = "Generate Armor could not be called";
+        } else if (value) {
+            ok = WithWeaponPassport(where, uint8_t(s.type), tier, [&](const void* p) { CopyPropertyValue(vp, value, p); });
+            made = std::string("a stock ") + clone::GroupName(uint8_t(s.type));
+            if (!ok) skip = "no weapon could be made";
+        }
+        if (ok) ++replaced;
+        HSM_LOG("kit: %s's %s %d: %s is not installed here (a mod?): %s", who.c_str(), KitPlaceName(s.place), s.index, s.missing.c_str(),
+                ok ? (made + ", tier " + std::to_string(tier) + ", in its place").c_str() : ("no stand-in (" + skip + "), so it comes up empty").c_str());
+    }
+    return replaced;
+}
+
+Adapter::DressResult Adapter::DressFrom(UObject* willie, const std::vector<uint8_t>& blob, std::vector<uint8_t>* backup, bool standIns,
+                                        uint8_t kitType, const std::string& who, std::vector<uint8_t>* dressed) {
+    DressResult r;
+    if (!willie || !Call(willie, "Set Up Armor").valid()) { r.why = "no fighter (or not one the game dresses)"; return r; }   // Call refuses a stale object
+    FProperty* dst = FindProperty(ClassOf(willie), "Character Passport");
+    UObject* st = FindObject(kPassportStruct, "UserDefinedStruct");
+    if (!dst || !st) { r.why = "the fighter has no passport (a game update?)"; return r; }
+    if (backup && !SavePassportFrom(willie, dst, *backup)) { r.why = "your own kit could not be kept to give back, so it stays on"; return r; }
+    UObject* sg = LoadPassportSave(blob);
+    FProperty* src = sg ? FindProperty(ClassOf(sg), kSavePassport) : nullptr;
+    if (!src || PropertySize(src) != PropertySize(dst) || PropertyType(src) != PropertyType(dst)) { r.why = "the kit could not be read"; return r; }
+    uint8_t* from = reinterpret_cast<uint8_t*>(sg) + PropertyOffset(src);
+    uint8_t* mine = reinterpret_cast<uint8_t*>(willie) + PropertyOffset(dst);
+    if (standIns) r.standIns = StandInMissingGear(from, blob, kitType, who, willie);
+    if (dressed && !SavePassportFrom(sg, src, *dressed)) dressed->clear();
+    // The body is the fighter's own: the game sets its height, build and fat only as it spawns (Willie_BP Setup Character), and
+    // its wounds are this fight's.
+    for (const char* own : {"Height_", "Weight_", "Fat_", "BodyPartConditions_", "CharacterCondition_"})
+        if (FProperty* m = FindPropertyPrefix(st, own)) CopyPropertyValue(m, from + PropertyOffset(m), mine + PropertyOffset(m));
+    // What it holds and carries goes first, on the old passport (each hand writes what it let go of there; Willie_BP Set Up Right
+    // Hand Weapon), so the new one is read whole by Add Startup Weapons, which hands out nothing while the right hand holds.
+    Call left(willie, "Set Up Left Hand Weapon");
+    left.set<UObject*>("Weapon L", nullptr).set<bool>("Dropped with No Damage", true).set<bool>("Destroy Previous", true).invoke();
+    Call right(willie, "Set Up Right Hand Weapon");
+    right.set<UObject*>("Weapon R", nullptr).set<bool>("Dropped With no Damage", true).set<bool>("Destroy Previous", true).invoke();
+    Call sheaths(willie, "Event Clear Sheathed Weapon Slots");
+    sheaths.invoke();
+    CopyPropertyValue(dst, mine, from);
+    r.changed = true;
+    WholeBody(mine, false);   // no saved blood and dirt from the kit's player
+    Call armour(willie, "Set Up Armor");
+    armour.set<bool>("Clear Previous", true).set<bool>("No Check Block Kostyl", false).set<bool>("Change All Slots", false);
+    const bool worn = armour.valid() && armour.invoke();
+    Call weapons(willie, "Add Startup Weapons");   // the passport's weapons in hand and sheathed, 0.4 s on
+    const bool armed = weapons.valid() && weapons.invoke();
+    if (FProperty* eq = FindPropertyPrefix(st, "Equipment_")) {
+        UObject* sub = FindObject(kEquipmentStruct, "UserDefinedStruct");
+        const uint8_t* eqAt = mine + PropertyOffset(eq);
+        std::vector<ue::MapPair> pairs;
+        auto count = [&](const char* map) { FProperty* m = sub ? FindPropertyPrefix(sub, map) : nullptr; return m && MapPairsAt(m, eqAt, pairs) ? int(pairs.size()) : 0; };
+        r.armour = count("ArmorinSlots_"); r.hands = count("WeaponinHands_"); r.sheaths = count("WeaponsinSlots_");
+    }
+    r.ok = worn && armed;
+    if (!r.ok) r.why = !worn ? "Set Up Armor could not be called" : "Add Startup Weapons could not be called";
+    return r;
+}
+
+Adapter::Worn Adapter::WornNow(UObject* willie) {
+    Worn w;
+    if (!willie || !Call(willie, "Set Up Armor").valid()) return w;   // Call refuses a stale object
+    std::vector<ue::MapPair> pairs;
+    if (MapPairs(willie, "Currently Equipped Armor", pairs)) w.armour = int(pairs.size());
+    UObject** r = Field<UObject*>(willie, "Weapon R");
+    UObject** l = Field<UObject*>(willie, "Weapon L");
+    w.right = r && *r && !IsBodyWeapon(*r);
+    w.left = l && *l && !IsBodyWeapon(*l);
+    return w;
 }
 
 // Steam build 26568321 keeps a fighter's body in its passport: BodyPartConditions and CharacterCondition, which the fighter
@@ -1637,21 +1800,29 @@ constexpr const char* kWeaponGeneratorPath = "/Game/Blueprints/Generators/BP_Gen
 bool TwoHanded(uint8_t type) { return type == 2 || type == 4 || type == 6 || type == 7; }
 }  // namespace
 
-bool Adapter::GiveWeapon(UObject* willie, uint8_t type, int tier, std::string* cls) {
-    if (cls) cls->clear();
-    if (!willie || type < 1 || type > 7) return false;
+bool Adapter::WithWeaponPassport(UObject* where, uint8_t type, int tier, const std::function<void(const void* passport)>& use) {
+    if (!where || type < 1 || type > 7) return false;
     UClass* gen = FindClass(kWeaponGeneratorClass);
     if (!gen) gen = LoadClassBlocking(kWeaponGeneratorPath);
-    if (!gen) { HSM_LOG("drill: weapon not given: %s is not loaded", kWeaponGeneratorClass); return false; }
-    UObject* g = SpawnActorAt(gen, ActorLocation(willie), FRotator{});
-    if (!g) { HSM_LOG("drill: weapon not given: the generator did not spawn"); return false; }
+    if (!gen) { HSM_LOG("adapter: no weapon made: %s is not loaded", kWeaponGeneratorClass); return false; }
+    UObject* g = SpawnActorAt(gen, ActorLocation(where), FRotator{});
+    if (!g) { HSM_LOG("adapter: no weapon made: the generator did not spawn"); return false; }
     Call make(g, "Generate Weapon");
     make.set<uint8_t>("Weapon Type Enum", TwoHanded(type) ? 1 : 0).set<uint8_t>("Tier", uint8_t(std::clamp(tier, 0, 7)))
         .set<bool>("Spawn Specific Weapon", false).set<UClass*>("Specific Class", nullptr).set<uint8_t>("Weapon Type Specific", type);
     const bool made = make.valid() && make.invoke();
     const void* passport = made ? make.paramPtr("Weapon Passport") : nullptr;
+    if (passport) use(passport);
+    else HSM_LOG("adapter: no weapon made: Generate Weapon %s", made ? "gave no passport" : "could not be called");
+    DestroyActor(g);
+    return passport != nullptr;
+}
+
+bool Adapter::GiveWeapon(UObject* willie, uint8_t type, int tier, std::string* cls) {
+    if (cls) cls->clear();
+    if (!willie || type < 1 || type > 7) return false;
     bool given = false;
-    if (passport) {
+    WithWeaponPassport(willie, type, tier, [&](const void* passport) {
         // The left hand lets go of a real weapon (a shield, a dagger): the drill is about the one weapon.
         UObject** left = Field<UObject*>(willie, "Weapon L");
         uint8_t* lgrip = Field<uint8_t>(willie, "L_GripType_Current");
@@ -1669,10 +1840,7 @@ bool Adapter::GiveWeapon(UObject* willie, uint8_t type, int tier, std::string* c
         given = take.invoke() && right && *right && *right != before;
         if (given && cls) *cls = ObjectName(reinterpret_cast<UObject*>(ClassOf(*right)));
         if (!given) HSM_LOG("drill: weapon not given: Set Up Right Hand Weapon left the hand %s", right && *right ? "as it was" : "empty");
-    } else {
-        HSM_LOG("drill: weapon not given: Generate Weapon %s", made ? "gave no passport" : "could not be called");
-    }
-    DestroyActor(g);
+    });
     if (given) {
         uint8_t t[2];
         ReadForgedTypes(willie, t);

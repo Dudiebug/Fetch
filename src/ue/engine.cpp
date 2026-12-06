@@ -482,6 +482,13 @@ bool MapPairs(UObject* obj, const std::string& property, std::vector<MapPair>& o
     out.clear();
     FProperty* p = obj ? FindProperty(ClassOf(obj), property) : nullptr;
     if (!p) return false;
+    return MapPairsAt(p, reinterpret_cast<const uint8_t*>(obj), out, keyProp, valueProp);
+}
+
+bool MapPairsAt(const FProperty* p, const uint8_t* container, std::vector<MapPair>& out, FProperty** keyProp, FProperty** valueProp) {
+    out.clear();
+    if (!p || !container) return false;
+    const std::string property = PropertyName(p);
     static std::mutex m;
     static std::unordered_map<std::string, bool> told;
     auto fail = [&](const char* why, long long a, long long b) {
@@ -505,7 +512,7 @@ bool MapPairs(UObject* obj, const std::string& property, std::vector<MapPair>& o
         return fail("hash offsets", hashNext, hashIndex);
     if (element < hashIndex + 4 || element >= hashIndex + 4 + 16 || element % 4) return fail("element size", element, hashIndex);
     if (stride != std::max(element, 8)) return fail("sparse element size", stride, element);
-    const uint8_t* map = reinterpret_cast<const uint8_t*>(obj) + PropertyOffset(p);
+    const uint8_t* map = container + PropertyOffset(p);
     const auto* data = Read<const uint8_t*>(map, 0);
     const int32_t num = Read<int32_t>(map, 8), max = Read<int32_t>(map, 12);
     const auto* heapBits = Read<const uint32_t*>(map, 32);

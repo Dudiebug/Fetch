@@ -104,6 +104,8 @@ UObject* PropertyStruct(const FProperty* p);
 // reason is logged once per property name. True with out empty for an empty map; the properties are given then too.
 struct MapPair { const uint8_t* key; const uint8_t* value; };
 bool MapPairs(UObject* obj, const std::string& property, std::vector<MapPair>& out, FProperty** keyProp = nullptr, FProperty** valueProp = nullptr);
+// The same for a map member of any container (a struct value): `p` is the member, `container` the address its offset counts from.
+bool MapPairsAt(const FProperty* p, const uint8_t* container, std::vector<MapPair>& out, FProperty** keyProp = nullptr, FProperty** valueProp = nullptr);
 
 // Parameter buffer for ProcessEvent, laid out by the function's reflected properties.
 class Call {

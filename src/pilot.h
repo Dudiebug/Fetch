@@ -4,6 +4,7 @@
 #pragma once
 #include "clone/hsm_hire.h"
 #include "clone/hsm_pilot.h"
+#include "clone/hsm_pilot_kit.h"
 #include "clone_player.h"
 #include "fight_watch.h"
 #include "gameplay/adapter.h"
@@ -36,8 +37,16 @@ public:
     // its lives go on from the round before's (ClonePlayer::Continue), so blind_ab's sides take turns across the rounds.
     bool Start(hsm::game::Adapter& a, const Config& cfg, const std::string& own, const hsm::clone::PilotAsk& ask, hsm::clone::PilotWhy& why,
                bool lab = false);
-    // Your fighter back, its view and settings as they were. how: why, for the log.
-    void Stop(hsm::game::Adapter& a, const char* how);
+    // Your fighter back, its view and settings as they were, and its own kit (pilot_kit). how: why, for the log. kitStays: the
+    // round is over and a new fighter comes next (the lab gauntlet's), so the kit is not taken off this one; GiveKitBack does that
+    // if no next round comes.
+    void Stop(hsm::game::Adapter& a, const char* how, bool kitStays = false);
+    void GiveKitBack(hsm::game::Adapter& a) {
+        KitStep(a, a.PlayerWillie(0), false);
+        kitReady_.clear(); kitReadyFor_.clear();   // the gauntlet is over: the next run makes its own stand-ins
+    }
+    // pilot_kit=, changed from the menu: a fighter it plays now is dressed or given its kit back on the next tick.
+    void SetKit(bool on) { kitOn_ = on; }
     // Per tick. me: your fighter; clone: the clone's fighter (null: none in). keys: the camera's, read by the caller only while
     // no menu is open.
     // gameMode: the live level's (pilot_rounds= reads its Match Won).
@@ -61,6 +70,8 @@ private:
     void Rounds(hsm::game::Adapter& a, hsm::ue::UObject* gameMode, hsm::ue::UObject* me, float dt);
     void TalkKey(hsm::game::Adapter& a, hsm::ue::UObject* me, bool down);
     void Hook(hsm::game::Adapter& a, hsm::ue::UObject* me);
+    // pilot_kit (hsm_pilot_kit.h): dresses `me` in the recording's kit, gives it its own back, or forgets a fighter that is gone. on: Fetch plays it now.
+    void KitStep(hsm::game::Adapter& a, hsm::ue::UObject* me, bool on);
     void Camera(hsm::game::Adapter& a, hsm::ue::UObject* me, hsm::ue::UObject* foe, const PilotKeys& keys, float dt);
     void EndCamera(hsm::game::Adapter& a, hsm::ue::UObject* me);
     hsm::ue::UObject* Foe(hsm::game::Adapter& a, hsm::ue::UObject* me, hsm::ue::UObject* clone);
@@ -90,6 +101,16 @@ private:
     bool wonSeen_ = false, runOver_ = false;
     bool lab_ = false;   // Start's lab
     hsm::ue::UObject* roundMe_ = nullptr;
+    hsm::clone::PilotKit kit_;
+    std::vector<uint8_t> kitBackup_;   // the dressed fighter's own passport, serialized (Adapter::DressFrom)
+    std::string kitWho_;               // whose kit it wears, for the log
+    bool kitOn_ = true, kitSaid_ = false;
+    std::vector<uint8_t> kitReady_;    // the kit as last put on, stand-ins and all: the next round's fighter gets the same
+    std::string kitReadyFor_;          // whose kit kitReady_ is
+    float kitCheckIn_ = -1.f;          // seconds to the worn-gear log line after a dress or give-back (-1: none due)
+    hsm::ue::UObject* kitCheckBody_ = nullptr;
+    int kitCheckArmour_ = 0;           // armour pieces the passport lists
+    bool kitCheckMine_ = false;        // the check is of your own kit given back
 };
 
 // The recording a name plays (Clones/<name>.hsmclone, .hsmpack or .hsmmodel) is there.

@@ -12,6 +12,7 @@
 #include "ue/engine.h"
 #include <array>
 #include <functional>
+#include <map>
 #include <set>
 #include <string>
 #include <utility>
@@ -60,6 +61,10 @@ public:
         const char* fighterClass = nullptr;           // nullptr = the stock Willie_BP_C; else the actor class to spawn as (match/hsm_fighter_class.h: the Zombies format's bots)
         bool careerBody = false;                      // keep the career's body (its injuries; session/hsm_career.h CareerBodyAtSpawn). Off: the fighter starts whole
         bool playerBuild = false;                     // Fetch's clone: its passport's Weight, its player's, up to 2.0 (clone::CloneBuildWeight), not cut to 0..1
+        // A blob's gear this machine does not have (a mod's): stock stand-ins (StandInMissingGear). kitType: the weapon type a stand-in
+        // weapon of no known type is made as (1..7; 0: one-handed sword); kitWho: whose kit, for the log.
+        uint8_t kitType = 0;
+        const char* kitWho = nullptr;
     };
     ue::UObject* SpawnFighter(const SpawnOptions& o);
     void KeepRemoteFighter(ue::UObject* willie, float yawDeg, float pitchDeg);   // per tick on the host
@@ -282,6 +287,26 @@ public:
     // way a bought weapon is (Set Up Right Hand Weapon with its passport). What the hands held before is destroyed, not
     // dropped. cls: the class it came as. False (logged) when the generator is not loaded or a step failed.
     bool GiveWeapon(ue::UObject* willie, uint8_t type, int tier, std::string* cls = nullptr);
+
+    // pilot_kit (clone/hsm_pilot_kit.h): puts a kit blob on a fighter that is already in, the way the game dresses a new one. Both
+    // hands let go and the sheaths empty (their weapons destroyed), the blob's passport goes on the fighter's own copy with the
+    // fighter's height, build and wounds kept (the game sets those only at spawn), then Set Up Armor (clearing the old) and
+    // Add Startup Weapons take it from there. backup (when given): the fighter's own passport first, serialized, to dress it back
+    // with. standIns: replace gear this machine does not have (off for a backup: it is this machine's own). The game's saved
+    // character is never touched.
+    // changed: the fighter's passport was written (even when a later step failed): it then has to be dressed back.
+    // dressed (when given): the kit as put on, stand-ins and all, serialized: dressing the next fighter from it (standIns off)
+    // gives it the same stand-ins, not new random ones.
+    struct DressResult { bool ok = false, changed = false; int armour = 0, hands = 0, sheaths = 0, standIns = 0; std::string why; };
+    DressResult DressFrom(ue::UObject* willie, const std::vector<uint8_t>& blob, std::vector<uint8_t>* backup, bool standIns,
+                          uint8_t kitType, const std::string& who, std::vector<uint8_t>* dressed = nullptr);
+    // What a fighter wears now, for the log: its Currently Equipped Armor entries (-1 unreadable) and whether each hand holds.
+    struct Worn { int armour = -1; bool right = false, left = false; };
+    Worn WornNow(ue::UObject* willie);
+    // Every piece of a passport (in memory, made from `blob`) that names a class this machine cannot load gets a stock one of
+    // its slot and tier from the game's own generators (GI_Settings Generate Armor, BP_Generator_Weapons_Random Generate Weapon);
+    // each is logged with the path that is missing. where: where the weapon generator spawns. Returns how many were replaced.
+    int StandInMissingGear(uint8_t* passport, const std::vector<uint8_t>& blob, uint8_t kitType, const std::string& who, ue::UObject* where);
     // Nothing in either hand ("Weapon R" and "Weapon L" both empty): a weapon of any kind counts, forged or not.
     static bool HandsEmpty(ue::UObject* willie);
     // The game's weapon type (1..7) of what the fighter holds, the longer-handled hand first; 0: fists, premade or unknown.
@@ -328,6 +353,7 @@ public:
     // Reputation on Rank, Due Reward) are 4 or 8 bytes by the reflected size; false when the field is missing or neither.
     bool ReadCareerRank(hsm::CareerRank& out);                // funds, reputation, tier, permanent tier
     bool WriteCareerRank(const hsm::CareerChange& change);    // and on a Tourney won: nemeses cleared, board, merchant and people renewed
+    int PlayMode();                                           // GI "Current Play Mode": 0 Progression, 1 Free Mode, 2 Abyss; -1 unreadable
     int CareerGameMode();                                     // GI "Current Game Mode enum", -1 unreadable
     int CareerCombatMode();                                   // GI "Current Combat Mode", -1 unreadable
     // Rounds while Fetch fights for you (pilot_rounds=, hsm_pilot.h): what the game shows now, for your fighter `me`, from the
@@ -373,6 +399,10 @@ private:
     void StripEquipment(ue::UObject* willie, ue::FProperty* passport);
     void WholeBody(uint8_t* passport, bool heal);
     bool SavePassportFrom(ue::UObject* owner, ue::FProperty* src, std::vector<uint8_t>& out);
+    // The game's random weapon generator's passport for a type and tier, handed to `use` while it lives. False when it could not be made.
+    bool WithWeaponPassport(ue::UObject* where, uint8_t type, int tier, const std::function<void(const void* passport)>& use);
+    bool PathLoads(const std::string& path);           // a class path this machine has (cached; loads it when it is not loaded yet)
+    std::map<std::string, bool> pathLoads_;
     ue::UObject* MeshOf(ue::UObject* willie);
     ue::UObject* world_ = nullptr;
     ue::UObject* statics_ = nullptr;               // GameplayStatics CDO
