@@ -1,5 +1,6 @@
 #include "clone_player.h"
 #include "clone/hsm_clone_cover.h"
+#include "clone/hsm_clone_figures.h"
 #include "clone/hsm_clone_gauntlet.h"
 #include "clone/hsm_fetch_menu.h"
 #include "clone/hsm_pilot.h"
@@ -174,6 +175,12 @@ void ClonePlayer::Load(const Config& cfg) {
             if (!(rw[i].feetNet > 0)) continue;
             HSM_LOG("%s: %s", Tag(), notes_[i].feetNet.Line().c_str());
             break;
+        }
+        {   // the player's style in figures (hsm_clone_figures.h), said once: nothing plays by them
+            const auto t0 = std::chrono::steady_clock::now();
+            const clone::StyleFigures st = notes_[0].moves.on() ? clone::FiguresOf(db_, notes_[0].moves, notes_[0].hist) : clone::FiguresOf(db_);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            HSM_LOG("%s: %s (worked out in %.0f ms; the clone does not play by these)", Tag(), st.Line().c_str(), ms);
         }
         if (cfg.lookLog) {
             const std::wstring path = ModFilePath(L"Fetch.looks.csv");
@@ -562,7 +569,10 @@ void ClonePlayer::Drive(Adapter& a, UObject* w, float dt) {
         FVector* aim0 = nullptr;
         if (aimOn_) {
             bool stance = false, right = false, left = false;
-            GetBool(w, "Combat Stance", stance); GetBool(w, "R Hand Active", right); GetBool(w, "L Hand Active", left);
+            // Build 26568321's names, else 24185754's for the same three states (adapter.cpp kStateBoolFieldsOld).
+            if (!GetBool(w, "Combat Stance", stance)) GetBool(w, "Any_Guarding", stance);
+            if (!GetBool(w, "R Hand Active", right)) GetBool(w, "R_Guarding", right);
+            if (!GetBool(w, "L Hand Active", left)) GetBool(w, "L_Guarding", left);
             if (stance || right || left) aim0 = Field<FVector>(w, "Aim Vector_0");
         }
         if (aim0 && std::isfinite(turn) && std::isfinite(look)) {
@@ -684,7 +694,7 @@ void ClonePlayer::Play(Adapter& a, B& brain, game::FightWatch& watch, UObject* m
             have = a.BoneLocation(w, "spine_05", body) && a.BoneLocation(w, "head", head) && a.BoneLocation(me, "spine_05", foe);
             aim.body = {body.x, body.y, body.z}; aim.head = aim.eye = {head.x, head.y, head.z}; aim.foe = {foe.x, foe.y, foe.z};
             aim.foeUp = !(a.ReadVitals(me, 0, fv) && clone::VitalsDown(fv));   // fallen, knocked out or downed: the lock lets go
-            GetBool(w, "Combat Stance", aim.combatStance);   // what the game locks on (Willie_BP :23908); not read: the guards stand in
+            if (!GetBool(w, "Combat Stance", aim.combatStance)) GetBool(w, "Any_Guarding", aim.combatStance);   // what the game locks on (Willie_BP :23908); not read: the guards stand in
         }
         float playSens = 1.f; bool playInvert = false;
         a.MouseLook(playSens, playInvert);

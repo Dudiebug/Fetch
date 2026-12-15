@@ -17,7 +17,7 @@
 //   habits       a move the player makes far more often in that kind of moment than elsewhere costs a little less there, when
 //                the clone is in that kind of moment now (likewise)
 //   feet_net     a small net trained as the clone loads says which way the feet go next; other footwork costs a little more
-//                (hsm_clone_feetnet.h)
+//                (hsm_clone_feetnet.h); 1 with rework=1 unless set, from 0.7.4-beta9
 //   arena_edge   footwork that steps towards a wall or a drop near the clone costs more (hsm_clone_edge.h; the client looks)
 //   path         a foe far off and out of sight is seen as if it stood along the game's own path to it (hsm_clone_path.h)
 //   tip_aim      during a swing the camera turns a few degrees so the tip comes at the foe's head as the player's came at
@@ -63,12 +63,12 @@ struct Rework {
     float sequence = 0;    // 0 to 1
     float phases = 0;      // 0 to 1
     float habits = 0;      // 0 to 1
-    float feetNet = 0;     // 0 to 1
+    float feetNet = 0;     // 0 to 1 (kFeetNetOn with rework unless set)
     float edge = 0;        // arena_edge: 0 to 1
     float tipAim = 0;      // tip_aim: 0 to 1
     float windup = 0;      // foe_windup: 0 to 1 (off unless set, 0.7.4)
-    float anticipation = 0;   // anticipation: 0 to 1 (hsm_clone_anticip.h, default 1 with rework)
-    float rhythm = 0;         // rhythm: 0 to 1 (hsm_clone_rhythm.h, 5 s macro-tempo brain + RhythmNet, default 1 with rework)
+    float anticipation = 0;   // anticipation: 0 to 1 (hsm_clone_anticip.h; kAnticipOn with rework unless set)
+    float rhythm = 0;         // rhythm: 0 to 1 (hsm_clone_rhythm.h, 5 s macro-tempo brain + RhythmNet; kRhythmOn with rework unless set)
     float stay = 0;        // stay: what the row ahead of the move playing costs, kMinStay to 1; 0: kStay
     bool keepWeapon = false;   // keep_weapon (ReadRework has it on unless set to 0)
     bool axisCarry = false;    // axis_carry (likewise)
@@ -95,7 +95,11 @@ constexpr float kStayBefore = .75f;      // blind_ab=stay: the side that is off,
 constexpr float kEventPeekMs = 50.f;     // event_looks: how often it peeks
 constexpr float kGripWeights[3] = {.5f, 1.f, 1.f};   // grip_weights: offhand, alt grip, mordhau (features 46..48)
 // The defaults rework=1 gives these parts from 0.7.4 (0 before; set 0 to go back), and what blind_ab= turns on.
-constexpr float kTipAimOn = .6f, kSharpnessOn = .25f, kHandsVelOn = .5f, kAnticipOn = 1.f, kRhythmOn = 1.f;
+constexpr float kTipAimOn = .6f, kSharpnessOn = .25f, kHandsVelOn = .5f;
+// anticipation and rhythm: 1 in 0.7.4-beta6 to beta8, less from beta9. Each adds its cost to every row's on top of the other
+// parts', and with both at 1 the clone was more cautious than its player in the author's play.
+constexpr float kAnticipOn = .5f, kRhythmOn = .35f;
+constexpr float kFeetNetOn = 1.f;        // feet_net: part of rework=1 from 0.7.4-beta9 (off unless set before)
 // reach_weights: the foe's pelvis (17, 18) counted at 1.5, its head (19..21) and weapon tip (24..26) at .75, both up from .25;
 // the guards (39, 40) at 2 and Run (41) at 1.5, down from 4. So a fighter is matched first on where its foe is, and a player
 // who guards or sprints a lot is not held in that by its own last input. The lab's match with the player's next input went
@@ -154,7 +158,7 @@ Rework ReadRework(Get&& get) {
     r.leaveOut = on("leave_out", true); r.foeCut = on("foe_cut", true); r.holdSwing = on("hold_swing", true); r.split = on("split", true);
     r.eventLooks = onUnlessOff("event_looks"); r.purpose = on("clone_purpose", false); r.path = on("clone_path", false);
     r.vote = num("vote", 0, 4); r.sharpness = numOr("sharpness", 0, 1, kSharpnessOn); r.sequence = num("sequence", 0, 1);
-    r.phases = num("phases", 0, 1); r.habits = num("habits", 0, 1); r.feetNet = num("feet_net", 0, 1);
+    r.phases = num("phases", 0, 1); r.habits = num("habits", 0, 1); r.feetNet = numOr("feet_net", 0, 1, kFeetNetOn);
     r.edge = num("arena_edge", 0, 1); r.tipAim = numOr("tip_aim", 0, 1, kTipAimOn); r.windup = num("foe_windup", 0, 1);
     r.anticipation = numOr("anticipation", 0, 1, kAnticipOn);
     r.rhythm = numOr("rhythm", 0, 1, kRhythmOn);
@@ -205,9 +209,10 @@ inline std::string Describe(const Rework& r) {
     return s.empty() ? "off" : s;
 }
 
-// One part on or off by its Fetch.ini key (blind_ab=): "rework" is the parts recommended together, vote on is .5, sharpness, tip_aim
-// and hands_vel on are their rework defaults (kSharpnessOn, kTipAimOn, kHandsVelOn), sequence, phases, habits, feet_net and
-// arena_edge on are 1, stay on is kBlindStay and off kStay. false: not a key of the rework.
+// One part on or off by its Fetch.ini key (blind_ab=): "rework" is the parts recommended together, vote on is .5, sharpness, tip_aim,
+// hands_vel, anticipation, rhythm and feet_net on are their rework defaults (kSharpnessOn, kTipAimOn, kHandsVelOn, kAnticipOn,
+// kRhythmOn, kFeetNetOn), sequence, phases, habits and arena_edge on are 1, stay on is kBlindStay and off kStayBefore. false: not
+// a key of the rework.
 inline bool SetPart(Rework& r, const std::string& key, bool on) {
     if (key == "rework") r.lock = r.loose = r.weaponGate = r.leaveOut = r.foeCut = r.holdSwing = r.split = on;
     else if (key == "clone_lock") r.lock = on;
@@ -225,7 +230,7 @@ inline bool SetPart(Rework& r, const std::string& key, bool on) {
     else if (key == "sequence") r.sequence = on ? 1.f : 0.f;
     else if (key == "phases") r.phases = on ? 1.f : 0.f;
     else if (key == "habits") r.habits = on ? 1.f : 0.f;
-    else if (key == "feet_net") r.feetNet = on ? 1.f : 0.f;
+    else if (key == "feet_net") r.feetNet = on ? kFeetNetOn : 0.f;
     else if (key == "arena_edge") r.edge = on ? 1.f : 0.f;
     else if (key == "tip_aim") r.tipAim = on ? kTipAimOn : 0.f;
     else if (key == "foe_windup") r.windup = on ? 1.f : 0.f;

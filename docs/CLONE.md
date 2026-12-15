@@ -602,6 +602,13 @@ both of `blind_ab`'s: strength (kills, damage dealt and taken an hour and their 
 grabs of the foe, thrusts and clashes an hour; sprint, crouch keys and W/S/A/D as shares of the time; where its blows landed;
 the mouse's 90th percentile over 125 ms windows, times the sensitivity it was played at, so a 133 Hz recording and a 60 Hz clone
 compare like for like), each with its ratio to the player's, and a style distance (the mean |ln| of those ratios: 0 is the same).
+After 0.7.4-beta8 it also shows the clone's own figures of each file ([The player's style, in
+figures](#the-players-style-in-figures-after-074-beta8)), which are part of the style distance, and under the table that distance
+over those figures alone, beside how far the player's own first half of play is from their second: what the distance comes to
+with nothing changed: the floor under which a difference says nothing. It is taken from two long halves, so a short seat file
+(30 rounds) is noisier than it says. They come from
+`tools/hsmfigures.cpp`, the clone's own code, which `lab_compare.py` builds once with `g++` or `clang++` (or `$HSMFIGURES_CXX`);
+`--figures-tool PATH` or `$HSMFIGURES` names one already built, `--no-figures` leaves them out, and with no compiler they are n/a.
 `--csv Fetch.gauntlet.csv [--run RUN]` sums the newest run (or the one named) by side: rounds, won, damage ratio, and the rest
 of the columns a round or weighted by time.
 
@@ -616,6 +623,43 @@ clone: coverage: how fights ended, where the events say: foes killed 19, foes th
 ```
 
 A clone can only do what its recording shows, so this is where to look when it fights badly with one weapon or at one range.
+
+### The player's style, in figures (after 0.7.4-beta8)
+
+As a replay clone loads, `Fetch.log` also says how its player fights, in figures worked out from the recording
+(`shared/clone/hsm_clone_figures.h`; nothing is written to the file, and any recording has them):
+
+```
+clone: style: 40.0 min of play counted; feet: keys change 3.0 times a second, held 60% of the time, one set of keys 180 ms at the median (4000 holds); attacks: 800, 300 ms at the median, 50.0 a minute in reach, moving for 85% of their time; in reach 40% of the time both stand; low stamina 2%; after the foe's swing an attack begins 1.20 times as often (1.22 before shrinking: 110 of 800 attacks, 90.0 expected); stamina shift 0.10 (attacks +0.25, sprint +0.05; 600 rows low, 30000 high) (worked out in 20 ms; the clone does not play by these)
+```
+
+**The clone does not play by them.** They are there to measure with: `tools/lab_compare.py` holds a player's against those of
+the clone that plays them, and `tools/hsmfigures.cpp --summary FILE...` says how each spreads over many players' recordings
+(10th to 90th percentile) beside how far it moves between the two halves of one player's own play. A figure is worth setting
+the clone by only where the spread between players is well over that.
+
+**Player against clone, with care.** An attack is cut by each file's own fast mouse (the top quarter of that file's mouse
+speed), so in a seat file it is the clone's fast mouse, not its player's: a clone that swings less still has a top quarter, and
+slower moves count as its attacks. The attack figures (length, a minute in reach, moving in attacks, counter lift) of a
+player and of a seat file are therefore not yet cut alike, and a gap in them can be hidden. The feet's figures, the time in
+reach and low stamina do not go by the mouse and compare as they are.
+
+- **The play counted** is what the clone copies and no more: not walking off, not a stillness, not going nowhere or waiting
+  far off (`leave_out`). Every figure is a share of time or a rate, never a count of samples, so a 30 Hz recording and a 144 Hz
+  one agree, and the mouse is read only as the player's own fast mouse at their own sensitivity (the attacks of
+  `clone_intent`), never as raw counts.
+- **The feet.** How often the keys held (W, S, A, D, Jump) change; the share of the time any is held; and how long one set of
+  W, S, A, D is held unchanged, at the median (a hold cut off by the end of a fight is not counted).
+- **Attacks** on a standing foe, as `clone_intent` cuts them (whether or not it is on): how many, how long at the median, how
+  many a minute in reach (armed, both standing, the foe within 3 m), and the share of their time with a movement key held.
+- **Low stamina:** the share of the time both stand with the player under half their stamina. A recording from before stamina
+  was kept has none.
+- **Counter lift:** how much more often an attack begins when the foe has just swung (`anticipation`'s "swung") than at any
+  moment in reach. 1 is no more often. It is shrunk towards 1 by how many attacks one would expect after a swing with no lift
+  (e / (e + 10)), so a few attacks do not make a counter-puncher.
+- **Stamina shift:** in reach under 40% of their stamina against over 70%, how the player's attacks a minute and their share
+  of sprinting differ, each as (high - low) / (high + low); the figure is the mean of the two's sizes, shrunk towards 0 by the
+  rows of the thinner band (n / (n + 150)).
 
 ### What training does with them
 
@@ -737,9 +781,24 @@ In a lobby the recording holds less than offline:
 
 ### Half Sword's builds
 
-Fetch runs on Half Sword's Steam builds 24185754, 26568321 and every update since, up to 26820056 (the latest), and `Fetch.log`
+Fetch runs on Half Sword's Steam builds 24185754, 26568321 and every update since, up to 26820056, and `Fetch.log`
 names the one it found (`engine: steam-26568321 to 26820056 ...` for all the newer ones, which share one game exe). Another
-build is left unmodified, and the log says so. On build 26568321 and every one after it:
+build is left unmodified, and the log says so.
+
+Both are current. Since December 14, 2026, Steam's default branch is build 24185754 (game 0.6.1.5) again, and 26568321 on
+(game 0.7.0.x) is the open beta. One `dsound.dll` serves both: there is no separate release per game version. Where the two
+builds name a value differently, Fetch reads the newer name and falls back to the older one, and each name Fetch uses that one
+build lacks is listed, with its fallback, in `tools/game_names.json`. `tools/check.sh fast` runs `tools/check_game_names.py`,
+which checks every name in the source against both builds' reflection (`tools/reflection_index_24185754.json` and
+`tools/reflection_index_26820056.json`) and fails on a name that is missing from a build and not listed. On build 24185754:
+
+- **Guarding** is read from `Any_Guarding`, `R_Guarding` and `L_Guarding`, the names that build has for the three states the newer
+  builds call `Combat Stance`, `R Hand Active` and `L Hand Active`. The clone's stance, its guard and what a recording keeps
+  follow them as on the newer builds.
+- **Armour** comes on without the newer builds' `Black Colors` and `Change All Slots` settings, which that build's functions do
+  not take.
+- **No give-up timer:** the build has none, so a hired Fetch cannot reach a give-up lose screen there.
+ On build 26568321 and every one after it:
 
 - **Chain Attack** is a new key, and it is recorded and played like the others. A Fetch from before pre15 loads such a recording
   and plays every other key in it; it leaves Chain Attack out.
@@ -1099,7 +1158,7 @@ or `signature habits: none stands out` when no move is far more usual in one kin
 
 ### A net for the feet
 
-**`feet_net=0..1`**, not part of `rework=1`. As the clone loads, a small net (23 inputs, 32 hidden, 9 outputs) learns from the
+**`feet_net=0..1`**, part of `rework=1` from 0.7.4-beta9 (1 unless set; off unless set before; `feet_net=0` turns it off). As the clone loads, a small net (23 inputs, 32 hidden, 9 outputs) learns from the
 recording which way its player's feet go in the next 300 ms: standing, or one of eight ways (forward, back, left, right and the
 four between), from W, S, A and D held. It sees what `split`'s feet see: the fighter's own movement, where the foe is and how it
 and its weapon move, the keys held, and the mouse of late. It does not play anything. Replay stays first: each look, the
@@ -1309,7 +1368,10 @@ take:
 | `reach_weights=1` | With `rework` (from 0.7.4). The foe's pelvis (features 17, 18) counts 1.5, its head (19..21) and weapon tip (24..26) .75, all up from .25; the guards (39, 40) count 2 and Run (41) 1.5, down from 4. So the clone is matched first on where its foe is, and a player who sprints or guards a lot is not held in it out of reach by their own last input. On the lab's held-out match it copies the player's next input a little less (see "Weights, measured"); it is on for the fight, which the lab cannot score, and `blind_ab=reach_weights` decides it. `0`: off. |
 | `tip_aim=`, `sharpness=` | With `rework` from 0.7.4: `tip_aim` 0.6 (the tip comes at the foe's head only as near as the player's came at theirs, never nearer) and `sharpness` 0.25 (gentle: a kind of move's own worth changes its cost by at most a sixteenth). `0` turns either off; `blind_ab=` sets the ON side to these values. |
 | `clone_intercept=1` | With `rework` and `clone_intent` (from 0.7.4). In reach, and gone (`intent_breaks`), go by where the foe will be 250 ms on at the speed the two close (`PredMetres`: the foe's movement less the clone's, along the line between them; never under 0, never more than half a metre past where it is), against the player's reach measured the same way at the moves they began. A rushing foe is in reach a swing's start before it arrives; one backing off is not yet. The life line counts `in reach early ... not yet ...`. `0`: off. |
-| `anticipation=` | Off unless set (0 to 1, from 0.7.4; `shared/clone/hsm_clone_anticip.h`). Each row gets the foe's last 0.4 s as four values: how much nearer it came in 300 ms, whether its tip went faster than 3.5 m/s 120 to 400 ms ago and is now under 2 (it has just swung: an opening), and its tip's way in the last 150 ms with the camera's own turn taken out. Worked out at load from the rows of any recording (nothing is added to the file) and from the clone's own frames in play, at fixed times back, so a 30 Hz recording and a 60 Hz game agree (unit-tested). A row whose four differ costs anticipation x .5 x their squared difference more; a row or a clone without 0.4 s of unbroken play behind it, nothing. Seen v2 keeps no foe aim vector, so the wind-up's direction comes from `foe_windup`'s arms only. Off until `blind_ab=anticipation` says (lab: within noise, below). |
+| `anticipation=` | 0.5 with `rework` from 0.7.4-beta9 (1 in beta6 to beta8; off unless set before; 0 to 1, from 0.7.4; `shared/clone/hsm_clone_anticip.h`). Each row gets the foe's last 0.4 s as four values: how much nearer it came in 300 ms, whether its tip went faster than 3.5 m/s 120 to 400 ms ago and is now under 2 (it has just swung: an opening), and its tip's way in the last 150 ms with the camera's own turn taken out. Worked out at load from the rows of any recording (nothing is added to the file) and from the clone's own frames in play, at fixed times back, so a 30 Hz recording and a 60 Hz game agree (unit-tested). A row whose four differ costs anticipation x .5 x their squared difference more; a row or a clone without 0.4 s of unbroken play behind it, nothing. Seen v2 keeps no foe aim vector, so the wind-up's direction comes from `foe_windup`'s arms only. `0`: off. `blind_ab=anticipation` tries 0.5 against off (lab: within noise, below). |
+| `rhythm=` | 0.35 with `rework` from 0.7.4-beta9 (1 in beta6 to beta8; 0 to 1; `shared/clone/hsm_clone_rhythm.h`). Each row gets the last 5 s of its fight as six values: how each fighter's stamina went, the share of that time each was swinging (the player sprinting counts too), how much nearer the foe came, and the damage dealt less the damage taken. Worked out at load from the rows of any recording (nothing is added to the file) and from the clone's own looks in play. A row whose six differ costs rhythm x .35 x their squared difference more; a row or a clone with under 2 s of unbroken play behind it, nothing. With 200 rows or more to learn from, a small net trained as the clone loads also says which of four postures (press, trade, reset, circle) the player took 1.5 s on from 5 s like these, and rows of another posture cost up to 30% more at 1. The life line counts the looks by posture. `0`: off. `blind_ab=rhythm` tries 0.35 against off. Not measured in the lab. |
+| `combat_aware=1` | With `rework` (from 0.7.4-beta6). Things a recording already kept and the match did not count: the foe's weapon reach, its off hand, its health and stamina, which way it faces, and the clone's own health; and from recordings with the Seen block's version 2 or 3, where the weapon is held (the aim), the grips, the stance and the off hand's tip. Older rows add nothing. `0`: off. |
+| `stamina_mgmt=1` | With `rework` (from 0.7.4-beta6). The clone's own stamina counts .8 in the match (.0625 before), for the feet and the weapon, so out of breath it plays what its player did out of breath; and under 30% of its stamina `clone_intent` does not urge or force a swing, nor urge closing in. `0`: off. |
 | `grip_weights=1` | With `rework` (from 0.7.4). The weapon's half also matches the clone's own grip: the left hand on the shaft, the alt grip and the mordhau (features 46 to 48, weighed .5, 1 and 1). So a swing made in the alt grip is matched to one the player made in it. `0`: off. |
 | `foe_windup=` | Off unless set (0 to 1, from 0.7.4). The clone reads its foe's wind-up as a fighter does: a hand raised over the shoulder, drawn back, or thrust out, else neutral (`shared/clone/hsm_clone_windup.h`). Recordings from Fetch 0.7.1 on keep where the player's foe's arms were at each moment (the Seen block's version 2); moments of another wind-up than the clone's foe's now cost up to 1 + this times as much, so a raised arm is answered as the player answered one. A recording from before 0.7.1 has none and plays as before (`Fetch.log` says so). Its thresholds come from the body's proportions, not from recordings: none on the lab's machine has the arms, so it is off until `blind_ab=foe_windup` says. The life line counts looks by the foe's wind-up (`foe_windup: looks with the foe neutral N, raised N, ...`). |
 | `situ_weights=1` | Off unless 1. In reach, with you down, or when it is hurt, what matters there counts more. |
@@ -1364,7 +1426,9 @@ in the lab. Shape: the mean distance of the clone's hold, gap, swing and idle le
 | 0.7.4 defaults without reach_weights | +.040 [+.015, +.065] | +.051 [+.032, +.068] | +.020 [+.004, +.035] | .232 / .178 / .077 |
 
 Anticipation moves the match by under .01 either way at .5 and 1, and does not cut clips shorter (a clip's median length and the
-cuts a second stay within a few percent), so it stays off for the blind steps. `reach_weights` costs .02 to .03 of the pooled
+cuts a second stay within a few percent), so it stayed off for the blind steps. It came on with `rework=1` at 1 in 0.7.4-beta6,
+together with `rhythm` at 1, without a lab or a blind result; from 0.7.4-beta9 the two are .5 and .35, for with both at 1 the
+clone was more cautious than its player in the author's play. `blind_ab=` sets each ON side to its new value, against off. `reach_weights` costs .02 to .03 of the pooled
 match against the same defaults without it, for all three, and brings the shape closer for one player of three.
 
 ## What has been measured

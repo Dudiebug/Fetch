@@ -22,6 +22,8 @@ struct FTransform { FQuat rotation; FVector translation; double pad0 = 0; FVecto
 static_assert(sizeof(FTransform) == 0x60, "UE 5.4 FTransform (double, SIMD-aligned)");
 
 // Lifecycle ---------------------------------------------------------------
+// Both builds are current: since Dec 14, 2026 Steam's default branch is 24185754 (game 0.6.1.5) again, and 26568321 on is
+// the 0.7 open beta. One dsound.dll serves both (docs/CLONE.md, "Half Sword's builds").
 bool Init();                       // build gate + engine globals; false = unsupported, stay vanilla
 uint32_t SteamBuild();             // the game's Steam build number (24185754, or 26568321 for 26568321 and every build up to 26820056, which share an exe); 0 before Init
 bool SelfTest();                   // reflection layout checks; call once Kismet classes are loaded

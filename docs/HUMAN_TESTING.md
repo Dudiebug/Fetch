@@ -1380,3 +1380,53 @@ On build 26641406 or later (Half Sword 7.0); send `Fetch.log` after each step.
 390. Turn **Wear its kit** off in the menu while Fetch fights in the kit: your own kit is back at once (`your own kit is back`). Turn it on again: the kit goes on again.
 391. A recording with no kit (made before kits were recorded) or a refused one: no swap, and Fetch fights in your gear.
 392. A recording made with a gear mod installed, played where that mod is not installed: each piece from the mod is a stock piece of the same slot and tier (a weapon: a stock one of its type), never bare or empty-handed, and no crash. `Fetch.log` names each one: `kit: <name>'s armour N: /Game/Mods/... is not installed here (a mod?): a stock piece for slot S, tier T, in its place`. In a gauntlet the same stand-ins come back every round. Fight that clone itself (not Fight for me): it spawns with the same kind of stand-ins and log lines.
+
+### feet_net on, anticipation 0.5, rhythm 0.35 (`feat/defaults-feet-net-rhythm`, after 0.7.4-beta8) — PENDING — HUMAN TESTING
+
+Fight your own clone with no `feet_net=`, `anticipation=` or `rhythm=` line in `Fetch.ini`, and send `Fetch.log` after each step.
+
+393. Load a long recording. Expected: the load line's `rework:` list has `feet_net 1.00`, `anticipation 0.50` and `rhythm 0.35`;
+     `feet net: trained in N ms on M moments` follows (or `not trained` under 2,000 moments). Note N: the net now trains for
+     every clone that loads, again when `reload=1` reads a grown recording, and for each hired Fetch. No hitch in the game while
+     it trains, and the clone comes in as soon as before.
+394. Five rounds against it. Expected: it closes in and swings about as often as its player did, not hanging back as on
+     0.7.4-beta8; the life line still has its `anticipation:` and `rhythm (5 s):` counts.
+395. `feet_net=0`, `anticipation=1` and `rhythm=1` in `Fetch.ini`: the `rework:` list says `anticipation 1.00, rhythm 1.00` and has
+     no `feet_net`, and the clone plays as on 0.7.4-beta8.
+396. Lab gauntlet, 30 to 40 rounds each of `blind_ab=feet_net` (on against off), `blind_ab=rhythm` (0.35 against off) and
+     `blind_ab=anticipation` (0.5 against off); `tools/lab_compare.py --csv Fetch.gauntlet.csv` for each. Neither ON side should
+     fall more by itself or win less than its OFF side. `blind_ab=` cannot set 0.35 against 1: for that, run the gauntlet once
+     with `rhythm=1 anticipation=1` set and once without, and hold the two CSVs against each other.
+
+### The player's style in figures: a log line (`feat/style-figures`, after 0.7.4-beta8) — PENDING — HUMAN TESTING
+
+397. Load any replay clone (yours, a hired Fetch, Fight for me) and send `Fetch.log`. Expected: one `style:` line per load, after
+     the `moves:` and `feet net:` lines, ending `(worked out in N ms; the clone does not play by these)`. N stays small next to
+     the rest of the load on a long recording (tens of ms). The clone fights exactly as without the line: nothing reads it.
+398. After a lab gauntlet with `clone_seat=1`: `python tools/lab_compare.py Clones/<name>.hsmclone Clones/seat/<name>-pilot.seat.hsmclone`
+     (or the two `-off`/`-on` seat files of a `blind_ab` run). Expected: the table has `key changes/s`, `key hold p50 ms`,
+     `attack p50 ms`, `attacks/min in reach`, `moving in attacks %`, `in reach %`, `low stamina %` and `counter lift`, and under
+     it `over the clone's own figures` for each seat file beside `human: its own first half against its second`. Send the output
+     (it holds no play, only figures).
+
+### Half Sword 0.6.1.5 (build 24185754) (`feat/backport-0.6.1.5`, after 0.7.4-beta8) — PENDING — HUMAN TESTING
+
+On Steam's default branch (game 0.6.1.5, build 24185754), the new `dsound.dll`, `record=1`. Send `Fetch.log` after each step,
+and name the game version you played. Steps 405 and 406 are on the 0.7 open beta.
+
+399. Start the game. Expected in `Fetch.log`: `engine: steam-24185754 (UE 5.4.4 CL-2705), ...`, no `unsupported build key` line, and
+     `adapter: bound N input events` when a fight starts. The Fetch menu (`;`) opens as on 0.7.
+400. Free Mode: fight for two minutes, guarding with each hand and with both now and then. Expected: the recording grows, the
+     tally counts hits, and blades caught on guard come as Parried events (this build still catches a blade).
+401. Fight your clone of that recording. Expected: it moves, guards with the hand its player guarded with, and swings; its arms
+     aim with its mouse. The `=` panel shows its stance changing when it guards.
+402. Hire a Fetch from the Fencer (`hire_fetch=1`) and fight beside it until it is beaten or the fight ends. Expected: it comes in
+     dressed in its recording's armour, fights, and you never get a give-up lose screen (this build has no give-up timer).
+403. Fight for me (F8) in Free Mode with `pilot_kit=1`. Expected: your fighter wears the recording's kit, fights, and gets your kit
+     back after, as on 0.7 (`kit:` lines in the log).
+404. Beat the clone in a duel with `hold_win=1`. Expected: the level counts as won quietly (`fetch: the clone is beaten: the level
+     counts as won, quietly ...`), as on 0.7.
+405. Switch Steam to the 0.7 open beta, start the game. Expected: `engine: steam-26568321 to 26820056 ...`, and steps 400 to 404
+     behave as they did with 0.7.4-beta8 there (Clashes, no Parried, on that build).
+406. Load a recording made on 0.6.1.5 in step 400 on the 0.7 beta, and one made on 0.7 on 0.6.1.5. Expected: each loads and its
+     clone fights; neither refuses the file.

@@ -5,14 +5,25 @@ Fetch that plays it (Clones/seat/<name>[-pilot][-<key>-off|-on].seat.hsmclone), 
   lab_compare.py HUMAN.hsmclone SEAT.hsmclone [SEAT2.hsmclone]   human against one seat file, or against blind_ab's two sides
   lab_compare.py --csv Fetch.gauntlet.csv [--run RUN]            the gauntlet's rounds by blind_ab side (the newest run by default)
   (both together print both)
+  --figures-tool PATH   the built tools/hsmfigures.cpp (else $HSMFIGURES, else it is built once with $HSMFIGURES_CXX, g++ or clang++)
+  --no-figures          leave the clone's own figures out
 
 Strength: kills, damage dealt and taken, self-falls (falls with more than 80 health). Style: kicks, grabs, thrusts, clashes,
 sprint, crouch, W/S/A/D, where its blows landed, and the mouse's 90th percentile over 125 ms windows of play times the
 sensitivity it was played at, so a 133 Hz recording and a 60 Hz clone compare like for like. A seat file from before
 clone_seat kept events has none: what needs them says n/a. docs/CLONE.md, "Lab gauntlet". The files hold a person's play:
 keep them out of the repository.
+
+The clone's own figures (shared/clone/hsm_clone_figures.h, what Fetch.log says as "style:" when a clone loads) come from
+tools/hsmfigures.cpp, so the lab and the clone count the same thing: how often the movement keys change and how long one set is
+held, how long an attack is and how many a minute in reach, how much of an attack's time the player is moving, the time in
+reach, low stamina, and how much more often an attack follows the foe's swing. They are part of the style distance. Under the
+table: the same distance over those figures alone, beside how far the human's own first half is from their second, which is
+what the distance comes to with nothing changed (from two long halves: a short seat file is noisier than that). The attack
+figures (attack p50 ms, attacks/min in reach, moving in attacks %, counter lift) go by each file's own fast mouse, so between a
+player and a seat file they are not yet cut alike; the others compare as they are.
 """
-import argparse, csv, math, os, struct, sys
+import argparse, csv, glob, hashlib, math, os, shutil, struct, subprocess, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import hsmclone as hc
 
@@ -187,13 +198,113 @@ def figures(path):
     return name, out, notes
 
 
+# tools/hsmfigures.cpp's figures (StyleFigures::Name), as shown here: the name, and what the value is multiplied by.
+FIGURES = [("move_change_hz", "key changes/s", 1.0), ("hold_p50_ms", "key hold p50 ms", 1.0), ("move_share", "moving %", 100.0),
+           ("attack_p50_ms", "attack p50 ms", 1.0), ("attacks_per_min", "attacks/min in reach", 1.0),
+           ("move_swing_share", "moving in attacks %", 100.0), ("reach_share", "in reach %", 100.0),
+           ("low_stam_share", "low stamina %", 100.0), ("counter_lift", "counter lift", 1.0)]
+# In the style distance: all but low stamina, which is under 1% of most players' play, where a ratio says nothing.
+FIGURE_STYLE = [shown for _, shown, _ in FIGURES if shown != "low stamina %"]
+FIGURE_MIN_ROWS = 2000   # fewer rows counted (about 100 s): the figures say little, and it is said
+
 STYLE = ["kicks/h", "grabs/h", "thrusts/h", "clashes/h", "sprint %", "crouch keys %", "W %", "S %", "A %", "D %",
-         "mouse turn p90/s", "mouse look p90/s"] + [f"hits on {n} %" for n in PART_NAMES]
+         "mouse turn p90/s", "mouse look p90/s"] + [f"hits on {n} %" for n in PART_NAMES] + FIGURE_STYLE
 
 
-def likeness(human, other):
+def _newest(paths):
+    return max((os.path.getmtime(p) for p in paths if os.path.exists(p)), default=0.0)
+
+
+def build_figures_tool(repo=None, log=None):
+    """tools/hsmfigures.cpp built once into the temp folder, and again when it or shared/clone changes. None: no compiler."""
+    repo = repo or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+    src = os.path.join(repo, "tools", "hsmfigures.cpp")
+    shared = os.path.join(repo, "shared")
+    if not os.path.exists(src):
+        return None
+    stamp = f"{os.path.abspath(src)}|{_newest([src] + glob.glob(os.path.join(shared, 'clone', '*.h')))}"
+    out_dir = os.path.join(tempfile.gettempdir(), "hsmfigures-" + hashlib.sha1(stamp.encode()).hexdigest()[:12])
+    exe = os.path.join(out_dir, "hsmfigures.exe" if os.name == "nt" else "hsmfigures")
+    if os.path.exists(exe):
+        return exe
+    cxx = os.environ.get("HSMFIGURES_CXX") or shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
+    if not cxx and os.name == "nt":   # the Windows box: llvm-mingw, as tools/cxx_windows.sh
+        found = sorted(glob.glob(os.path.join(os.path.expanduser("~"), ".local", "opt", "llvm-mingw-*", "bin", "clang++.exe")))
+        cxx = found[-1] if found else None
+    if not cxx:
+        return None
+    os.makedirs(out_dir, exist_ok=True)
+    cmd = [cxx, "-std=c++20", "-O2", "-D_USE_MATH_DEFINES", f"-I{shared}", f"-I{os.path.join(shared, 'protocol')}", src, "-o", exe]
+    if os.name == "nt":
+        cmd += ["-static", "-Wl,--stack,16777216"]
+    got = subprocess.run(cmd, capture_output=True, text=True)
+    if got.returncode != 0 or not os.path.exists(exe):
+        if log is not None:
+            log.append("tools/hsmfigures.cpp did not build: " + (got.stderr.strip().splitlines() or ["?"])[-1])
+        return None
+    return exe
+
+
+def parse_figures(text):
+    """hsmfigures' lines: [{part: {figure: value}}], a dict a file in the order given."""
+    lines = [l for l in text.splitlines() if l.strip()]
+    if not lines:
+        return []
+    head = lines[0].split("\t")
+    files = []
+    for line in lines[1:]:
+        cell = line.split("\t")
+        if len(cell) != len(head):
+            continue
+        if cell[1] == "all":
+            files.append({})
+        if files:
+            files[-1][cell[1]] = {k: float(v) for k, v in zip(head[2:], cell[2:])}
+    return files
+
+
+def clone_figures(paths, tool=None, notes=None):
+    """Each file's hsmfigures figures by part ("all", "first", "second"), or None when there is no tool to run. tool: a path,
+    or a command as a list."""
+    notes = notes if notes is not None else []
+    tool = tool or os.environ.get("HSMFIGURES") or build_figures_tool(log=notes)
+    if not tool:
+        notes.append("the clone's own figures are n/a: no hsmfigures (build tools/hsmfigures.cpp and pass --figures-tool, or set $HSMFIGURES_CXX to a C++20 compiler)")
+        return None
+    cmd = (list(tool) if isinstance(tool, (list, tuple)) else [tool]) + ["--halves"] + list(paths)
+    try:
+        got = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        notes.append(f"the clone's own figures are n/a: hsmfigures did not run ({e})")
+        return None
+    files = parse_figures(got.stdout)
+    if got.returncode != 0 or len(files) != len(paths):
+        notes.append("the clone's own figures are n/a: hsmfigures read " + f"{len(files)} of {len(paths)} files")
+        return None
+    return files
+
+
+def shown_figures(part):
+    """One part's figures under the names shown here (FIGURES). A figure there is nothing to work out from is None."""
+    out = {}
+    for name, shown, scale in FIGURES:
+        v = part.get(name)
+        have = part.get("rows", 0) > 0
+        if name in ("attack_p50_ms", "move_swing_share"):
+            have = have and part.get("attacks", 0) > 0
+        elif name == "hold_p50_ms":
+            have = have and part.get("holds", 0) > 0
+        elif name == "low_stam_share":
+            have = have and part.get("stam_ms", 0) > 0
+        elif name == "counter_lift":
+            have = have and part.get("counter_expect", 0) > 0
+        out[shown] = v * scale if v is not None and have else None
+    return out
+
+
+def likeness(human, other, keys=None):
     """Mean |ln(other / human)| over the style figures both have above nothing: 0 is the same; .69 is half or double on average."""
-    got = [abs(math.log(other[k] / human[k])) for k in STYLE if human.get(k) and other.get(k) and human[k] > 0 and other[k] > 0]
+    got = [abs(math.log(other[k] / human[k])) for k in keys or STYLE if human.get(k) and other.get(k) and human[k] > 0 and other[k] > 0]
     return (sum(got) / len(got), len(got)) if got else (None, 0)
 
 
@@ -201,13 +312,22 @@ def fmt(v):
     return "n/a" if v is None else f"{v:.2f}" if abs(v) < 10 else f"{v:.1f}"
 
 
-def compare(paths, out=sys.stdout):
+def compare(paths, out=sys.stdout, figures_tool=None, with_figures=True):
     got = [figures(p) for p in paths]
     heads = ["human"] + (["clone"] if len(paths) == 2 else ["side 1", "side 2"])
+    said = []
+    own = clone_figures(paths, figures_tool, said) if with_figures else None
+    if own:
+        for (_, fig, notes), parts in zip(got, own):
+            fig.update(shown_figures(parts["all"]))
+            if parts["all"].get("rows", 0) < FIGURE_MIN_ROWS:
+                notes.append(f"only {parts['all'].get('rows', 0):.0f} rows of play counted: the clone's own figures say little of so short a play")
     for (name, _, notes), head, p in zip(got, heads, paths):
         print(f"{head}: {os.path.basename(p)} ({name})", file=out)
         for n in notes:
             print(f"  {n}", file=out)
+    for n in said:
+        print(n, file=out)
     human = got[0][1]
     cols = heads + [f"{h}/human" for h in heads[1:]]
     print(f"{'':22}" + "".join(f"{c:>14}" for c in cols), file=out)
@@ -218,6 +338,16 @@ def compare(paths, out=sys.stdout):
     for (_, fig, _), head in zip(got[1:], heads[1:]):
         score, n = likeness(human, fig)
         print(f"{head}: style distance from the human {fmt(score)} over {n} figures (mean |ln ratio|; 0 is the same)", file=out)
+    if own:
+        # The clone's own figures alone, and what their distance comes to between two halves of the human's own play.
+        for (_, fig, _), head in zip(got[1:], heads[1:]):
+            score, n = likeness(human, fig, FIGURE_STYLE)
+            print(f"{head}: over the clone's own figures {fmt(score)} ({n} figures)", file=out)
+        a, b = shown_figures(own[0].get("first", {})), shown_figures(own[0].get("second", {}))
+        score, n = likeness(a, b, FIGURE_STYLE)
+        print(f"human: its own first half against its second {fmt(score)} ({n} figures): the floor, from two long halves; a short seat file is noisier", file=out)
+        print("  attack p50 ms, attacks/min in reach, moving in attacks % and counter lift go by each file's own fast mouse: between "
+              "a player and a seat file they are not yet cut alike", file=out)
 
 
 CSV_FIELDS = ["duration_s", "dmg_dealt", "dmg_taken", "self_falls", "disarms", "axis_dropped", "avg_move_ms", "cam_lock_pct",
@@ -270,6 +400,8 @@ def main(argv):
     ap.add_argument("files", nargs="*", help="HUMAN.hsmclone then one or two seat files")
     ap.add_argument("--csv", help="Fetch.gauntlet.csv")
     ap.add_argument("--run", help="the run to show (its start time, the CSV's run column)")
+    ap.add_argument("--figures-tool", help="the built tools/hsmfigures.cpp (else $HSMFIGURES, else built once with a compiler found)")
+    ap.add_argument("--no-figures", action="store_true", help="leave the clone's own figures out")
     a = ap.parse_args(argv)
     if not a.csv and len(a.files) not in (2, 3):
         ap.print_usage(sys.stderr)
@@ -278,7 +410,7 @@ def main(argv):
         print("lab_compare: give the player's recording and one or two seat files", file=sys.stderr)
         return 2
     if a.files:
-        compare(a.files)
+        compare(a.files, figures_tool=a.figures_tool, with_figures=not a.no_figures)
     if a.csv:
         if a.files:
             print()

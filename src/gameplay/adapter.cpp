@@ -633,7 +633,8 @@ int Adapter::StandInMissingGear(uint8_t* passport, const std::vector<uint8_t>& b
             const int slot = key >= 0 ? key : byteAt(vp, value, "Slot_");   // where it is worn: the map's key
             Call g(GameInstance(), "Generate Armor");
             g.set<uint8_t>("Tier", uint8_t(tier)).set<uint8_t>("Slot", uint8_t(slot)).setReal("Module Spawn Chance", 0.5)
-                .set<bool>("Mercenary Colors", false).set<bool>("Force Armor Metal Material", false).set<bool>("Black Colors", false);
+                .set<bool>("Mercenary Colors", false).set<bool>("Force Armor Metal Material", false);
+            if (g.valid() && FindProperty(g.function(), "Black Colors")) g.set<bool>("Black Colors", false);   // build 26568321 on; 24185754 has none
             if (void* out = g.valid() && g.invoke() ? g.paramPtr("Armor Passport") : nullptr) {
                 UObject* vs = PropertyStruct(vp);
                 FProperty* core = vs ? FindPropertyPrefix(vs, "ArmorCore_") : nullptr;   // the piece itself: none, and nothing is worn
@@ -688,7 +689,8 @@ Adapter::DressResult Adapter::DressFrom(UObject* willie, const std::vector<uint8
     r.changed = true;
     WholeBody(mine, false);   // no saved blood and dirt from the kit's player
     Call armour(willie, "Set Up Armor");
-    armour.set<bool>("Clear Previous", true).set<bool>("No Check Block Kostyl", false).set<bool>("Change All Slots", false);
+    armour.set<bool>("Clear Previous", true).set<bool>("No Check Block Kostyl", false);
+    if (armour.valid() && FindProperty(armour.function(), "Change All Slots")) armour.set<bool>("Change All Slots", false);   // build 26568321 on; 24185754 has none
     const bool worn = armour.valid() && armour.invoke();
     Call weapons(willie, "Add Startup Weapons");   // the passport's weapons in hand and sheathed, 0.4 s on
     const bool armed = weapons.valid() && weapons.invoke();

@@ -95,7 +95,9 @@ void Hire::Hook(Adapter& a) {
                               return false;
                           });
     // Driven as a player (KeepRemoteFighter), a knocked-out Fetch would end in the game's own lose screen
-    // (Willie_BP Give_Up_UI_Timeline__FinishedFunc creates UI_Lose): never for a hired one.
+    // (Willie_BP Give_Up_UI_Timeline__FinishedFunc creates UI_Lose): never for a hired one. Steam build 24185754 (game
+    // 0.6.1.5) has no give-up timer at all (no Give_Up_* function or Event Give Up UI Countdown in its reflection), so
+    // there the rule matches nothing and a hired Fetch cannot reach a give-up lose screen (HUMAN_TESTING step 2 checks it).
     HookFunctionsMatching([](const std::string& n) { return n == "Give_Up_UI_Timeline__FinishedFunc"; },
                           [](UObject* obj, UFunction*, void*) {
                               if (std::find(g_allies.begin(), g_allies.end(), obj) == g_allies.end()) return false;

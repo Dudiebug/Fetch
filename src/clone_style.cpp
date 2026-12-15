@@ -558,7 +558,7 @@ void FillSeenV2V3(UObject* me, const sync::PoseFrame& mine, const sync::PoseFram
     bool crouched = false;
     if (!GetBool(me, "Is Crouched??", crouched)) GetBool(me, "Is Crouched", crouched);
     if (crouched) st |= clone::kStanceCrouched;
-    if (GetBool(me, "Combat Stance", b) && b) st |= clone::kStanceCombat;
+    if ((GetBool(me, "Combat Stance", b) || GetBool(me, "Any_Guarding", b)) && b) st |= clone::kStanceCombat;   // 26568321's name, else 24185754's
     if (GetBool(me, "Pain Shock", b) && b) st |= clone::kStancePainShock;
     if (GetBool(me, "Dolphin Dive Interval", b) && b) st |= clone::kStanceDive;
     if (GetBool(me, "Rest", b) && b) st |= clone::kStanceRest;
