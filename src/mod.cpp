@@ -1386,19 +1386,26 @@ private:
         if (settings_.packing) { menuNote_ = "Rename: not while old recordings are packed"; return; }
         const std::wstring a = game::RecordingBase(from), b = game::RecordingBase(to);
         const bool sameFile = clone::SameName(clone::FileStem(from), clone::FileStem(to));   // only its case changes
-        style_.Retarget();   // what is kept goes in first
-        if (!MoveFileW((a + L".hsmclone").c_str(), (b + L".hsmclone").c_str())) {
-            const DWORD e = GetLastError();
-            menuNote_ = e == ERROR_ALREADY_EXISTS ? "Rename: there is a recording of that name already" : "Rename: the file could not move (Fetch.log)";
-            HSM_LOG("fetch: rename %s to %s: the file could not move (error %lu)", from.c_str(), to.c_str(), e);
+        if (settings_.merging || loading_) { menuNote_ = "Wait for loading or merging to finish."; return; }
+        std::vector<std::wstring> files;
+        for (const wchar_t* ext : {L".hsmclone", L".hsmmodel", L".hsmmodel.bak", L".hsmpack", L".notme"}) {
+            if (!sameFile && FileThere(b + ext)) { menuNote_ = "Rename: another file already uses that name."; return; }
+            if (FileThere(a + ext)) files.emplace_back(ext);
+        }
+        if (files.empty() || files.front() != L".hsmclone") { menuNote_ = "Recording not found."; return; }
+        style_.Retarget();
+        size_t moved = 0;
+        while (moved < files.size() && MoveFileW((a + files[moved]).c_str(), (b + files[moved]).c_str())) ++moved;
+        if (moved != files.size() || !game::AppendNameBlock(b + L".hsmclone", to)) {
+            bool restored = true;
+            while (moved) {
+                const auto& ext = files[--moved];
+                if (!MoveFileW((b + ext).c_str(), (a + ext).c_str())) restored = false;
+            }
+            menuNote_ = restored ? "Rename failed. Kept the original filenames." : "Rename incomplete. Check both names in Clones.";
+            HSM_LOG("fetch: %s", menuNote_.c_str());
             return;
         }
-        for (const wchar_t* ext : {L".hsmmodel", L".hsmmodel.bak", L".hsmpack"}) {   // a pack: packed again from the renamed file (pack=1)
-            if (!FileThere(a + ext)) continue;
-            if ((!sameFile && FileThere(b + ext)) || !MoveFileW((a + ext).c_str(), (b + ext).c_str()))
-                HSM_LOG("fetch: rename %s to %s: Clones/%s%ls stays (there is one of the new name, or it could not move)", from.c_str(), to.c_str(), clone::FileStem(from).c_str(), ext);
-        }
-        if (!game::AppendNameBlock(b + L".hsmclone", to)) HSM_LOG("fetch: rename %s to %s: the name inside the file could not change", from.c_str(), to.c_str());
         HSM_LOG("fetch: renamed Clones/%s.hsmclone to %s.hsmclone", clone::FileStem(from).c_str(), clone::FileStem(to).c_str());
         SetTarget(to);
         if (!cfg_.clone.empty() && clone::SameName(clone::FileStem(cfg_.clone), clone::FileStem(from))) {
@@ -1724,7 +1731,7 @@ constexpr DWORD kHookDelayMs = 20000;
 
 DWORD WINAPI Main(void*) {
     LogInit();
-    HSM_LOG("Fetch loaded");
+    HSM_LOG("Fetch loaded (8.0.0)");
     const Config cfg = LoadConfig();
     if (cfg.pack) game::StartPacking();
     game::FightWatch::SetStrikes(cfg.strikes);

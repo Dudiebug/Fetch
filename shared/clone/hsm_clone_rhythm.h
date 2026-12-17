@@ -173,7 +173,7 @@ struct RhythmModel {
         }
         if (knownCount < kRhythmMinTrain) return;
         // Train tiny softmax classifier (8 inputs + bias -> 4 postures), subsampled to <= 4000 rows for instant load.
-        const uint32_t stride = std::max(1u, knownCount / 4000u);
+        const uint32_t stride = std::max(1u, (knownCount + 3999u) / 4000u);
         std::vector<uint32_t> train;
         train.reserve(std::min(knownCount, 4096u));
         uint32_t seen = 0;

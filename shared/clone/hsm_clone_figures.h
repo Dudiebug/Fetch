@@ -25,7 +25,7 @@ constexpr uint32_t kFigMoveBits = kFigKeyBits | (1u << uint32_t(Action::Jump)); 
 constexpr float kFigLowStam = .5f;        // under this share of stamina (and known): low, as Db's own "catching breath"
 constexpr float kFigBandLow = .4f, kFigBandHigh = .7f;   // the two bands the stamina shift holds against each other
 constexpr float kFigShrinkCounter = 10.f; // counter lift: shrunk towards 1 by e / (e + this), e the attacks expected after a foe's swing with no lift
-constexpr float kFigShrinkStam = 150.f;   // stamina shift: shrunk towards 0 by n / (n + this), n the rows of the thinner band
+constexpr float kFigShrinkStam = 7500.f;  // milliseconds of in-reach play in the shorter band
 constexpr uint32_t kFigAll = ~0u;
 
 struct StyleFigures {
@@ -109,7 +109,8 @@ inline StyleFigures FiguresOf(const Db& db, const Attacks& moves, const FoeHistR
     if (fromRow >= toRow) return st;
     auto counted = [&](uint32_t r) { return db.LeftOut(r) == Out::Played && db.LeftOutMore(r) == Out::Played; };
     const bool known = hist.on();
-    float moveMs = 0, lowMs = 0, lowReachMs = 0, highReachMs = 0, bandLowMs = 0, bandHighMs = 0, lowRunMs = 0, highRunMs = 0;
+    double histMs = 0, swungMs = 0;
+    float moveMs = 0, lowMs = 0, bandLowMs = 0, bandHighMs = 0, lowRunMs = 0, highRunMs = 0;
     uint32_t lowStarts = 0, highStarts = 0;
     std::vector<float> holds;
     // The feet's state within one unbroken run of counted play: the keys of the sample before, and the hold under way.
@@ -147,20 +148,19 @@ inline StyleFigures FiguresOf(const Db& db, const Attacks& moves, const FoeHistR
         if (stam > .001f) {
             st.stamMs += ms;
             if (stam < kFigLowStam) lowMs += ms;
-            if (stam < kFigBandLow) {
+            if (reach && stam < kFigBandLow) {
                 ++st.lowRows; bandLowMs += ms; lowRunMs += runMs;
-                if (reach) lowReachMs += ms;
                 if (start) ++lowStarts;
-            } else if (stam > kFigBandHigh) {
+            } else if (reach && stam > kFigBandHigh) {
                 ++st.highRows; bandHighMs += ms; highRunMs += runMs;
-                if (reach) highReachMs += ms;
                 if (start) ++highStarts;
             }
         }
         if (known && reach && hist.knownRows()[r]) {
             const bool swung = hist.at(r)[1] > .5f;
             ++st.histRows;
-            if (swung) ++st.swungRows;
+            histMs += ms;
+            if (swung) { ++st.swungRows; swungMs += ms; }
             if (start) { ++st.histStarts; if (swung) ++st.swungStarts; }
         }
     }
@@ -186,30 +186,39 @@ inline StyleFigures FiguresOf(const Db& db, const Attacks& moves, const FoeHistR
     if (st.swingMs > 0) st.moveSwingShare = moveSwingMs / st.swingMs;
     if (st.standMs > 0) st.reachShare = st.reachMs / st.standMs;
     if (st.stamMs > 0) st.lowStamShare = lowMs / st.stamMs;
-    if (st.histRows > 0) st.counterExpect = float(st.histStarts) * float(st.swungRows) / float(st.histRows);
+    if (histMs > 0) st.counterExpect = float(st.histStarts * swungMs / histMs);
     if (st.counterExpect > 0) {
         st.counterLiftRaw = float(st.swungStarts) / st.counterExpect;
         st.counterLift = 1.f + (st.counterLiftRaw - 1.f) * st.counterExpect / (st.counterExpect + kFigShrinkCounter);
     }
-    if (lowReachMs > 0) st.lowAttacksPerMin = float(lowStarts) / (lowReachMs / 60000.f);
-    if (highReachMs > 0) st.highAttacksPerMin = float(highStarts) / (highReachMs / 60000.f);
+    if (bandLowMs > 0) st.lowAttacksPerMin = float(lowStarts) / (bandLowMs / 60000.f);
+    if (bandHighMs > 0) st.highAttacksPerMin = float(highStarts) / (bandHighMs / 60000.f);
     if (bandLowMs > 0) st.lowRunShare = lowRunMs / bandLowMs;
     if (bandHighMs > 0) st.highRunShare = highRunMs / bandHighMs;
-    if (lowReachMs > 0 && highReachMs > 0) st.stamAttackShift = detail::FigRatio(st.lowAttacksPerMin, st.highAttacksPerMin);
+    if (bandLowMs > 0 && bandHighMs > 0) st.stamAttackShift = detail::FigRatio(st.lowAttacksPerMin, st.highAttacksPerMin);
     if (bandLowMs > 0 && bandHighMs > 0) st.stamRunShift = detail::FigRatio(st.lowRunShare, st.highRunShare);
-    const float thin = float(std::min(st.lowRows, st.highRows));
+    const float thin = std::min(bandLowMs, bandHighMs);
     st.staminaShift = .5f * (std::fabs(st.stamAttackShift) + std::fabs(st.stamRunShift)) * thin / (thin + kFigShrinkStam);
     return st;
 }
 // The row that halves the play counted: FiguresOf(.., 0, it) and FiguresOf(.., it) are two halves of about the same length, to
 // see how far a player's own figures move from one stretch of their play to another.
 inline uint32_t FigHalfRow(const Db& db) {
-    uint32_t all = 0;
-    for (uint32_t r = 0; r < db.rows(); ++r) if (db.LeftOut(r) == Out::Played && db.LeftOutMore(r) == Out::Played) ++all;
-    uint32_t seen = 0;
+    auto duration = [&](uint32_t r) {
+        double ms = 0;
+        if (db.LeftOut(r) != Out::Played || db.LeftOutMore(r) != Out::Played) return ms;
+        const uint32_t end = r + 1 < db.rows() ? db.start(r + 1) : db.samples();
+        for (uint32_t i = db.start(r); i < end && i < db.samples(); ++i) ms += db.sample(i).dtMs;
+        return ms;
+    };
+    double half = 0;
+    for (uint32_t r = 0; r < db.rows(); ++r) half += duration(r) * .5;
+    if (half == 0) return 0;
+    double seen = 0;
     for (uint32_t r = 0; r < db.rows(); ++r) {
-        if (seen * 2 >= all) return r;
-        if (db.LeftOut(r) == Out::Played && db.LeftOutMore(r) == Out::Played) ++seen;
+        const double next = seen + duration(r);
+        if (next >= half) return half - seen < next - half ? r : r + 1;
+        seen = next;
     }
     return db.rows();
 }

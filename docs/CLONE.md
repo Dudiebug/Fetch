@@ -659,7 +659,7 @@ reach and low stamina do not go by the mouse and compare as they are.
   (e / (e + 10)), so a few attacks do not make a counter-puncher.
 - **Stamina shift:** in reach under 40% of their stamina against over 70%, how the player's attacks a minute and their share
   of sprinting differ, each as (high - low) / (high + low); the figure is the mean of the two's sizes, shrunk towards 0 by the
-  rows of the thinner band (n / (n + 150)).
+  time in the shorter band (seconds divided by seconds plus 7.5).
 
 ### What training does with them
 
@@ -1747,3 +1747,8 @@ The trainer is built for Windows. Its source also has a Linux path, which has no
 g++ -std=c++20 -O2 -static -pthread -Ishared -Ishared/protocol \
     tools/clonetrain.cpp -o clonetrain
 ```
+
+## Fetch 8.0.0
+
+Existing recording and model layouts stay unchanged. Older builds can read new recordings as before.
+The recorder validates checksums and packed runs before appending. The lab uses elapsed play time for the midpoint and elapsed exposure for counter lift. Both stamina bands include only standing play in reach.

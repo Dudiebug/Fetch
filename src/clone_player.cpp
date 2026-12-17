@@ -841,10 +841,13 @@ void ClonePlayer::NotMe() {
         return;
     }
     bool wrote = false;
-    if (FILE* f = _wfopen(vetoPath_.c_str(), L"wb")) {
+    const auto tmp = vetoPath_ + L".tmp-" + std::to_wstring(GetCurrentProcessId());
+    if (FILE* f = _wfopen(tmp.c_str(), L"wb")) {
         const std::string text = veto_->Text();
         wrote = std::fwrite(text.data(), 1, text.size(), f) == text.size();
-        wrote = std::fclose(f) == 0 && wrote;
+        wrote = std::fclose(f) == 0 && wrote &&
+                MoveFileExW(tmp.c_str(), vetoPath_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        if (!wrote) DeleteFileW(tmp.c_str());
     }
     HSM_LOG("%s: not me: the move it was playing (%s) is left out from now on; %zu moves are, %.1f%% of what it would play%s", Tag(), move.c_str(), veto_->moves(),
             100.0 * veto_->rows() / std::max(db_.LeftOutCount(clone::Out::Played), 1u), wrote ? "" : " (the .notme file could not be written: this lasts until the game closes)");

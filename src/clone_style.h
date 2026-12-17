@@ -82,7 +82,7 @@ public:
     bool on() const { return on_; }
     bool live() const { return live_; }               // the last tick kept play
     double seconds() const { return seconds_; }       // play kept since Fetch started
-    long long bytes() const { return size_; }         // the recording's size, unpacked
+    long long bytes() const;         // the recording's size, unpacked
     const clone::Tally& tally() const { return tally_; }
 private:
     void CountNew();
@@ -95,7 +95,7 @@ private:
     void WaitWritten();              // until every write is in the file
 
     bool on_ = true;                 // until the file cannot take more
-    long long size_ = 0;             // unpacked: where recording stops (kMaxWrite) is counted so
+    long long size_ = 0;             // unpacked bytes queued since opening
     bool pack_ = true;
     std::unique_ptr<RecordWriter> writer_;   // packs and writes off the game thread, in order
     bool hooked_ = false, opened_ = false, kitSeen_ = false;
@@ -146,7 +146,6 @@ private:
     std::string name_;
     std::wstring path_;
     bool opened_ = false, on_ = true;
-    long long size_ = 0;
     std::unique_ptr<RecordWriter> writer_;
     FighterRig rig_, foeRig_;
     clone::Collector collector_;

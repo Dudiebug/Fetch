@@ -15,6 +15,7 @@
 #include <cstring>
 #include <deque>
 #include <io.h>
+#include <cerrno>
 #include <mutex>
 #include <thread>
 #include <windows.h>
@@ -33,30 +34,36 @@ std::wstring Wide(const std::string& ascii) { return std::wstring(ascii.begin(),
 std::wstring BaseInClones(const std::string& stem) { return ModFilePath((kDir + Wide(stem)).c_str()); }
 std::wstring InClones(const std::string& stem) { return BaseInClones(stem) + L".hsmclone"; }
 
-// Where the last whole block ends: a block cut by a crash must not sit in front of what is written next. raw: the recording's
-// size unpacked, to there.
-long long GoodEnd(FILE* f, long long size, long long* raw = nullptr);
-
 std::vector<uint8_t> NameBlock(const std::string& name) {
     return clone::EncodeBlock(clone::Block::Name, reinterpret_cast<const uint8_t*>(name.data()), std::min(name.size(), clone::kMaxName * 4));
 }
 
-long long GoodEnd(FILE* f, long long size, long long* raw) {
-    long long p = (long long)(clone::FileHeader().size()), r = p;
-    while (size - p >= 9) {
-        uint8_t head[5 + clone::kRunHeader];
-        if (_fseeki64(f, p, SEEK_SET) || std::fread(head, 1, 5, f) != 5) break;
-        uint32_t len;
-        std::memcpy(&len, head + 1, 4);
-        if (size - p - 9 < (long long)(len)) break;
-        uint32_t run = 0;
-        if (head[0] == uint8_t(clone::Block::Packed) && len >= clone::kRunHeader && std::fread(head + 5, 1, clone::kRunHeader, f) == clone::kRunHeader)
-            std::memcpy(&run, head + 5 + 8, 4);
-        r += run ? (long long)(run) : (long long)(len) + 9;
-        p += (long long)(len) + 9;
+// Caller has checked the file header. A read failure or bad checksum leaves the file untouched.
+bool PrepareAppend(FILE* f, const std::wstring& path, long long& raw) {
+    using namespace clone::pack_detail;
+    if (_fseeki64(f, 0, SEEK_END)) return false;
+    const long long size = _ftelli64(f);
+    long long pos = (long long)clone::FileHeader().size();
+    if (size < pos || size > (long long)clone::kMaxFile || _fseeki64(f, pos, SEEK_SET)) return false;
+    size_t total = size_t(pos);
+    std::vector<uint8_t> block;
+    while (size - pos >= 9) {
+        block.resize(5);
+        if (std::fread(block.data(), 1, 5, f) != 5) return false;
+        const uint32_t len = U32(block.data() + 1);
+        if (len > clone::kMaxBlock) return false;
+        if (size - pos < len + 9) break;
+        block.resize(len + 9);
+        if (std::fread(block.data() + 5, 1, len + 4, f) != len + 4 || !AppendSize(block.data(), block.size(), total)) return false;
+        pos += len + 9;
     }
-    if (raw) *raw = r;
-    return p;
+    if (pos < size) {
+        const std::wstring backup = path + L".partial-" + std::to_wstring(GetTickCount64());
+        if (!CopyFileW(path.c_str(), backup.c_str(), TRUE) || _chsize_s(_fileno(f), pos)) return false;
+        HSM_LOG("clone: saved a copy before removing an incomplete tail");
+    }
+    raw = (long long)total;
+    return !_fseeki64(f, pos, SEEK_SET);
 }
 }  // namespace
 
@@ -68,13 +75,10 @@ bool AppendNameBlock(const std::wstring& path, const std::string& name) {
     const std::vector<uint8_t> header = clone::FileHeader();
     uint8_t got[64] = {};
     const size_t n = std::fread(got, 1, header.size(), f);
-    bool ok = clone::IsFileHeader(got, n) && !_fseeki64(f, 0, SEEK_END);
-    if (ok) {
-        const long long size = _ftelli64(f), end = GoodEnd(f, size);
-        if (end != size) { HSM_LOG("clone: a cut block at the end of the file is dropped"); _chsize_s(_fileno(f), end); }
-        const std::vector<uint8_t> b = NameBlock(name);
-        ok = !_fseeki64(f, end, SEEK_SET) && std::fwrite(b.data(), 1, b.size(), f) == b.size();
-    }
+    long long raw = 0;
+    const auto b = NameBlock(name);
+    const bool ok = clone::IsFileHeader(got, n) && PrepareAppend(f, path, raw) &&
+                    size_t(raw) <= clone::kMaxFile - b.size() && std::fwrite(b.data(), 1, b.size(), f) == b.size();
     return std::fclose(f) == 0 && ok;
 }
 
@@ -307,7 +311,7 @@ bool ReadCloneFile(const std::wstring& path, std::vector<uint8_t>& out, size_t m
 
 // Packs and appends what the recorder keeps, on a thread of its own and in the order it was given, so the game thread never waits
 // on the disk or on deflate (a few ms a flush on a fast PC, more on a slow one). A write that fails drops every one after it until
-// the recorder opens the file again (Clear, once GoodEnd has cut it back): a block must never go on the end of one cut short.
+// the recorder opens the file again (Clear, once PrepareAppend has checked it): a block must never go on the end of one cut short.
 class RecordWriter {
 public:
     RecordWriter() : thread_([this] { Run(); }) {}
@@ -327,7 +331,10 @@ public:
     }
     // Whether a write failed: nothing is written after it until Clear.
     bool Failed() { std::lock_guard<std::mutex> l(m_); return failed_; }
-    void Clear() { std::lock_guard<std::mutex> l(m_); failed_ = false; }
+    void Clear() { std::lock_guard<std::mutex> l(m_); failed_ = false; existing_ = written_ = 0; }
+    long long Existing() { std::lock_guard<std::mutex> l(m_); return existing_; }
+    // Queue verification ahead of every append to an existing recording.
+    void Resume(const std::wstring& path) { Post(path, {}, false); }
 private:
     struct Job { std::wstring path; std::vector<uint8_t> bytes; bool pack; };
     void Run() {
@@ -342,14 +349,29 @@ private:
                 busy_ = true;
                 if (failed_) { busy_ = false; done_.notify_all(); continue; }
             }
-            if (j.pack && clone::pack_detail::WholeRun(j.bytes.data(), j.bytes.size())) j.bytes = clone::PackRun(j.bytes.data(), j.bytes.size());
-            FILE* f = _wfopen(j.path.c_str(), L"ab");
-            const bool ok = f && std::fwrite(j.bytes.data(), 1, j.bytes.size(), f) == j.bytes.size();
-            const bool closed = f && std::fclose(f) == 0;
+            const bool resume = j.bytes.empty();
+            long long raw = 0;
+            bool ok = false;
+            if (resume) {
+                FILE* f = _wfopen(j.path.c_str(), L"r+b");
+                const auto header = clone::FileHeader();
+                std::vector<uint8_t> got(header.size());
+                ok = f && std::fread(got.data(), 1, got.size(), f) == got.size() && got == header && PrepareAppend(f, j.path, raw);
+                if (f && std::fclose(f)) ok = false;
+                if (!ok) HSM_LOG("clone: recording could not be verified, recording stopped");
+            } else if (clone::pack_detail::FitsWrite(written_, j.bytes.size())) {
+                raw = (long long)j.bytes.size();
+                if (j.pack && clone::pack_detail::WholeRun(j.bytes.data(), j.bytes.size())) j.bytes = clone::PackRun(j.bytes.data(), j.bytes.size());
+                FILE* f = _wfopen(j.path.c_str(), L"ab");
+                ok = f && std::fwrite(j.bytes.data(), 1, j.bytes.size(), f) == j.bytes.size();
+                if (f && std::fclose(f)) ok = false;
+            } else HSM_LOG("clone: the file is full, recording stops");
             {
                 std::lock_guard<std::mutex> l(m_);
                 busy_ = false;
-                if (!ok || !closed) failed_ = true;
+                if (!ok) failed_ = true;
+                else if (resume) { existing_ = raw; written_ = size_t(raw); }
+                else written_ += size_t(raw);
             }
             done_.notify_all();
         }
@@ -357,12 +379,16 @@ private:
     std::mutex m_;
     std::condition_variable cv_, done_;
     std::deque<Job> q_;
+    long long existing_ = 0;
+    size_t written_ = 0;   // reset only after Drain
     bool busy_ = false, failed_ = false, stop_ = false;
     std::thread thread_;   // last: it starts once the rest is made
 };
 
 StyleRecorder::StyleRecorder() : writer_(std::make_unique<RecordWriter>()) {}
 StyleRecorder::~StyleRecorder() { WaitWritten(); }
+
+long long StyleRecorder::bytes() const { return size_ + writer_->Existing(); }
 
 void StyleRecorder::WaitWritten() {
     writer_->Drain();
@@ -449,7 +475,7 @@ void StyleRecorder::FindFoe(Adapter& adapter, UObject* me, bool online) {
 bool StyleRecorder::Open(const std::string& name) {
     if (opened_) return !path_.empty();
     opened_ = true;
-    writer_->Drain();   // what went before is in, and a write that failed is cut back below
+    writer_->Drain();
     writer_->Clear();
     CreateDirectoryW(ModFilePath(kDir).c_str(), nullptr);
     const std::wstring path = InClones(clone::FileStem(name));
@@ -457,22 +483,18 @@ bool StyleRecorder::Open(const std::string& name) {
     if (FILE* f = _wfopen(path.c_str(), L"r+b")) {   // play goes on the end of what is there
         uint8_t got[64] = {};
         const size_t n = std::fread(got, 1, header.size(), f);
-        _fseeki64(f, 0, SEEK_END);
-        const long long size = _ftelli64(f);
         const bool ours = clone::IsFileHeader(got, n);
-        if (ours) {
-            long long raw = 0;
-            const long long end = GoodEnd(f, size, &raw);
-            if (end != size) { HSM_LOG("clone: a cut block at the end of the file is dropped"); _chsize_s(_fileno(f), end); }
-            size_ = raw;
+        const bool ok = !std::ferror(f);
+        if (std::fclose(f) || !ok) {
+            HSM_LOG("clone: recording could not be verified, recording stopped");
+            return false;
         }
-        std::fclose(f);
-        if (ours) { path_ = path; return true; }
+        if (ours) { path_ = path; writer_->Resume(path); return true; }
         // An older file: its rows are not this version's, and it holds someone's play, so it moves and a new one starts.
         const std::string stem = clone::FileStem(name);
         if (!MoveFileW(path.c_str(), (path + L".old").c_str())) { HSM_LOG("clone: Clones/%s.hsmclone is not a clone file of this version and could not move; nothing is written", stem.c_str()); return false; }
         HSM_LOG("clone: Clones/%s.hsmclone was of an older version: it now ends in .old, and recording starts a new file", stem.c_str());
-    }
+    } else if (errno != ENOENT) return false;
     path_ = path;
     std::vector<uint8_t> first = header;
     const std::vector<uint8_t> n = NameBlock(name);
@@ -485,7 +507,6 @@ void StyleRecorder::Append(std::vector<uint8_t> bytes, bool pack) {
     if (path_.empty() || bytes.empty()) return;
     size_ += (long long)(bytes.size());
     writer_->Post(path_, std::move(bytes), pack);
-    if (size_t(size_) >= clone::kMaxWrite) { HSM_LOG("clone: the file is full; recording stops"); path_.clear(); on_ = false; }
 }
 
 void StyleRecorder::Flush() {
@@ -682,23 +703,21 @@ bool SeatRecorder::Open() {
     if (FILE* f = _wfopen(path.c_str(), L"r+b")) {   // a later fight goes on the end
         uint8_t got[64] = {};
         const size_t n = std::fread(got, 1, header.size(), f);
-        _fseeki64(f, 0, SEEK_END);
-        const long long size = _ftelli64(f);
         const bool ours = clone::IsFileHeader(got, n);
-        if (ours) {
-            const long long end = GoodEnd(f, size);
-            if (end != size) _chsize_s(_fileno(f), end);
-            size_ = end;
+        const bool ok = !std::ferror(f);
+        if (std::fclose(f) || !ok) {
+            HSM_LOG("clone: recording could not be verified, recording stopped");
+            return false;
         }
-        std::fclose(f);
         if (!ours) { HSM_LOG("clone_seat: Clones/seat/%s.seat.hsmclone is not a recording of this version; the clone's fight is not kept", stem.c_str()); return false; }
         path_ = path;
+        writer_->Resume(path);
     } else {
+        if (errno != ENOENT) return false;
         path_ = path;
         std::vector<uint8_t> first = header;
         const std::vector<uint8_t> b = NameBlock(name_ + " (clone seat)");
         first.insert(first.end(), b.begin(), b.end());
-        size_ = (long long)(first.size());
         writer_->Post(path_, std::move(first), false);
     }
     HSM_LOG("clone_seat: the clone's own fight goes to Clones/seat/%s.seat.hsmclone (its inputs, both fighters, what it sees, its fight's events)", stem.c_str());
@@ -710,9 +729,7 @@ void SeatRecorder::Break() { collector_.Break(); }
 void SeatRecorder::Flush() {
     std::vector<uint8_t> b = collector_.Take();
     if (!on_ || path_.empty() || b.empty()) return;
-    size_ += (long long)(b.size());
     writer_->Post(path_, std::move(b), true);
-    if (size_t(size_) >= clone::kMaxWrite) { HSM_LOG("clone_seat: the file is full; the clone's fight is no longer kept"); on_ = false; }
 }
 
 void SeatRecorder::Tick(Adapter& a, UObject* me, UObject* foe, const clone::Played& p, const clone::LookScale& look, const float* myCover, const float* foeCover) {

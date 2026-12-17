@@ -238,6 +238,26 @@ inline bool WholeRun(const uint8_t* d, size_t n) {
     }
     return true;
 }
+// Validate one stored block before extending a recording. Count packed play at its expanded size.
+inline bool AppendSize(const uint8_t* data, size_t n, size_t& total) {
+    if (!n || WholeBlock(data, n, 0) != n || total > kMaxFile) return false;
+    size_t add = n;
+    if (*data == uint8_t(Block::Packed)) {
+        const uint8_t* q = data + 5;
+        if (n < 9 + kRunHeader || U32(q) != kRunDeflate) return false;
+        add = U32(q + 8);
+        std::vector<uint8_t> run;
+        if (add > kMaxFile - total || !Inflate(q + kRunHeader, n - 9 - kRunHeader, add, run) ||
+            run.size() != add || util::Crc32(run.data(), add) != U32(q + 4) || !WholeRun(run.data(), add)) return false;
+    }
+    if (add > kMaxFile - total) return false;
+    total += add;
+    return true;
+}
+
+inline bool FitsWrite(size_t used, size_t add) {
+    return used <= kMaxWrite && add <= kMaxWrite - used;
+}
 }  // namespace pack_detail
 
 // One Packed block for a run of whole blocks. The run as it is when packing would not make it smaller.

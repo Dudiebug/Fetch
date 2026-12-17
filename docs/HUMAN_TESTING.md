@@ -1430,3 +1430,12 @@ and name the game version you played. Steps 405 and 406 are on the 0.7 open beta
      behave as they did with 0.7.4-beta8 there (Clashes, no Parried, on that build).
 406. Load a recording made on 0.6.1.5 in step 400 on the 0.7 beta, and one made on 0.7 on 0.6.1.5. Expected: each loads and its
      clone fights; neither refuses the file.
+
+# Fetch 8.0.0 checks
+
+Use disposable recordings on Half Sword 0.6.1.5 and the 0.7 beta.
+
+407. Start the game and check Fetch.log for Fetch loaded (8.0.0). Record a fight, close the game and add another fight after restarting. Verify that both fights load.
+408. Repeat with clone_seat=1 and compression enabled. Check that the seat recording grows and replays. Try a copy with an incomplete last block. Expect a .partial- copy before recovery. A bad checksum must stop recording and leave the file untouched.
+409. Mark a move as unwanted and rename the recording. Restart and confirm the exclusion still applies. Repeat with a conflicting .notme file. The conflicting files must stay unchanged. With the destination locked against replacement, confirm that the previous list survives a failed save.
+410. Compare a variable-rate recording using hsmfigures --halves. The two play durations should agree within one row. Check that the clone still fights with rhythm=0 and with rhythm enabled.

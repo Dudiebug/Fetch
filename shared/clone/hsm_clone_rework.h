@@ -356,7 +356,7 @@ struct Notes {
         if (rw.intent || withMoves) moves = Attacks(db);
         windup = WindupRows(db);   // a byte a row; blind_ab=foe_windup needs it either side
         hist = FoeHistRows(db);    // likewise for blind_ab=anticipation
-        rhythm = RhythmModel(db);  // likewise for blind_ab=rhythm
+        if (rw.rhythm > 0) rhythm = RhythmModel(db);
         if (rw.purpose) purposes = Purposes(db);
         if (rw.feetNet > 0) feetNet = FeetNet(db, rw.feetNet);
         if (rw.edge > 0) footWay = rw.feetNet > 0 ? feetNet.way : FootWays(db);
